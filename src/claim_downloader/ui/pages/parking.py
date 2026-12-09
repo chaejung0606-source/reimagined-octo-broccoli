@@ -215,7 +215,7 @@ class ParkingPage(QWidget):
         car_row = QHBoxLayout()
         car_row.setSpacing(8)
         self.car_edit = QLineEdit()
-        self.car_edit.setPlaceholderText("예: 12가3456")
+        self.car_edit.setPlaceholderText("예: 12가3456 (또는 뒤 4자리 3456)")
         self.car_edit.returnPressed.connect(self._apply)
         car_row.addWidget(self.car_edit, 1)
         self.apply_button = QPushButton("할인 적용")
@@ -225,7 +225,8 @@ class ParkingPage(QWidget):
         car_holder = QWidget()
         car_holder.setLayout(car_row)
         car_row.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(Field("차량번호", car_holder, "넣고 Enter — 적용되면 칸이 비워집니다. 다음 차는 번호만 넣으세요."))
+        layout.addWidget(Field("차량번호", car_holder, "넣고 Enter — 적용되면 칸이 비워집니다. 사이트 키패드에는 뒤 4자리를 누르고, "
+                                                    "같은 4자리의 차가 여럿이면 전체 번호로 고릅니다."))
         layout.addWidget(muted_label("앱이 브라우저 창 없이 사이트에 로그인해 차량번호 → 보유 할인권 '공무확인증' → 할인 선택 '공무확인증' → [종료] "
                                      "까지 하고, 적용되면 공무확인증 관리대장에 배부 1 줄(차량번호)을 적습니다. 화면이 생각과 다르면 "
                                      "[종료] 전에 멈추고 그 화면의 모양을 남깁니다(_화면구조_모음.txt — 보내 주시면 고칩니다)."))

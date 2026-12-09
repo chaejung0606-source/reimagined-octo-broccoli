@@ -116,13 +116,16 @@ def test_parking_apply_presses_only_the_described_steps():
     assert sorted(set(re.findall(r"_press\(frame, \"(\w+)\"\)", text))) == ["next", "search"]
     assert re.findall(r"\.select_option\(([A-Z_]+),", text) == ["HISTORY_SIZE"]
     marks = re.findall(r"_click\(frame, f?\"([a-z]+)-", text)
-    assert sorted(set(marks)) == ["car", "finish", "search", "ticket"]
+    assert sorted(set(marks)) == ["car", "finish", "key", "search", "ticket"]
+    # 키패드(실제 할인 적용 화면 — 2026-12-09 기록)에서 누르는 것은 숫자 단추 0~9 뿐 — C · ← 에는 표시를 붙이지 않는다
+    assert "'key-' + label(k)" in parking_screens.KEYPAD_JS and "/^\\d$/.test(label(e))" in parking_screens.KEYPAD_JS
+    assert '_click(frame, f"key-{key}")' in text and re.search(r"for done, key in enumerate\(tail\)", text)
     assert re.findall(r"\.select_option\(f\"\[data-coss-apply=(\w+)-", text) == ["select"]
     for name in (".type(", "keyboard.", "set_checked(", "set_input_files(", "dispatchEvent", "submit(", ".value =", "load_login",
                  "ERP_URL", "knu-icf"):
         assert name not in text, name
     for js in (parking_screens.MARK_CAR_JS, parking_screens.TABLE_JS, parking_screens.SCAN_APPLY_JS, parking_screens.FEEDBACK_JS,
-               parking_screens.HISTORY_CONTROLS_JS, parking_screens.HISTORY_NEXT_JS):
+               parking_screens.HISTORY_CONTROLS_JS, parking_screens.HISTORY_NEXT_JS, parking_screens.KEYPAD_JS):
         assert "click(" not in js and ".value =" not in js
     # 할인 내역에서 누를 후보는 [검색](글자 12자 이하) 하나와 '›' 하나 — 엑셀 · 차량번호 단추 · 줄은 아니다
     assert "엑셀" not in parking_screens.HISTORY_CONTROLS_JS and "/검색|조회/" in parking_screens.HISTORY_CONTROLS_JS

@@ -890,6 +890,9 @@ class ErpSession:
             number = re.sub(r"\s+", "", car or "")
             if number:
                 report = report.replace(number, "(차량번호)")
+                tail = re.sub(r"\D", "", number)[-4:]
+                if len(tail) == 4:                  # 키패드 화면의 번호 칸에는 뒤 4자리만 보인다
+                    report = re.sub(r"(?<!\d)%s(?!\d)" % tail, "(번호)", report)
             report = parking_screens.mask_cars(report)
             path = settings_mod.structure_path()
             path.write_text(report, encoding="utf-8")
