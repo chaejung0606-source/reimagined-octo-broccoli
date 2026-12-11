@@ -980,10 +980,12 @@ def _page_of(context, frame):
 
 
 def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str], None], wait: Callable[[float], None],
-                     states: tuple[str, ...] = ("임시저장", "보완")):
+                     states: tuple[str, ...] = ("임시저장", "보완"), seq: str = ""):
     """결의서내역에서 대표적요가 summary 이고 진행구분이 states(임시저장 · 보완요청)인 청구서 하나를 골라 [상세조회/변경](#btnDetail)으로
     그 작성 화면을 띄운다 — (창, 작성 프레임, 그 줄, 까닭). 첨부만 다시 올리기(claims/reattach.py, 담당자 2026-10-23).
-    이미 그 청구서(결의번호)의 작성 화면이 떠 있으면 누르지 않고 그것을 돌려준다. 같은 대표적요가 둘 이상이거나 없으면 띄우지 않고 까닭만.
+    seq(결의번호)를 주면 대표적요 대신 그 번호의 줄 — 첨부만 다시 올리기 카드(2026-12-11)에서 담당자가 결의번호를 적었을 때.
+    이미 그 청구서(결의번호)의 작성 화면이 떠 있으면 누르지 않고 그것을 돌려준다. 같은 대표적요가 둘 이상이거나 없으면 띄우지 않고 까닭만 —
+    없으면 그 과제의 임시저장 · 보완요청 청구서를 까닭에 적어 무엇을 적어야 하는지 알게 한다.
     누르는 것: show_list 의 화면 이동 · 줄의 선택 칸(erp.select_row) · #btnDetail — 받기(erp.process_one)와 같다. 읽기는 가상 스크롤을 내리기만."""
     from .claims import form
     project_no = re.sub(r"\D", "", str(project_no or ""))
@@ -992,19 +994,32 @@ def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str]
         return None, None, {}, why
     _wait(lambda: (_evaluate(frame, erp.GRID_ROWS_JS) or 0) > 0, wait, tries=10)
     rows = erp.collect_all(frame)
-    want = _squash(summary)
-    same = [r for r in rows if want and _squash(r.get("cont", "")) == want]
+    want_seq = re.sub(r"\D", "", str(seq or ""))
+    if want_seq:
+        same = [r for r in rows if str(r.get("seq") or "") == want_seq]
+        what = f"결의번호 {want_seq}"
+    else:
+        want = _squash(summary)
+        same = [r for r in rows if want and _squash(r.get("cont", "")) == want]
+        what = f"대표적요 '{summary}'"
     cands = [r for r in same if any(w in _squash(r.get("state", "")) for w in states)]
     label = " · ".join(states)
     if not cands:
         others = ", ".join(f"결의번호 {r.get('seq') or '?'}({r.get('state') or '진행구분 모름'})" for r in same[:5]) + (" 외" if len(same) > 5 else "")
-        return None, None, {}, (f"과제 {project_no} 의 결의서내역({len(rows)}건)에 대표적요 '{summary}' 청구서가 없습니다" if not same else
-                                f"대표적요 '{summary}' 청구서가 있지만 진행구분이 {label} 이(가) 아닙니다 — {others}")
+        if same:
+            return None, None, {}, f"{what} 청구서가 있지만 진행구분이 {label} 이(가) 아닙니다 — {others}"
+        waiting = [r for r in rows if any(w in _squash(r.get("state", "")) for w in states)]
+        hint = ("" if not waiting else " — 이 과제의 " + label + " 청구서: "
+                + ", ".join(f"결의번호 {r.get('seq') or '?'} '{str(r.get('cont') or '')[:40]}'({r.get('state') or '?'})" for r in waiting[:6])
+                + (f" 외 {len(waiting) - 6}건" if len(waiting) > 6 else ""))
+        return None, None, {}, f"과제 {project_no} 의 결의서내역({len(rows)}건)에 {what} 청구서가 없습니다" + hint
     if len(cands) > 1:
         found = ", ".join(f"결의번호 {r.get('seq') or '?'}({r.get('state') or '?'})" for r in cands)
-        return None, None, {}, f"진행구분이 {label} 인 대표적요 '{summary}' 청구서가 {len(cands)}개입니다 — {found}. ERP 에서 하나만 남기세요"
+        return None, None, {}, f"진행구분이 {label} 인 {what} 청구서가 {len(cands)}개입니다 — {found}. ERP 에서 하나만 남기세요"
     row = cands[0]
     seq = str(row.get("seq") or "")
+    if want_seq:
+        summary = str(row.get("cont") or summary)       # 작성 화면이 그 청구서인지 볼 때(sheet_mismatch) 쓰는 대표적요
     # 목록의 다른 줄 결의번호 — 작성 화면의 숨은 번호가 이 가운데 하나면 정말 다른 청구서가 뜬 것이고, 아니면(보완요청 223 의 숨은 #REQ_CNT 323 처럼)
     # 같은 청구서의 다른 번호일 수 있다(담당자 실제 2026-10-23 16:16 · 16:42)
     others = {str(r.get("seq") or "") for r in rows if str(r.get("seq") or "") and str(r.get("seq") or "") != seq}

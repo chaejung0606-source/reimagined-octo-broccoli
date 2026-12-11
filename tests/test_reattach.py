@@ -399,9 +399,9 @@ def test_session_reattach_blocks_on_typed_sheet_and_runs_otherwise(monkeypatch, 
 
 
 # ── 화면 ─────────────────────────────────────────────────────────────
-def test_claim_page_button_previews_without_browser(tmp_path, monkeypatch):
-    """② 오른쪽 칸 위 '할 일' 을 '첨부만 다시 올리기' 로 고르면(담당자 2026-10-23 "2단계에서 선택하게 하면 헷갈릴게 줄어들지 않을까") ③ 의 큰 단추가
-    그것이 되고 ③ 제목도 바뀐다. '미리 보기만' 이면 브라우저 없이 표 창(줄마다 붙일 파일). 따로 있던 ③ 단추는 없다."""
+def test_claim_page_roster_folder_has_no_reattach_choice_anymore(tmp_path, monkeypatch):
+    """첨부만 다시 올리기는 ① 의 넷째 카드다(담당자 2026-12-11 "장학금, 카드 등 처럼 따로 카드를") — 명단 폴더의 오른쪽 칸 위 '할 일' 칸
+    (2026-10-23)은 걷어냈다. 명단 폴더의 큰 단추는 늘 새 청구서에 넣기. 넣기 전 중복 확인 띠의 [첨부만 다시 올리기] 는 그대로(아래 테스트)."""
     from test_log_button import _close, _qt_app, _wait
     app = _qt_app()
     from claim_downloader.ui.pages import claim as claim_page
@@ -412,39 +412,16 @@ def test_claim_page_button_previews_without_browser(tmp_path, monkeypatch):
     make_ga(folder / "2026학년도 (가)형 근로장학금 지급내역.xlsx")
     (folder / "공통증빙").mkdir()
     (folder / "공통증빙" / "공문.pdf").write_bytes(b"%PDF")
-    (folder / "개별증빙").mkdir()
-    (folder / "개별증빙" / "가나다.pdf").write_bytes(b"%PDF")
     worker = SessionWorker()
     page = claim_page.ClaimPage(worker=worker)
-    shown: list[dict] = []
-    monkeypatch.setattr(claim_page, "show_report", lambda parent, **kw: shown.append(kw) or True)
     try:
         assert page.add_folder(str(folder), kinds.SCHOLARSHIP)
         assert _wait(app, lambda: page._jobs and page._jobs[0] is not None, 10)
         page._sync_buttons()
-        assert not hasattr(page, "reattach_button")
-        assert page.row_action.isVisibleTo(page) and page.row_action.currentData() == claim_page.ACTION_FILL
+        assert not hasattr(page, "row_action") and not hasattr(claim_page, "ACTION_REATTACH")
         assert page.fill_button.text().startswith("미리 보기") and "첨부" not in page.fill_button.text()
         assert page.step_put.title.text().startswith("ERP 에 넣으세요")
-        page.row_action.setCurrentIndex(page.row_action.findData(claim_page.ACTION_REATTACH))
-        assert page._actions == [claim_page.ACTION_REATTACH]
-        assert page.fill_button.isEnabled() and page.fill_button.text().startswith("미리 보기 (첨부") and page.dry_run.isChecked()
-        assert page.step_put.title.text().startswith("첨부만 다시 올리세요") and "첨부만 다시 올리기" in page._guide
-        page.dry_run.setChecked(False)
-        assert page.fill_button.text().startswith("첨부만 다시 올리기 (") and not page.fill_button.isEnabled()      # 브라우저가 닫혀 있다
-        assert not hasattr(page, "save_button")                 # 일반 종류의 [임시저장] 단추는 2026-10-28 걷어냈다
-        page.dry_run.setChecked(True)
-        page._fill()                                            # 큰 단추 — 할 일이 첨부만이면 그쪽으로
-        assert _wait(app, lambda: bool(shown), 15)
-        kw = shown[0]
-        assert kw["columns"] == claim_page.REATTACH_COLUMNS and len(kw["rows"]) == 2
-        assert kw["rows"][0].cells[1] == "가나다" and kw["rows"][0].cells[3] == "2개" and kw["rows"][1].cells[3] == "1개"
-        assert "7월" in " ".join(kw["summary"]) and "미리 보기" in kw["title"]
-        assert not page._erp_running
-        # 다시 '새 청구서에 넣기' 로 — 큰 단추도 돌아온다
-        page.row_action.setCurrentIndex(page.row_action.findData(claim_page.ACTION_FILL))
-        assert page._actions == [claim_page.ACTION_FILL] and "첨부" not in page.fill_button.text()
-        assert page.step_put.title.text().startswith("ERP 에 넣으세요")
+        assert kinds.REATTACH in page.kind_cards
     finally:
         _close(page)
         app.processEvents()
@@ -599,12 +576,12 @@ def test_claim_page_band_offers_reattach_and_starts_it_when_the_fill_stops(tmp_p
         assert page.ask_banner.isVisibleTo(page) and page.reattach_now_button.isVisibleTo(page)
         page._answer_reattach()
         assert answers == [False] and page._reattach_pending == 0 and not page.reattach_now_button.isVisibleTo(page)
-        assert page._actions == [claim_page.ACTION_REATTACH] and page.row_action.currentData() == claim_page.ACTION_REATTACH
         page._browser_busy = True                                   # 넣기가 막 멈춘 뒤 — 바쁨 표시가 아직 남아 있어도 보낸다
         assert page.dry_run.isChecked()                             # '미리 보기만' 이 켜져 있어도 실제로
         page._on_sch_done(sch.ScholarshipReport(dry_run=False, blocked="ERP 결의서내역에 대표적요가 같은 청구서가 있어 멈춤"))
         assert len(started) == 1 and started[0][1] is False and shown == []     # 확인 창 없이 바로
         assert started[0][0].rows and page._erp_running and page._reattach_pending == -1
+        assert started[0][0].mode == reattach.ROSTER and started[0][0].job is page._jobs[0]     # 명단 폴더는 명단 계획 그대로
         # 중복 확인이 아닌 물음에는 그 단추가 없다
         page._on_sch_ask("소득자를 찾지 못했습니다 — ERP 에서 고른 뒤 [계속]")
         assert page.ask_banner.isVisibleTo(page) and not page.reattach_now_button.isVisibleTo(page)
@@ -645,7 +622,7 @@ def test_session_reattach_tries_the_other_running_projects_when_the_folder_has_n
     page = Page()
     tried: list[str] = []
 
-    def open_saved_sheet(ctx, project, summary, log, wait, states=()):
+    def open_saved_sheet(ctx, project, summary, log, wait, states=(), seq=""):
         tried.append(project)
         if project == "202408470003":
             return page, "frame", {"seq": "223", "state": "보완요청"}, ""
@@ -671,7 +648,7 @@ def test_session_reattach_tries_the_other_running_projects_when_the_folder_has_n
     tried.clear()
     job.project_no = ""
 
-    def many(ctx, project, summary, log, wait, states=()):
+    def many(ctx, project, summary, log, wait, states=(), seq=""):
         tried.append(project)
         if project == "202408470003":
             return None, None, {}, "진행구분이 임시저장 · 보완 인 대표적요 '…' 청구서가 2개입니다"

@@ -1041,8 +1041,9 @@ class ErpSession:
                               "앱은 그 화면을 바꾸지 않습니다.")
             self.log(report.blocked)
             return report
+        seq = getattr(plan, "seq", "")
         page, frame, row, why = navigate.open_saved_sheet(self.page.context, project, plan.summary, self.log, self._wait,
-                                                          states=claim_reattach.STATE_WORDS)
+                                                          states=claim_reattach.STATE_WORDS, seq=seq)
         if frame is None and not getattr(plan, "project_no", "") and "청구서가 없습니다" in why:
             # 폴더에 과제가 없어 마지막에 고른 과제에서 찾았는데 없다 — 오늘이 과제기간에 든 다른 과제의 결의서내역도 차례로 본다
             # (담당자 실제 2026-10-23 17:18: 마지막 과제 202409710003(대응자금)에서 '없습니다' 로 멈췄는데 청구서 223 은 202408470003 에 있었다)
@@ -1051,7 +1052,7 @@ class ErpSession:
                     continue
                 self.log(f"과제 {project} 의 결의서내역에 없어 과제 {other} 도 봅니다 (폴더에 과제가 비어 있음 — ② 의 과제 칸에서 고르면 그 과제에서 바로 찾습니다)")
                 page, frame, row, why2 = navigate.open_saved_sheet(self.page.context, other, plan.summary, self.log, self._wait,
-                                                                   states=claim_reattach.STATE_WORDS)
+                                                                   states=claim_reattach.STATE_WORDS, seq=seq)
                 if frame is not None:
                     project = other
                     break

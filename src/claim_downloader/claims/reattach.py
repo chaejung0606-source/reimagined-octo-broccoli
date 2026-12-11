@@ -14,6 +14,13 @@
 여기 없다 — 첨부는 attach.py, [저장] 은 form.py 가 한다. 누르는 것: 청구내역 줄의 ○(OPEN_ROW_JS) · 첨부문서 목록 옆 '삭제'(CLICK_FILE_DELETE_JS —
 #fileList 와 같은 칸 안의 글자 '삭제' 하나, 청구내역 줄의 '[삭제]'(btn_del_N) · 결의서 목록의 [삭제](btnDelete) 가 아니다) · 그리고 attach 의 '첨부' ·
 [업로드], form 의 [저장]. [신청] · 줄 [삭제] · 전체 체크는 없다(tests/test_safety.py).
+
+계획은 두 가지다. ① 명단(장학금 · 혁신인재지원금 폴더의 Job) — 넣기 전 중복 확인 띠의 [첨부만 다시 올리기] 가 쓴다(plan_for_job).
+② 폴더(FOLDER, 담당자 2026-12-11 — 일반청구 ① 의 '첨부만 다시 올리기' 카드: "공통증빙, 개별증빙으로 폴더에 서류 정리" · "개별증빙은 이름,
+사번or학번 등으로 구별") — 명단 엑셀 없이 공통증빙(모든 줄) · 개별증빙(사람마다) 파일만 있고, 청구서는 결의번호나 대표적요로 찾는다(plan_for_folder).
+누구의 줄인지는 ERP 가 안다 — 청구내역 줄을 차례로 열어 입력 칸의 소득자(입금처) 이름 · 학번/사번(#RCV_CD) · 적요를 읽고(read_rows, 읽기만)
+개별증빙 파일을 장학금과 같은 규칙(scholarship.assign_person_files — 긴 이름 먼저 · 동명이인은 번호 · 한 사람의 여러 줄은 적요의 다른 부분(교과목))
+으로 나눈다(folder_rows). 개별증빙이 없는 사람의 줄은 지우지 않고 그대로 둔다 — 그 사람의 첨부가 사라지면 안 된다.
 """
 from __future__ import annotations
 
@@ -21,7 +28,7 @@ import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import attach, kinds
 from .form import PICK_EL_JS, PROBE_JS, read_state, save_draft
@@ -111,6 +118,9 @@ class RowPlan:
         return [os.path.basename(f) for f in self.files]
 
 
+ROSTER, FOLDER = "roster", "folder"
+
+
 @dataclass
 class Plan:
     folder: str
@@ -120,6 +130,11 @@ class Plan:
     rows: list[RowPlan] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)      # 넣기를 막는 것
     job: object = None         # 명단 청구의 Job — 청구내역 줄을 사람에게 붙일 때(sheet_check.match_rows)
+    mode: str = ROSTER         # ROSTER(명단 Job) · FOLDER(공통 · 개별증빙만 — 줄은 ERP 에서 읽어 정한다)
+    seq: str = ""              # 결의번호 — 적혀 있으면 대표적요 대신 이것으로 찾는다(FOLDER)
+    common: list[str] = field(default_factory=list)        # FOLDER: 공통증빙(모든 줄에)
+    person: list[str] = field(default_factory=list)        # FOLDER: 개별증빙(이름 · 학번 · 사번으로 그 사람의 줄에)
+    person_base: str = ""      # FOLDER: 개별증빙 파일 경로를 견줄 때 뗄 앞부분(개별증빙 폴더)
 
     @property
     def name(self) -> str:
@@ -132,10 +147,19 @@ class Plan:
     def files_total(self) -> int:
         return sum(len(r.files) for r in self.rows)
 
+    def target_text(self) -> str:
+        return f"결의번호 {self.seq}" if self.seq else f"대표적요 '{self.summary}'" if self.summary else "—"
+
     def summary_lines(self) -> list[str]:
+        project = f"ERP 과제: {self.project_no or '— (비어 있음: 마지막에 고른 과제부터, 오늘이 기간에 든 과제를 차례로 찾습니다)'}"
+        if self.mode == FOLDER:
+            return [f"폴더: {self.name} (첨부만 다시 올리기)",
+                    f"ERP 청구서: {self.target_text()} — 진행구분이 임시저장 · 보완요청인 것", project,
+                    f"공통증빙 {len(self.common)}개 → 청구내역의 모든 줄 · 개별증빙 {len(self.person)}개 → 이름 · 학번 · 사번이 맞는 줄",
+                    "줄마다 첨부문서를 모두 지우고 다시 올린 뒤 [저장] — 개별증빙이 없는 사람의 줄은 그대로 둡니다"
+                    if self.person else "개별증빙이 없어 모든 줄에 공통증빙만 다시 올립니다"]
         return [f"폴더: {self.name} ({self.kind_name})",
-                f"대표적요: {self.summary or '—'}",
-                f"ERP 과제: {self.project_no or '— (비어 있음: 마지막에 고른 과제부터, 오늘이 기간에 든 과제를 차례로 찾습니다)'}",
+                f"대표적요: {self.summary or '—'}", project,
                 f"줄 {len(self.rows)}개 · 붙일 파일 {self.files_total()}개 — 줄마다 첨부문서를 모두 지우고 다시 올린 뒤 [저장]"]
 
 
@@ -164,13 +188,249 @@ def plan_for_job(job) -> Plan:
     return Plan(job.folder, job.kind, job.main_summary, getattr(job, "project_no", ""), rows, problems, job=job)
 
 
-def plan_for(kind: str, folder: str, job=None, project_no: str = "") -> Plan:
-    """명단 청구만 — 카드 청구서는 결제 건마다 증빙 창이 달라 아직 없다. 일반 · 세금계산서 종류는 2026-10-28 걷어냈다."""
+def plan_for(kind: str, folder: str, job=None, project_no: str = "", folder_set=None) -> Plan:
+    """명단 청구(Job) · 첨부만 다시 올리기 카드(폴더) — 카드 청구서는 결제 건마다 증빙 창이 달라 아직 없다. 일반 · 세금계산서 종류는 2026-10-28 걷어냈다."""
+    if kind == kinds.REATTACH:
+        return plan_for_folder(folder_set if folder_set is not None else load_folder(folder), project_no)
     if kind == kinds.CARD:
         return Plan(folder, kind, "", project_no, [], ["카드 청구서는 아직 — 결제 건마다 증빙 창이 달라 다음에 만듭니다"])
     if not kinds.uses_roster(kind) or job is None:
         return Plan(folder, kind, "", project_no, [], ["명단을 읽지 못한 폴더입니다"])
     return plan_for_job(job)
+
+
+# ── 폴더(공통증빙 · 개별증빙)로 — 일반청구 ① 의 '첨부만 다시 올리기' 카드(2026-12-11) ─────────────────
+SEQ_RE = re.compile(r"\s*(?:결의\s*번호\s*)?(\d{1,7})\s*번?\s*")
+
+
+def split_target(target: str) -> tuple[str, str]:
+    """적은 청구서 — 숫자뿐이면(앞에 '결의번호' · 뒤에 '번' 은 봐 줌) 결의번호, 아니면 대표적요. (결의번호, 대표적요)."""
+    text = str(target or "").strip()
+    m = SEQ_RE.fullmatch(text)
+    return (m.group(1), "") if m else ("", text)
+
+
+@dataclass
+class FolderSet:
+    """첨부만 다시 올리기 폴더 — 공통증빙 · 개별증빙 파일과 ERP 의 그 청구서(결의번호 · 대표적요)."""
+    folder: str
+    common: list[str] = field(default_factory=list)
+    person: list[str] = field(default_factory=list)
+    person_base: str = ""
+    target: str = ""           # 결의번호(예: 223) 또는 대표적요 — 화면에서 고친다
+    guessed: str = ""          # 짐작한 곳 — '폴더 이름' · '명단 엑셀 제목(장학금 규칙)'(비면 짐작 못 함)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(os.path.normpath(self.folder))
+
+    def groups(self) -> list[tuple[str, list[str]]]:
+        """개별증빙을 미리 보기용으로 묶는다 — 하위 폴더면 그 이름, 바로 아래 파일이면 이름 앞부분('홍길동_근무일지' → '홍길동').
+        실제로 어느 줄에 붙는지는 ERP 청구내역을 읽은 뒤 정한다(folder_rows)."""
+        out: dict[str, list[str]] = {}
+        base = self.person_base or self.folder
+        for path in self.person:
+            rel = os.path.relpath(path, base).replace("\\", "/")
+            head, _, rest = rel.partition("/")
+            if rest:
+                key = head
+            else:
+                stem = os.path.splitext(head)[0]
+                key = re.split(r"[_\s\-(（·,]+", stem.strip())[0] or stem
+            out.setdefault(key, []).append(path)
+        return list(out.items())
+
+
+def guess_target(folder: str) -> tuple[str, str]:
+    """ERP 청구서를 짐작 — 폴더 이름이 '02_…' 처럼 대표적요 꼴이면 그것, 명단 엑셀이 있으면 그 제목으로 만든 대표적요(장학금 · 혁신인재지원금 규칙).
+    못 하면 ('', '') — 사람이 결의번호나 대표적요를 적는다."""
+    name = os.path.basename(os.path.normpath(folder))
+    if re.match(r"\d{2}_\S", name):
+        return name, "폴더 이름"
+    try:
+        has_excel = any(n.lower().endswith(kinds.EXCEL_SUFFIXES) and not n.startswith(("~$", ".")) for n in os.listdir(folder))
+    except OSError:
+        has_excel = False
+    if has_excel:
+        from . import scholarship
+        kind = kinds.named_kind(folder) or kinds.SCHOLARSHIP
+        try:
+            job = scholarship.load_job(folder, kind=kind)
+        except Exception:  # noqa: BLE001 — 명단을 못 읽으면 짐작하지 않는다(사람이 적는다)
+            return "", ""
+        if job.main_summary:
+            return job.main_summary, f"명단 엑셀 제목({kinds.name_of(kind)} 규칙)"
+    return "", ""
+
+
+def load_folder(folder: str, target: str | None = None) -> FolderSet:
+    """폴더를 읽는다 — 이름에 '공통' 이 든 하위 폴더는 공통증빙, '개별' 이 든 하위 폴더는 개별증빙(장학금 폴더와 같은 규칙 ·
+    '기타' · '사용안함' 같은 폴더 · 숨은 파일은 빼고). target 을 안 주면 짐작한다(guess_target)."""
+    from . import scholarship
+    folder = str(folder)
+    fs = FolderSet(folder)
+    for d in scholarship._subdirs_with(folder, kinds.COMMON_WORD):
+        fs.common.extend(scholarship._files_under(d))
+    person_dirs = scholarship._subdirs_with(folder, kinds.PERSON_WORD)
+    for d in person_dirs:
+        fs.person.extend(scholarship._files_under(d))
+    fs.person_base = person_dirs[0] if len(person_dirs) == 1 else folder
+    if target is None:
+        fs.target, fs.guessed = guess_target(folder)
+    else:
+        fs.target = str(target).strip()
+    if not fs.common and not fs.person:
+        fs.problems.append("올릴 파일이 없습니다 — 폴더 안에 이름에 '공통' 이 든 폴더(모든 줄에 붙일 서류)와 '개별' 이 든 폴더(사람마다 — 파일 이름에 "
+                           "이름이나 학번 · 사번)를 만들어 서류를 넣고 [다시 읽기]")
+    return fs
+
+
+def plan_for_folder(fs: FolderSet, project_no: str = "") -> Plan:
+    """폴더 계획 — 줄은 아직 모른다(ERP 청구내역을 읽은 뒤 folder_rows). 미리 보기 줄은 개별증빙 묶음마다(없으면 '모든 줄' 하나)."""
+    seq, summary = split_target(fs.target)
+    rows = [RowPlan(i, label, "", list(fs.common) + files) for i, (label, files) in enumerate(fs.groups())]
+    if not rows and fs.common:
+        rows = [RowPlan(0, "청구내역의 모든 줄", "", list(fs.common))]
+    problems = list(fs.problems)
+    if not seq and not summary:
+        problems.append("ERP 의 그 청구서를 적으세요 — 결의번호(예: 223)나 대표적요(결의서내역의 내용 그대로)")
+    return Plan(fs.folder, kinds.REATTACH, summary, project_no, rows, problems, mode=FOLDER, seq=seq,
+                common=list(fs.common), person=list(fs.person), person_base=fs.person_base or fs.folder)
+
+
+INFO_IDS = ("REQ_PTCL", "REQ_AMT", "RCV_NM", "RCV_CD", "OWNR")
+FILES_MARK = " — 파일: "     # 확인할 것 글에서 파일 이름(사람 이름이 든)이 시작하는 곳 — 실행 기록에는 그 앞까지만 남긴다
+
+
+@dataclass
+class RowInfo:
+    """청구내역 한 줄을 열어 읽은 입력 칸 — 적요 · 청구액 · 소득자(입금처) 이름 · 학번/사번(#RCV_CD) · 예금주."""
+    index: int
+    text: str                  # 청구내역 표의 그 줄 글자(잘렸을 수 있음)
+    ok: bool = False
+    why: str = ""
+    ptcl: str = ""
+    amount: str = ""
+    name: str = ""
+    number: str = ""
+    owner: str = ""
+
+
+def read_rows(frame, sheet_rows: list[str], wait: Callable[[float], None], log: Callable[[str], None],
+              should_stop: Callable[[], bool] = lambda: False) -> list[RowInfo]:
+    """청구내역 줄을 차례로 열어(○) 입력 칸을 읽는다 — 읽기만 하고 아무것도 바꾸거나 저장하지 않는다. 앞 줄이 아직 입력 칸에 남아 있으면 기다린다.
+    기록에는 이름 · 번호를 남기지 않는다(줄 수만)."""
+    out: list[RowInfo] = []
+    prev: tuple[dict, str] | None = None
+    for n, text in enumerate(sheet_rows):
+        info = RowInfo(n, text)
+        out.append(info)
+        if should_stop():
+            info.why = "멈춤 요청"
+            continue
+        try:
+            result = frame.evaluate(OPEN_ROW_JS, n) or {}
+        except Exception as error:  # noqa: BLE001
+            result = {"ok": False, "why": str(error).splitlines()[0][:80] if str(error) else "오류"}
+        if not result.get("ok"):
+            info.why = "줄의 ○ 를 누르지 못함: " + str(result.get("why", ""))
+            continue
+        last = prev
+
+        def loaded(text=text, last=last) -> bool:
+            if not row_loaded(frame, "", text)[0]:
+                return False
+            state = _state(frame, INFO_IDS)
+            return last is None or state != last[0] or _squash(text) == _squash(last[1])
+        if not wait_until(loaded, wait, tries=ROW_TRIES):
+            info.why = row_loaded(frame, "", text)[1] or "입력 칸이 앞 줄 그대로"
+            continue
+        state = _state(frame, INFO_IDS)
+        info.ok = True
+        info.ptcl, info.amount = state["REQ_PTCL"].strip(), state["REQ_AMT"].strip()
+        info.name, info.owner = state["RCV_NM"].strip(), state["OWNR"].strip()
+        info.number = re.sub(r"\D", "", state["RCV_CD"])
+        prev = (state, text)
+    log("청구내역 %d줄을 차례로 열어 소득자(입금처) · 적요를 읽었습니다 — 읽은 줄 %d · 못 읽은 줄 %d (아무것도 바꾸지 않음)"
+        % (len(sheet_rows), sum(1 for i in out if i.ok), sum(1 for i in out if not i.ok)))
+    return out
+
+
+def _word_cut(text: str) -> int:
+    """앞부분을 낱말 가운데서 자르지 않게 — 마지막 구분 글자(밑줄 · 괄호 · 공백 …) 바로 뒤."""
+    cut = 0
+    for i, ch in enumerate(text):
+        if re.match(r"[\W_]", ch):
+            cut = i + 1
+    return cut
+
+
+def distinct_parts(texts: list[str]) -> list[str]:
+    """한 사람의 줄 여럿 — 적요에서 줄마다 다른 부분(TA 의 교과목 등). '02_…근로장학금(홍길동_자료구조)' · '…(홍길동_자료구조실습)' →
+    '자료구조' · '자료구조실습'. 줄이 하나면 ''."""
+    if len(texts) < 2 or len(set(texts)) == 1:          # 줄이 하나거나 적요가 모두 같으면 가를 것이 없다
+        return [""] * len(texts)
+    pre = os.path.commonprefix(texts)
+    cut = len(pre) if pre and re.match(r"[\W_]", pre[-1]) else _word_cut(pre)
+    rev = os.path.commonprefix([t[::-1] for t in texts])[::-1]
+    keep = rev
+    for i, ch in enumerate(rev):                     # 뒷부분은 구분 글자부터 — '구조)' 가 같아도 ')' 만 뗀다
+        if re.match(r"[\W_]", ch):
+            keep = rev[i:]
+            break
+    else:
+        keep = ""
+    out = []
+    for t in texts:
+        end = len(t) - len(keep) if keep and len(t) - len(keep) >= cut else len(t)
+        out.append(re.sub(r"^[\W_]+|[\W_]+$", "", t[cut:end]))
+    return out
+
+
+def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
+    """ERP 에서 읽은 줄(RowInfo)로 줄마다 붙일 파일을 정한다 — 공통증빙은 모든 줄, 개별증빙은 scholarship.assign_person_files 의 규칙
+    (이름이 든 파일 → 그 사람, '이은' · '이은지' 는 긴 이름, 동명이인은 파일 경로의 학번 · 사번, 이름이 없으면 학번 · 사번만으로도,
+    한 사람의 여러 줄은 경로에 그 줄의 다른 부분(교과목)이 적힌 줄만 — 없으면 그 사람의 모든 줄). (줄이 정해진 계획, 확인할 것)."""
+    from . import roster as roster_mod
+    from . import scholarship
+    keys = [(_squash(i.name or i.owner), i.number or f"#{i.index}") for i in infos]
+    courses = [""] * len(infos)
+    by_person: dict[tuple, list[int]] = {}
+    for k, key in enumerate(keys):
+        if infos[k].ok and key[0]:
+            by_person.setdefault(key, []).append(k)
+    for rows in by_person.values():
+        for k, part in zip(rows, distinct_parts([infos[k].ptcl for k in rows])):
+            courses[k] = part
+    people = [roster_mod.Person(name=(i.name or i.owner) if i.ok else "", student_no=i.number if i.ok else "", course=courses[k])
+              for k, i in enumerate(infos)]
+    assigned, unmatched = scholarship.assign_person_files(plan.person, plan.person_base or plan.folder, people) if plan.person else ({}, [])
+    texts = [i.ptcl for i in infos]
+    labels = [(p.name or f"{k + 1}번째 줄") + (f" ({courses[k]})" if courses[k] else "") for k, p in enumerate(people)]
+    labels = [label + (f" · {k + 1}번째 줄" if labels.count(label) > 1 and "번째 줄" not in label else "") for k, label in enumerate(labels)]
+    rows: list[RowPlan] = []
+    for k, info in enumerate(infos):
+        label = labels[k]
+        others = tuple(t for j, t in enumerate(texts) if j != k and t and t != info.ptcl)
+        if not info.ok:
+            rows.append(RowPlan(k, f"{k + 1}번째 줄", "", [], "줄을 열지 못해 누구의 줄인지 모름 — 그대로 둠(" + info.why + ")", others))
+            continue
+        mine = assigned.get(k, [])
+        if plan.person and not mine:
+            rows.append(RowPlan(k, label, info.ptcl, [], "개별증빙에 이 줄(이름 · 학번 · 사번)의 서류가 없어 그대로 둠", others))
+            continue
+        rows.append(RowPlan(k, label, info.ptcl, list(plan.common) + list(mine), "", others))
+    notes = []
+    if unmatched:
+        base = plan.person_base or plan.folder
+        names = ", ".join(os.path.relpath(f, base) for f in unmatched[:8]) + (" …" if len(unmatched) > 8 else "")
+        notes.append(f"어느 줄의 것인지 모르는 개별증빙 {len(unmatched)}개는 붙이지 않았습니다(파일 이름에 그 사람의 이름이나 학번 · 사번을 넣으세요)"
+                     + FILES_MARK + names)
+    left = [r for r in rows if not r.files and r.note.startswith("개별증빙에")]
+    if left:
+        notes.append(f"개별증빙에 서류가 없는 줄 {len(left)}개는 첨부를 지우지 않고 그대로 두었습니다")
+    return replace(plan, rows=rows), notes
 
 
 # ── 결과 ───────────────────────────────────────────────────────────────
@@ -203,6 +463,7 @@ class ReattachReport:
     req_cnt: str = ""
     state: str = ""
     messages: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)      # 줄에 붙지 않은 확인할 것(어느 줄 것인지 모르는 개별증빙 등 — FOLDER)
 
     @property
     def saved(self) -> int:
@@ -229,6 +490,8 @@ class ReattachReport:
         if review:
             out.append("신청 전 확인할 것:")
             out.extend("  · " + item for item in review)
+        for note in self.notes:
+            out.append("확인: " + note)
         if not self.dry_run:
             out.append("ERP 에서 청구내역의 첨부를 검토하고 [신청] 은 직접 누르세요 — 앱은 누르지 않습니다")
         return out
@@ -422,7 +685,23 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
         report.blocked = "작성 화면의 청구내역에 저장된 줄이 없습니다 — 첨부를 다시 올릴 줄이 없습니다"
         log(report.blocked)
         return report
-    hits = match_rows(plan, sheet_rows)
+    if plan.mode == FOLDER:
+        # 공통 · 개별증빙 폴더 — 줄마다 누구의 것인지는 청구내역 줄을 열어 읽은 소득자로 정한다(읽기만, 저장 없음)
+        infos = read_rows(frame, sheet_rows, wait, log, should_stop)
+        if should_stop():
+            report.stopped = True
+            report.blocked = "멈춤 요청 — 청구내역을 읽는 중에 멈췄습니다(아무것도 바꾸지 않았습니다)"
+            log(report.blocked)
+            return report
+        plan, notes = folder_rows(plan, infos)
+        report.plan, report.notes = plan, notes
+        for note in notes:
+            log("확인: " + note.split(FILES_MARK)[0])         # 파일 이름은 결과 창에만 — 기록에 사람 이름이 남지 않게
+        report.results = [RowResult(rp.index, rp.label, files=list(rp.files), note=rp.note,
+                                    status="skipped" if not rp.files else "planned") for rp in plan.rows]
+        hits = {k: [rp.index] for k, rp in enumerate(plan.rows) if rp.files}
+    else:
+        hits = match_rows(plan, sheet_rows)
     log("청구내역 %d줄 — 계획 %d줄 중 맞춘 것 %d줄" % (len(sheet_rows), len(plan.rows), sum(1 for k in hits if hits[k])))
     count_before = len(sheet_rows)
     for k, (rp, res) in enumerate(zip(plan.rows, report.results)):
@@ -433,6 +712,8 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
             break
         if not rp.files:
             on_row(rp.index, "skipped", res.note)
+            if plan.mode == FOLDER:                  # 이름 없이 줄 번호만 — 그 줄의 첨부는 그대로 둔다
+                log("청구내역 %d번째 줄 — %s" % (rp.index + 1, res.note))
             continue
         targets = hits.get(k, [])
         if not targets:

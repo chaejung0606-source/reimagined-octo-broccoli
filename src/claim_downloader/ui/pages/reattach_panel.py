@@ -1,0 +1,158 @@
+"""일반청구 화면 오른쪽 칸의 '첨부만 다시 올리기' 패널 — ① 에서 '첨부만 다시 올리기' 카드로 넣은 폴더를 고르면 보인다.
+
+담당자 요청(2026-12-11): "일반청구에서 이미 등록된 청구서의 첨부문서만 바꾸는 기능을 장학금, 카드 등 처럼 따로 카드를" ·
+"공통증빙, 개별증빙으로 폴더에 서류 정리" · "개별증빙은 이름, 사번or학번 등으로 구별". 이 패널은 한 폴더(claims.reattach.FolderSet)를
+보여 주고 ERP 의 그 청구서(결의번호 · 대표적요)를 적게 할 뿐이다 — 줄마다 어느 파일을 붙일지는 ERP 청구내역을 읽은 뒤 정한다(reattach.folder_rows).
+ERP 에서 하는 일은 화면(pages/claim.py)이 브라우저 스레드에 맡긴다.
+"""
+from __future__ import annotations
+
+import os
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHBoxLayout,
+    QHeaderView,
+    QLineEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...claims import reattach
+from ..widgets import Field, WrapLabel, muted_label
+
+COLUMNS = [("구분", 76), ("이름 · 번호", 150), ("파일", 52), ("파일 이름", None)]
+
+HOW = ("앱이 그 과제의 결의서내역에서 이 청구서(임시저장 · 보완요청)를 찾아 열고, 청구내역 줄마다 소득자(입금처)의 이름 · 학번 · 사번을 읽어 "
+       "개별증빙을 그 사람의 줄에 나눕니다. 공통증빙은 모든 줄에 붙습니다. 개별증빙이 없는 사람의 줄은 첨부를 지우지 않고 그대로 둡니다.")
+
+
+class ReattachPanel(QWidget):
+    """첨부만 다시 올리기 폴더 하나 — ERP 청구서 칸 · 공통 · 개별증빙 목록. changed 는 청구서 칸을 고칠 때마다."""
+
+    changed = Signal()
+    reload_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("pageBody")            # 스크롤 칸 안에서도 바탕이 비치게(theme.py)
+        self.folder_set: reattach.FolderSet | None = None
+        self._loading = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        self.target = QLineEdit()
+        self.target.setPlaceholderText("결의번호(예: 223) 또는 대표적요(결의서내역의 내용 그대로)")
+        self.target.setToolTip("ERP 에 이미 있는 그 청구서 — 숫자만 적으면 결의번호, 글이면 대표적요로 찾습니다.\n"
+                               "진행구분이 임시저장 · 보완요청인 청구서만 엽니다.")
+        self.target.textEdited.connect(self._target_edited)
+        self.target_field = Field("ERP 청구서", self.target)
+        layout.addWidget(self.target_field)
+        self.target_note = muted_label("")
+        self.target_note.setWordWrap(True)
+        layout.addWidget(self.target_note)
+
+        self.problems = WrapLabel("")
+        self.problems.setObjectName("fieldError")
+        layout.addWidget(self.problems)
+
+        self.table = QTableWidget(0, len(COLUMNS))
+        self.table.setHorizontalHeaderLabels([name for name, _ in COLUMNS])
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(32)
+        self.table.setMinimumHeight(120)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideRight)
+        self.table.setToolTip(HOW)              # 어떻게 나누는지는 ④ 의 안내 한 줄에도 있다 — 좁은 칸에 같은 글을 두 번 두지 않는다
+        head = self.table.horizontalHeader()
+        head.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        head.setStretchLastSection(True)
+        head.setHighlightSections(False)
+        for col, (_, width) in enumerate(COLUMNS):
+            head.setSectionResizeMode(col, QHeaderView.Interactive)
+            if width:
+                self.table.setColumnWidth(col, width)
+        layout.addWidget(self.table, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.files_note = muted_label("")
+        foot.addWidget(self.files_note, 1)
+        self.reload_button = QPushButton("다시 읽기")
+        self.reload_button.setToolTip("폴더의 공통증빙 · 개별증빙을 다시 읽습니다 — 적어 둔 ERP 청구서는 그대로")
+        self.reload_button.clicked.connect(self.reload_requested.emit)
+        foot.addWidget(self.reload_button, 0)
+        layout.addLayout(foot)
+
+    # ── 보이기 ──────────────────────────────────────────────────────────
+    def set_folder(self, folder_set: reattach.FolderSet | None, problems: list[str] | None = None) -> None:
+        self._loading = True
+        self.folder_set = folder_set
+        self.target.setText(folder_set.target if folder_set is not None else "")
+        self._loading = False
+        self._show_target_note()
+        self.show_problems(problems or [])
+        self.table.setRowCount(0)
+        if folder_set is None:
+            self.files_note.setText("")
+            return
+        base = folder_set.folder
+        rows: list[tuple[str, str, list[str]]] = []
+        if folder_set.common:
+            rows.append(("공통증빙", "모든 줄", folder_set.common))
+        for label, files in folder_set.groups():
+            rows.append(("개별증빙", label, files))
+        self.table.setRowCount(len(rows))
+        for r, (kind, label, files) in enumerate(rows):
+            names = ", ".join(os.path.basename(f) for f in files)
+            tip = "\n".join(os.path.relpath(f, base) for f in files)
+            for c, value in enumerate((kind, label, f"{len(files)}개", names)):
+                item = QTableWidgetItem(value)
+                item.setToolTip(tip if c >= 2 else value)
+                if c == 2:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(r, c, item)
+        self.files_note.setText(f"공통증빙 {len(folder_set.common)}개 · 개별증빙 {len(folder_set.person)}개"
+                                + (f"(묶음 {len(folder_set.groups())}개 — 파일 이름 앞부분으로 묶어 보인 것)" if folder_set.person else ""))
+
+    def show_problems(self, problems: list[str]) -> None:
+        self.problems.setText("\n".join("· " + p for p in problems))
+        self.problems.setVisible(bool(problems))
+
+    def set_locked(self, locked: bool) -> None:
+        self.target.setReadOnly(locked)
+        self.reload_button.setEnabled(not locked)
+
+    def _show_target_note(self) -> None:
+        fs = self.folder_set
+        text = self.target.text().strip()
+        if fs is None:
+            self.target_note.setText("")
+            return
+        seq, summary = reattach.split_target(text)
+        if seq:
+            note = f"결의번호 {seq} 의 청구서를 엽니다."
+        elif summary:
+            note = "대표적요가 이 글과 똑같은(띄어쓰기 무시) 청구서를 엽니다."
+            if fs.guessed and text == fs.target:
+                note = f"{fs.guessed}으로 짐작했습니다 — ERP 결의서내역의 내용과 다르면 고치거나 결의번호를 적으세요."
+        else:
+            note = "ERP 결의서내역에서 그 청구서의 결의번호(예: 223)나 대표적요를 적으세요."
+        self.target_note.setText(note)
+
+    def _target_edited(self, text: str) -> None:
+        if self._loading or self.folder_set is None:
+            return
+        self.folder_set.target = text.strip()
+        self._show_target_note()
+        self.changed.emit()

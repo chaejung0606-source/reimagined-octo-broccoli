@@ -459,6 +459,14 @@ def assign_person_files(files: list[str], base: str, people: list[roster_mod.Per
             hits.update(_rows_of_student(key, by_name[name], people))
         if not hits:
             hits.update(_rows_of_group(key, people))
+        if not hits:
+            # 이름 없이 학번 · 사번만 적힌 파일(담당자 2026-12-11 "개별증빙은 이름, 사번or학번 등으로 구별") — 앞뒤가 다른 숫자가 아닌 번호가
+            # 한 사람 것일 때만. 6자리 아래는 날짜 · 금액과 헷갈려 보지 않는다
+            numbers = {no for no in {re.sub(r"\D", "", p.student_no or "") for p in people}
+                       if len(no) >= 6 and re.search(rf"(?<!\d){no}(?!\d)", rel)}
+            if len(numbers) == 1:
+                no = numbers.pop()
+                hits.update(_rows_of_student(key, [i for i, p in enumerate(people) if re.sub(r"\D", "", p.student_no or "") == no], people))
         # 한 학생의 줄만 맞았을 때만 붙인다 — 두 학생에 걸리면 사람이 정한다
         students = {(_squash(people[i].name), people[i].student_no) for i in hits}
         if hits and len(students) == 1:

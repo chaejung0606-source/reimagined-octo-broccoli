@@ -1271,12 +1271,13 @@ def test_previous_students_save_message_does_not_count_for_the_next(monkeypatch,
 
 # ── 청구 종류 (일반청구 화면에서 폴더마다 고른다) ─────────────────────────
 def test_kinds_are_only_scholarship_innovation_and_card(tmp_path):
-    """담당자 2026-10-28 "일반청구에서는 장학금, 혁신인재지원금, 카드만 사용할게요 그외 기능은 삭제해주세요" — 그 밖의 종류는 받지 않는다."""
+    """담당자 2026-10-28 "일반청구에서는 장학금, 혁신인재지원금, 카드만 사용할게요 그외 기능은 삭제해주세요" — 그 밖의 종류는 받지 않는다.
+    넷째 카드 '첨부만 다시 올리기'(2026-12-11)는 종류가 아니라 ERP 에 이미 있는 청구서의 첨부만 바꾸는 일이다."""
     from claim_downloader.claims import kinds
 
     folder = tmp_path / "건"
     folder.mkdir()
-    assert [k.name for k in kinds.KINDS] == ["장학금", "혁신인재지원금", "카드"]
+    assert [k.name for k in kinds.KINDS] == ["장학금", "혁신인재지원금", "카드", "첨부만 다시 올리기"]
     assert kinds.resolve(kinds.SCHOLARSHIP, str(folder)) == kinds.SCHOLARSHIP     # 담당자가 고르면 모양과 상관없이 그 종류
     assert kinds.resolve(kinds.INNOVATION, str(folder)) == kinds.INNOVATION and kinds.uses_roster(kinds.INNOVATION)
     assert kinds.resolve(kinds.CARD, str(folder)) == kinds.CARD and not kinds.uses_roster(kinds.CARD)

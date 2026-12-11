@@ -65,6 +65,7 @@ from ..report_dialog import ReportRow, entry_report, report_to_data, show_report
 from ..widgets import Card, Pill, PillDelegate, WrapLabel, muted_label
 from ..worker import SessionWorker
 from .card import CardPanel, item_detail, item_html, review_of
+from .reattach_panel import ReattachPanel
 from .scholarship import ScholarshipPanel
 
 COLUMNS = [("상태", 96), ("종류", 108), ("지출 (폴더)", 200), ("적요", 280), ("청구액", 110), ("입금처", None)]
@@ -81,7 +82,8 @@ ROW_STATUS = {
     "ai": ("AI 읽는 중", "info"),          # 카드: 영수증 그림 · 회의록 PDF 를 AI 로 읽는 중(claims/card_ai.py)
 }
 
-GUIDE_START = "청구 종류(장학금 · 혁신인재지원금 · 카드)를 고르세요. 그다음 지출 폴더를 넣으면 명단 · 결제 건이 바로 나옵니다."
+GUIDE_START = ("청구 종류(장학금 · 혁신인재지원금 · 카드)를 고르세요. 그다음 지출 폴더를 넣으면 명단 · 결제 건이 바로 나옵니다. "
+               "ERP 에 이미 있는 청구서의 첨부만 바꾸려면 '첨부만 다시 올리기'.")
 GUIDE_ADD = "과제를 확인하고 지출 폴더를 넣으세요. 폴더 1개 = 청구 1건 — 넣은 뒤에도 ③ 의 오른쪽 칸 위에서 폴더마다 종류를 바꿀 수 있습니다."
 GUIDE_SCHOLARSHIP = ("학생 표를 확인한 뒤, 브라우저에서 결의서내역 → [일반청구] 로 새 청구서 화면을 띄우고 [ERP 에 넣기] 를 누르세요. "
                      "인건비 탭은 앱이 누릅니다.")
@@ -90,9 +92,9 @@ GUIDE_SCHOLARSHIP_AUTO = ("학생 표와 위의 과제를 확인한 뒤 [ERP 에
                           "새 청구서 · 인건비 탭은 앱이 띄웁니다. 이미 올린 폴더로 시험하려면 [시험] 을 켜세요.")
 GUIDE_CARD = ("비목마다 청구서로 나눠 읽었습니다. 사용일 · 금액 · 청구구분을 확인하고, 틀리면 폴더 이름이나 파일을 고친 뒤 [다시 읽기]. "
               "넣을 때는 '넣을 청구서' 를 고르고 [ERP 에 넣기] — 카드청구 화면은 앱이 결의서내역의 [카드청구] 로 띄웁니다.")
-GUIDE_REATTACH = ("'할 일' 이 첨부만 다시 올리기입니다 — 위의 과제가 그 청구서가 있는 과제인지 확인한 뒤 ④ 의 [첨부만 다시 올리기] 를 누르세요. "
-                  "앱이 그 과제의 결의서내역에서 대표적요가 같은 임시저장 · 보완요청 청구서를 찾아 열고, 청구내역 줄마다 첨부문서를 지운 뒤 폴더의 지금 파일을 "
-                  "올려 [저장] 합니다. 청구내역 값은 넣지 않고 [신청] 은 직접. '미리 보기만' 이면 표로만 봅니다.")
+GUIDE_REATTACH = ("오른쪽 칸에 ERP 의 그 청구서(결의번호나 대표적요)를 적고 위의 과제를 확인한 뒤 ④ 의 [첨부만 다시 올리기] 를 누르세요. "
+                  "앱이 결의서내역에서 그 임시저장 · 보완요청 청구서를 열고, 청구내역 줄마다 소득자의 이름 · 학번 · 사번으로 개별증빙을 나눠 "
+                  "첨부문서를 지운 뒤 공통증빙 + 그 사람의 개별증빙을 올려 [저장] 합니다. 청구내역 값은 넣지 않고 [신청] 은 직접. '미리 보기만' 이면 표로만 봅니다.")
 
 
 def _money(value) -> str:
@@ -109,10 +111,8 @@ SCH_COLUMNS = [("상태", 100), ("No", 44), ("이름", 150), ("학번", 100), ("
 SCH_STRETCH = 5
 # 첨부만 다시 올리기(claims/reattach.py) — 청구내역 줄마다 한 줄
 REATTACH_COLUMNS = [("상태", 96), ("줄", 44), ("이름 · 폴더", 150), ("적요", 280), ("파일", 48), ("지움", 48), ("올림", 48), ("확인할 것", None)]
-# ② 오른쪽 칸 위 '할 일' — 폴더마다 새 청구서에 넣을지, ERP 에 이미 있는 청구서(임시저장 · 보완요청)의 첨부만 다시 올릴지. ③ 의 큰 단추가 고른 것을 한다
-# (담당자 2026-10-23 "첨부문서만 다시 넣는거면은 2단계에서 선택하게 하면 헷갈릴게 줄어들지 않을까" — 전에는 ③ 에 단추가 둘이라 [ERP 에 넣기] 를 눌러 중복 띠에 막혔다).
-ACTION_FILL, ACTION_REATTACH = "fill", "reattach"
-ACTIONS = [(ACTION_FILL, "새 청구서에 넣기"), (ACTION_REATTACH, "첨부만 다시 올리기 — ERP 에 있는 임시저장 · 보완요청 청구서에")]
+# 첨부만 다시 올리기는 ① 의 넷째 카드다(담당자 2026-12-11 "장학금, 카드 등 처럼 따로 카드를") — 전에는 ② 오른쪽 칸 위 '할 일' 칸
+# (2026-10-23)으로 폴더마다 골랐다. 넣기 전 중복 확인 띠의 [첨부만 다시 올리기](명단 폴더)는 그대로다.
 REATTACH_STATUS = {"planned": ("할 것", "neutral"), "saved": ("저장", "success"), "skipped": ("건너뜀", "warning"), "failed": ("실패", "danger"),
                    "stopped": ("멈춤", "warning"), "waiting": ("대기", "neutral"), "erp": ("넣는 중", "info")}
 SCH_STATUS = {"planned": ("넣을 것", "neutral"), "saved": ("임시저장", "success"), "review": ("저장·확인", "warning"),
@@ -253,7 +253,7 @@ class ClaimPage(QWidget):
         self._jobs: list[sch.Job | None] = []            # 장학금 폴더의 명단 · 증빙
         self._cards: list[card_mod.CardJob | None] = []  # 카드 결제 기간 폴더 — 비목마다 청구서 · 결제 건
         self._projects: list[str] = []                   # 폴더마다 ERP 과제번호 — 폴더를 넣을 때 고른다(담당자 2026-10-19)
-        self._actions: list[str] = []                    # 폴더마다 할 일(ACTION_FILL · ACTION_REATTACH) — ② 오른쪽 칸 위에서 고른다
+        self._folder_sets: list[reattach_mod.FolderSet | None] = []   # 첨부만 다시 올리기 폴더 — 공통 · 개별증빙과 ERP 의 그 청구서
         self._erp_running = False                        # ERP 에 넣는 중 (브라우저 스레드)
         self._stopping = False
         self._erp_row = -1
@@ -332,7 +332,7 @@ class ClaimPage(QWidget):
         texts.addWidget(title)
         self.page_desc = muted_label(
             "지출 폴더마다 청구 종류(장학금 · 혁신인재지원금 · 카드)를 고르면 ERP 작성 화면에 넣고 임시저장까지 합니다. "
-            "[신청] 은 직접 합니다.")
+            "ERP 에 이미 있는 청구서의 첨부만 바꿀 수도 있습니다. [신청] 은 직접 합니다.")
         texts.addWidget(self.page_desc)
         head.addLayout(texts, 1)
         self.state_pill = Pill("준비", "neutral")
@@ -418,25 +418,6 @@ class ClaimPage(QWidget):
         if no and no != self._last_project():
             settings.update(project_no=no)          # 마지막으로 고른 과제 — 로그인 뒤 그 과제의 청구서 화면으로 간다
 
-    def _show_row_action(self, row: int) -> None:
-        shown = 0 <= row < len(self._actions) and self._kind(row) != kinds.CARD
-        if shown:
-            self.row_action.blockSignals(True)
-            self.row_action.setCurrentIndex(max(self.row_action.findData(self._actions[row]), 0))
-            self.row_action.blockSignals(False)
-        self.row_action.setVisible(shown)
-        self._action_label.setVisible(shown)
-
-    def _row_action_changed(self, _index: int) -> None:
-        row = self._current
-        action = str(self.row_action.currentData() or ACTION_FILL)
-        if self._loading_form or not (0 <= row < len(self._actions)) or self.is_running() or action == self._actions[row]:
-            return
-        self._actions[row] = action
-        self._append_log(f"'{os.path.basename(self._dirs[row])}' 할 일: {dict(ACTIONS)[action]}")
-        self._show_form(row)              # 안내 글 · ③ 제목이 할 일을 따른다
-        self._sync_buttons()
-
     def _row_project_changed(self, _index: int) -> None:
         row = self._current
         no = str(self.row_project.currentData() or "")
@@ -450,8 +431,10 @@ class ClaimPage(QWidget):
 
     def _build_kind(self) -> FlowStep:
         """① 청구 종류 — 카드를 누르면 접히고 ② 가 떠오른다(담당자 2026-10-26 "1단계에서 청구종류를 선택할 수 있도록").
-        고른 값은 숨은 고르기 칸(add_kind)에 두어 폴더를 넣는 코드(add_folder)가 읽는다. 종류는 셋뿐이다(2026-10-28)."""
-        step = FlowStep("1", "청구 종류를 고르세요", "이번에 넣을 지출 폴더가 어떤 청구인지 고르세요.")
+        고른 값은 숨은 고르기 칸(add_kind)에 두어 폴더를 넣는 코드(add_folder)가 읽는다. 종류는 셋뿐이다(2026-10-28) — 넷째 카드
+        '첨부만 다시 올리기'(2026-12-11)는 종류가 아니라 ERP 에 이미 있는 청구서의 첨부문서만 바꾸는 일이다."""
+        step = FlowStep("1", "청구 종류를 고르세요", "이번에 넣을 지출 폴더가 어떤 청구인지 고르세요. "
+                                                    "ERP 에 이미 있는 청구서(임시저장 · 보완요청)의 첨부만 바꾸려면 '첨부만 다시 올리기'.")
         step.edit.connect(self._open_kinds)
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -605,25 +588,6 @@ class ClaimPage(QWidget):
         choose.addWidget(self.row_kind, 0, Qt.AlignVCenter)
         choose.addStretch(1)
         card.add_layout(choose)
-        # 할 일 — 새 청구서에 넣기 / 첨부만 다시 올리기. 보기 글이 길어 종류 줄에 같이 두면 좁은 오른쪽 칸에서 잘린다 — 줄 하나를 따로
-        action_row = QHBoxLayout()
-        action_row.setSpacing(8)
-        action_label = QLabel("할 일")
-        action_label.setObjectName("fieldLabel")
-        action_row.addWidget(action_label, 0, Qt.AlignVCenter)
-        self.row_action = QComboBox()
-        for key, name in ACTIONS:
-            self.row_action.addItem(name, key)
-        self.row_action.setItemData(0, "그 과제의 결의서내역에 같은 청구서가 없는지 보고 새 청구서 작성 화면에 넣어 [저장] 합니다.", Qt.ToolTipRole)
-        self.row_action.setItemData(1, "ERP 에 이미 있는 이 폴더의 청구서(임시저장 · 보완요청)를 결의서내역에서 찾아 열고, 청구내역 줄마다 첨부문서를 모두 지운 뒤\n"
-                                       "폴더의 지금 파일을 다시 올려 [저장] 합니다. 청구내역 값은 넣지 않습니다. [신청] 은 직접.", Qt.ToolTipRole)
-        self.row_action.setToolTip("이 폴더로 ④ 에서 할 일 — 보완요청 · 임시저장 청구서의 첨부문서만 바꾸려면 '첨부만 다시 올리기'")
-        self.row_action.currentIndexChanged.connect(self._row_action_changed)
-        action_label.setBuddy(self.row_action)
-        action_row.addWidget(self.row_action, 0, Qt.AlignVCenter)
-        action_row.addStretch(1)
-        card.add_layout(action_row)
-        self._action_label = action_label
         # 과제는 이름이 길다 — 줄 하나를 다 쓰게 따로 둔다(한 줄에 두면 좁은 오른쪽 칸에서 과제명이 잘렸다, 담당자 2026-10-21)
         project_row = QHBoxLayout()
         project_row.setSpacing(8)
@@ -661,6 +625,16 @@ class ClaimPage(QWidget):
         self.card_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.card_scroll.setWidget(self.card_panel)
         self.form_stack.addWidget(self.card_scroll)
+        # 첨부만 다시 올리기 — ERP 청구서(결의번호 · 대표적요) 칸과 공통 · 개별증빙 목록(담당자 2026-12-11)
+        self.reattach_panel = ReattachPanel()
+        self.reattach_panel.changed.connect(self._on_reattach_panel_changed)
+        self.reattach_panel.reload_requested.connect(self._reload_reattach)
+        self.reattach_scroll = QScrollArea()
+        self.reattach_scroll.setWidgetResizable(True)
+        self.reattach_scroll.setFrameShape(QFrame.NoFrame)
+        self.reattach_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.reattach_scroll.setWidget(self.reattach_panel)
+        self.form_stack.addWidget(self.reattach_scroll)
         card.add(self.form_stack, 1)
         self.form_card = card
         return card
@@ -705,7 +679,7 @@ class ClaimPage(QWidget):
         self.sheet_button.setToolTip("ERP 작성 화면의 청구내역 표를 읽어 명단과 맞춰 봅니다 — 두 번 들어간 사람 · 빠진 사람 · 다른 금액 ·\n"
                                      "명단에 없는 줄 · 합계와 공제합계. 읽기만 하고 아무것도 누르지 않습니다.")
         self.sheet_button.clicked.connect(self._check_sheet)
-        # 첨부만 다시 올리기(임시저장 · 보완요청 청구서, 담당자 2026-10-23)는 따로 단추가 아니라 ② 의 '할 일' 로 고르고 fill_button 이 한다(_fill → _reattach)
+        # 첨부만 다시 올리기(임시저장 · 보완요청 청구서)는 ① 의 카드로 넣은 폴더에서 fill_button 이 한다(_fill → _reattach, 2026-12-11)
         # 결과 창을 닫은 뒤에도 다시 본다 — 담당자 2026-11-11 "한번 닫으면 다시 내용을 확인할 수 없습니다". 폴더마다 최근 결과(result_store)
         self.result_button = QPushButton("결과 다시 보기")
         self.result_button.setToolTip("이 폴더를 ERP 에 넣은 결과 창(신청 전 확인할 것 · 넣은 값)을 다시 띄웁니다. 앱을 다시 켜도 남아 있습니다.")
@@ -733,12 +707,9 @@ class ClaimPage(QWidget):
     def _kind(self, row: int) -> str:
         return self._kinds[row] if 0 <= row < len(self._kinds) else ""
 
-    def _action(self, row: int) -> str:
-        return self._actions[row] if 0 <= row < len(self._actions) else ACTION_FILL
-
     def _reattaching(self, row: int) -> bool:
-        """그 줄의 할 일이 '첨부만 다시 올리기' 이고 할 수 있는 상태(카드가 아니고 폴더를 읽어 둠)인지."""
-        return self._action(row) == ACTION_REATTACH and self._reattach_possible(row)
+        """그 줄이 ① 의 '첨부만 다시 올리기' 카드로 넣은 폴더이고 읽어 두었는지."""
+        return self._kind(row) == kinds.REATTACH and self._ready(row)
 
     def _sync_buttons(self) -> None:
         busy = self._erp_running
@@ -758,22 +729,22 @@ class ClaimPage(QWidget):
         self.open_button.setEnabled(not self._browser_busy)
         self.row_kind.setEnabled(can_edit and 0 <= self._current < len(self._dirs))
         self.row_project.setEnabled(can_edit and not self._browser_busy and 0 <= self._current < len(self._dirs))
-        self.row_action.setEnabled(can_edit and 0 <= self._current < len(self._dirs))
         dry = self.dry_run.isChecked()
         is_sch = kinds.uses_roster(self._kind(self._current)) and 0 <= self._current < len(self._dirs)
         is_card = self._kind(self._current) == kinds.CARD and 0 <= self._current < len(self._dirs)
         reattach = self._reattaching(self._current)
         if reattach:
-            # ② 의 할 일이 '첨부만 다시 올리기' — 큰 단추가 그것을 한다(_fill → _reattach). 명단은 체크한 사람 수.
-            # 미리 보기는 브라우저 없이 표만. 카드 줄은 아직 할 수 없다(결제 건마다 증빙 창이 다르다 — 할 일 칸 자체를 숨긴다)
-            job = self._jobs[self._current] if self._current < len(self._jobs) else None
-            count = job.count_text() if job is not None else "1줄"
-            can = (job is None or bool(job.chosen())) and not busy and not self._browser_busy and (dry or self._browser_open)
+            # ① 의 '첨부만 다시 올리기' 카드로 넣은 폴더 — 큰 단추가 그것을 한다(_fill → _reattach). 미리 보기는 브라우저 없이 표만
+            fs = self._folder_sets[self._current]
+            plan = reattach_mod.plan_for_folder(fs)
+            count = f"공통 {len(fs.common)} · 개별 {len(fs.person)}개"
+            can = not plan.problems and not busy and not self._browser_busy and (dry or self._browser_open)
             self.fill_button.setEnabled(can)
             self.fill_button.setText(f"미리 보기 (첨부 · {count})" if dry else f"첨부만 다시 올리기 ({count})")
-            self.fill_button.setToolTip("ERP 에 있는 이 폴더의 청구서(임시저장 · 보완요청)를 찾아 열고 줄마다 첨부문서를 지운 뒤 폴더의 지금 파일을 올려 [저장] 합니다."
+            self.fill_button.setToolTip("\n".join(plan.problems) if plan.problems else
+                                        f"ERP 의 그 청구서({plan.target_text()} · 임시저장 · 보완요청)를 찾아 열고 줄마다 첨부문서를 지운 뒤 "
+                                        "공통증빙 + 그 사람의 개별증빙을 올려 [저장] 합니다."
                                         if dry or self._browser_open else "먼저 [브라우저 열기] 로 ERP 를 열고 로그인하세요. 그 청구서는 앱이 결의서내역에서 엽니다.")
-            self.sheet_button.setEnabled(job is not None and self._browser_open and not busy and not self._browser_busy)
         elif is_card:
             # 미리 보기는 브라우저 없이. 넣기는 고른 청구서(비목) 하나의 남은 결제 건 — 카드청구 화면은 앱이 [카드청구](#P11)로 띄운다(session.fill_card)
             job = self._cards[self._current]
@@ -831,6 +802,8 @@ class ClaimPage(QWidget):
             return self._cards[row] is not None
         if kinds.uses_roster(kind):
             return self._jobs[row] is not None
+        if kind == kinds.REATTACH:
+            return row < len(self._folder_sets) and self._folder_sets[row] is not None
         return False
 
     def _sync_flow(self) -> None:
@@ -938,6 +911,12 @@ class ClaimPage(QWidget):
             data = {"summary": (f"카드 청구서 {len(cards.sheets)}개 ({names})" if len(cards.sheets) != 1 else
                                 cards.sheets[0].main_summary or "(비목 모름)"),
                     "amount": cards.total, "payeeName": f"결제 {len(cards.items)}건"}
+        fs = self._folder_sets[row] if row < len(self._folder_sets) else None
+        if fs is not None:
+            # 첨부만 다시 올리기 — 적요 칸에 ERP 의 그 청구서, 입금처 칸에 공통 · 개별증빙 수
+            seq, _summary = reattach_mod.split_target(fs.target)
+            data = {"summary": (f"결의번호 {seq}" if seq else fs.target) if fs.target else "(ERP 청구서 — 결의번호나 대표적요를 적으세요)",
+                    "payeeName": f"공통 {len(fs.common)} · 개별 {len(fs.person)}개"}
         kind_item = QTableWidgetItem(kinds.name_of(self._kind(row)))
         project = self._projects[row] if row < len(self._projects) else ""
         kind_item.setToolTip(kinds.name_of(self._kind(row)) + " — " + kinds.find(self._kind(row)).hint
@@ -967,7 +946,7 @@ class ClaimPage(QWidget):
         if not os.path.isdir(path) or path in self._dirs or self._erp_running:
             return False
         if kind is None and not self._kind_picked:
-            QMessageBox.information(self, "청구 종류", "먼저 ① 에서 청구 종류(장학금 · 혁신인재지원금 · 카드)를 고르세요.")
+            QMessageBox.information(self, "청구 종류", "먼저 ① 에서 청구 종류(장학금 · 혁신인재지원금 · 카드 · 첨부만 다시 올리기)를 고르세요.")
             return False
         chosen = kind or self.add_kind.currentData()
         try:
@@ -984,7 +963,7 @@ class ClaimPage(QWidget):
         self._jobs.append(None)
         self._cards.append(None)
         self._projects.append(str(self.add_project.currentData() or self._last_project()))
-        self._actions.append(ACTION_FILL)
+        self._folder_sets.append(None)
         row = self.table.rowCount()
         self.table.setRowCount(row + 1)
         name = QTableWidgetItem(f"{os.path.basename(path)}  ·  {os.path.dirname(path)}")
@@ -995,6 +974,8 @@ class ClaimPage(QWidget):
             self._load_scholarship(row)
         elif kind == kinds.CARD:
             self._load_card(row)
+        elif kind == kinds.REATTACH:
+            self._load_reattach(row)
         self._refresh_row(row)
         if self._current < 0:
             self.table.selectRow(row)
@@ -1012,7 +993,7 @@ class ClaimPage(QWidget):
         """폴더를 고르기 전에 ① 의 청구 종류부터 — 여러 폴더를 고른 뒤 폴더마다 같은 알림이 뜨지 않게."""
         if self._kind_picked:
             return True
-        QMessageBox.information(self, "청구 종류", "먼저 ① 에서 청구 종류(장학금 · 혁신인재지원금 · 카드)를 고르세요.")
+        QMessageBox.information(self, "청구 종류", "먼저 ① 에서 청구 종류(장학금 · 혁신인재지원금 · 카드 · 첨부만 다시 올리기)를 고르세요.")
         return False
 
     def _add_one(self) -> None:
@@ -1041,7 +1022,7 @@ class ClaimPage(QWidget):
         if self._erp_running:
             return
         self._dirs, self._status, self._problems = [], [], []
-        self._kinds, self._jobs, self._cards, self._projects, self._actions = [], [], [], [], []
+        self._kinds, self._jobs, self._cards, self._projects, self._folder_sets = [], [], [], [], []
         self._current = -1
         self._folders_open = False
         self._kind_open = False                # 고른 청구 종류는 남긴다 — 같은 종류의 폴더를 다시 넣는 일이 많다
@@ -1103,7 +1084,17 @@ class ClaimPage(QWidget):
         self.row_kind.setCurrentIndex(max(self.row_kind.findData(kind), 0))
         self.row_kind.blockSignals(False)
         self._show_row_project(row)
-        self._show_row_action(row)
+        if kind == kinds.REATTACH and 0 <= row < len(self._folder_sets):
+            self.form_stack.setCurrentWidget(self.reattach_scroll)
+            self.reattach_panel.set_folder(self._folder_sets[row], self._problems[row] if row < len(self._problems) else [])
+            self.form_card.title_label.setText("첨부만 다시 올리기")
+            self.form_card.hint_label.setText("ERP 에 이미 있는 청구서(임시저장 · 보완요청)의 첨부문서만 바꿉니다. 서류는 폴더의 공통증빙 · 개별증빙에.")
+            self._set_wide_form(True)
+            self.form_card.setEnabled(True)
+            self._loading_form = False
+            if not self.is_running():
+                self._set_guide(GUIDE_REATTACH)
+            return
         if kind == kinds.CARD and 0 <= row < len(self._cards):
             self.form_stack.setCurrentWidget(self.card_scroll)
             self.card_panel.set_job(self._cards[row])
@@ -1124,8 +1115,7 @@ class ClaimPage(QWidget):
             self.form_card.setEnabled(True)
             self._loading_form = False
             if not self.is_running():
-                self._set_guide(GUIDE_REATTACH if self._reattaching(row) else
-                                GUIDE_SCHOLARSHIP_AUTO if settings.load().auto_new_sheet else GUIDE_SCHOLARSHIP)
+                self._set_guide(GUIDE_SCHOLARSHIP_AUTO if settings.load().auto_new_sheet else GUIDE_SCHOLARSHIP)
             return
         self.form_stack.setCurrentWidget(self.empty_form)
         self.form_card.title_label.setText("청구 내용")
@@ -1145,7 +1135,7 @@ class ClaimPage(QWidget):
 
     def _fill(self) -> None:
         row = self._current
-        if self._action(row) == ACTION_REATTACH:
+        if self._kind(row) == kinds.REATTACH:
             self._reattach(row)
             return
         if self._kind(row) == kinds.CARD:
@@ -1173,6 +1163,43 @@ class ClaimPage(QWidget):
         self._append_log(f"{job.spec.name} 폴더 읽음: " + " / ".join(job.summary_lines()))
         for problem in self._problems[row]:
             self._append_log("  확인: " + problem)
+
+    def _load_reattach(self, row: int, target: str | None = None) -> None:
+        """첨부만 다시 올리기 폴더를 읽는다 — 공통증빙 · 개별증빙 파일과, 적은 것이 없으면 짐작한 ERP 청구서(폴더 이름 · 명단 엑셀 제목)."""
+        fs = reattach_mod.load_folder(self._dirs[row], target=target)
+        self._folder_sets[row] = fs
+        self._reattach_status(row)
+        self._append_log(f"첨부만 다시 올리기 폴더 읽음: {fs.name} — 공통증빙 {len(fs.common)}개 · 개별증빙 {len(fs.person)}개"
+                         + (f" · ERP 청구서 {reattach_mod.plan_for_folder(fs).target_text()}" + (f"({fs.guessed}으로 짐작)" if fs.guessed else "")
+                            if fs.target else " · ERP 청구서는 아직 — 오른쪽 칸에 결의번호나 대표적요를 적으세요"))
+
+    def _reattach_status(self, row: int) -> None:
+        fs = self._folder_sets[row] if row < len(self._folder_sets) else None
+        if fs is None:
+            return
+        self._problems[row] = reattach_mod.plan_for_folder(fs).problems
+        self._set_status(row, "problem" if self._problems[row] else "read")
+
+    def _on_reattach_panel_changed(self) -> None:
+        """오른쪽 칸의 ERP 청구서 칸을 고쳤다 — 표의 줄 · 단추를 다시."""
+        row = self._current
+        if not (0 <= row < len(self._folder_sets)) or self._folder_sets[row] is None or self._erp_running:
+            return
+        self._reattach_status(row)
+        self.reattach_panel.show_problems(self._problems[row])
+        self._refresh_row(row)
+        self._sync_buttons()
+
+    def _reload_reattach(self) -> None:
+        """패널의 [다시 읽기] — 폴더의 서류만 다시 읽고 적어 둔 ERP 청구서는 그대로."""
+        row = self._current
+        if not (0 <= row < len(self._folder_sets)) or self._kind(row) != kinds.REATTACH or self._erp_running:
+            return
+        old = self._folder_sets[row]
+        self._load_reattach(row, target=old.target if old is not None else None)
+        self._refresh_row(row)
+        self._show_form(row)
+        self._sync_buttons()
 
     def _load_card(self, row: int, quiet: bool = False) -> None:
         """카드 폴더를 읽는다(영수증 PDF 글자 · 회의록 · 물품 표). 글자로 못 읽는 증빙(영수증 사진 · 회의록 PDF)은 AI 로 읽도록 뒤 스레드에
@@ -1563,10 +1590,13 @@ class ClaimPage(QWidget):
             return
         self._kinds[row] = kind
         self._cards[row] = None
-        if kind == kinds.CARD and row < len(self._actions):
-            self._actions[row] = ACTION_FILL          # 카드 줄은 첨부만 다시 올리기를 아직 못 한다
+        if kind != kinds.REATTACH:
+            self._folder_sets[row] = None
         if kinds.uses_roster(kind):
             self._load_scholarship(row)
+        elif kind == kinds.REATTACH:
+            self._jobs[row] = None
+            self._load_reattach(row)
         else:
             self._jobs[row] = None
             self._load_card(row)
@@ -1684,10 +1714,6 @@ class ClaimPage(QWidget):
         """중복 확인 띠의 [첨부만 다시 올리기](담당자 2026-10-23 "보완요청 와서 첨부문서 수정해야 한다고 … 그냥 장학금 청구하는 것처럼 파일만 다시 올려달라고") —
         넣기를 멈추고(새 청구서를 띄우지 않는다) 넣기가 끝나면(_on_sch_done) 같은 폴더로 첨부만 다시 올리기를 확인 창 없이 시작한다 — 할 일은 띠에 적혀 있다."""
         self._reattach_pending = self._erp_row
-        if 0 <= self._erp_row < len(self._actions):
-            self._actions[self._erp_row] = ACTION_REATTACH        # 다음부터 ③ 의 큰 단추도 첨부만 다시 올리기
-            if self._current == self._erp_row:
-                self._show_row_action(self._erp_row)
         self._set_state("첨부 다시 올리기로", "info", "넣기를 멈추고 그 청구서의 첨부만 다시 올립니다.")
         self._answer(False)
 
@@ -1828,7 +1854,9 @@ class ClaimPage(QWidget):
         if job is not None:
             self.scholarship_panel.apply_options()
             job.project_no = project
-        plan = reattach_mod.plan_for(kind, self._dirs[row], job=job, project_no=project)
+        plan = reattach_mod.plan_for(kind, self._dirs[row], job=job, project_no=project,
+                                     folder_set=self._folder_sets[row] if row < len(self._folder_sets) else None)
+        folder_mode = plan.mode == reattach_mod.FOLDER
         dry = self.dry_run.isChecked() and not force
         if plan.problems and (not dry or not plan.rows):
             QMessageBox.warning(self, "첨부를 다시 올리기 전에 고칠 것", "\n".join("· " + p for p in plan.problems))
@@ -1838,17 +1866,23 @@ class ClaimPage(QWidget):
                 return
             if not force and not show_report(
                     self, title="첨부만 다시 올리기", tone="warning",
-                    heading=f"청구내역 줄마다 첨부문서를 모두 지우고 다시 올려 [저장] 합니다 — {len(plan.rows)}줄 · [신청] 은 누르지 않습니다",
+                    heading=("청구내역 줄마다 첨부문서를 모두 지우고 공통증빙 + 그 사람의 개별증빙을 올려 [저장] 합니다 — [신청] 은 누르지 않습니다"
+                             if folder_mode else
+                             f"청구내역 줄마다 첨부문서를 모두 지우고 다시 올려 [저장] 합니다 — {len(plan.rows)}줄 · [신청] 은 누르지 않습니다"),
                     summary=plan.summary_lines(), columns=REATTACH_COLUMNS,
                     rows=reattach_rows(reattach_mod.run(None, None, plan, lambda _m: None, dry_run=True)), notes=plan.problems,
-                    footer="앱이 그 과제의 결의서내역에서 대표적요가 같은 임시저장 · 보완요청 청구서를 찾아 [상세조회/변경] 으로 엽니다. "
-                           "줄 다시 열기 · '삭제' 가 기대대로 안 되면 멈추고 위의 노란 띠로 묻습니다. 지운 첨부는 되돌리지 못합니다.",
-                    accept_text=f"첨부만 다시 올리기 ({len(plan.rows)}줄)"):
+                    footer=(f"앱이 그 과제의 결의서내역에서 {plan.target_text()} 의 임시저장 · 보완요청 청구서를 찾아 [상세조회/변경] 으로 열고, "
+                            "청구내역 줄을 차례로 열어 소득자의 이름 · 학번 · 사번을 읽은 뒤 위 묶음을 그 사람의 줄에 나눕니다(개별증빙이 없는 줄은 그대로). "
+                            if folder_mode else
+                            "앱이 그 과제의 결의서내역에서 대표적요가 같은 임시저장 · 보완요청 청구서를 찾아 [상세조회/변경] 으로 엽니다. ")
+                           + "줄 다시 열기 · '삭제' 가 기대대로 안 되면 멈추고 위의 노란 띠로 묻습니다. 지운 첨부는 되돌리지 못합니다.",
+                    accept_text="첨부만 다시 올리기" if folder_mode else f"첨부만 다시 올리기 ({len(plan.rows)}줄)"):
                 return
         self._erp_row = row
         if not dry:
             self._erp_running = True
             self.scholarship_panel.set_locked(True)
+            self.reattach_panel.set_locked(True)
             self._set_status(row, "erp")
             self.busy_changed.emit(True)
             self._set_state("첨부 다시 올리는 중", "info", "브라우저를 건드리지 말고 기다리세요. 앱이 물으면 위의 노란 띠를 따르세요.")
@@ -1867,16 +1901,19 @@ class ClaimPage(QWidget):
         was_running = self._erp_running
         self._erp_running = False
         self.scholarship_panel.set_locked(False)
+        self.reattach_panel.set_locked(False)
         self.stop_button.setEnabled(True)
         if was_running:
             self.busy_changed.emit(False)
         plan = report.plan
         summary = plan.summary_lines() if plan is not None else None
+        folder_mode = plan is not None and plan.mode == reattach_mod.FOLDER
         if report.dry_run:
             self._set_state("미리 봄", "info", "줄마다 지우고 올릴 파일은 표와 [진행 기록] 에 있습니다. 실제로 하려면 '미리 보기만' 체크를 풀고 "
                                              "④ 의 [첨부만 다시 올리기] 를 누르세요.")
             show_report(self, title="첨부만 다시 올리기 — 미리 보기", tone="info",
-                        heading=f"ERP 에 넣지 않았습니다 — 이렇게 합니다 ({len(report.results)}줄)",
+                        heading=("ERP 에 넣지 않았습니다 — 공통증빙은 청구내역의 모든 줄에, 개별증빙은 아래 묶음을 ERP 청구내역에서 이름 · 학번 · 사번이 맞는 줄에"
+                                 if folder_mode else f"ERP 에 넣지 않았습니다 — 이렇게 합니다 ({len(report.results)}줄)"),
                         summary=summary, columns=REATTACH_COLUMNS, rows=reattach_rows(report), notes=plan.problems if plan else None,
                         footer="실제로 하려면 '미리 보기만' 체크를 풀고 [첨부만 다시 올리기] 를 누르세요.")
         elif report.blocked:
@@ -1884,6 +1921,8 @@ class ClaimPage(QWidget):
                 self._set_status(row, "read")
             self._set_state("하지 못함", "warning", report.blocked)
             QMessageBox.warning(self, "첨부를 다시 올리지 못했습니다", report.blocked)
+            if 0 <= row < len(self._folder_sets) and self._folder_sets[row] is not None:
+                self._reattach_status(row)
         else:
             saved = report.saved
             review = report.review_items()
@@ -1901,7 +1940,8 @@ class ClaimPage(QWidget):
                                 + (f" · 결의번호 {report.req_cnt}" if report.req_cnt else "") + (f" ({report.state})" if report.state else "")
                                 + (" · 멈춤" if report.stopped else ""),
                         summary=summary, columns=REATTACH_COLUMNS, rows=reattach_rows(report),
-                        notes=review or report.messages, notes_title="신청 전 확인할 것" if review else "ERP 알림",
+                        notes=(review + report.notes) or report.messages,
+                        notes_title="신청 전 확인할 것" if review or report.notes else "ERP 알림",
                         footer="ERP 에서 청구내역의 첨부를 검토하고 [신청] 을 직접 누르세요 — 앱은 누르지 않습니다.")
         self._sync_buttons()
 
@@ -1964,6 +2004,7 @@ class ClaimPage(QWidget):
             self.ask_banner.hide()
             self.scholarship_panel.set_locked(False)
             self.card_panel.set_locked(False)
+            self.reattach_panel.set_locked(False)
             if 0 <= self._erp_row < len(self._status):
                 self._set_status(self._erp_row, "partial")
         self.busy_changed.emit(self.is_running())
