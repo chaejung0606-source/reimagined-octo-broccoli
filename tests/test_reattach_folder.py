@@ -136,7 +136,8 @@ def test_number_only_person_files_go_to_that_person():
 # ── 실행 ─────────────────────────────────────────────────────────────
 def test_folder_run_reads_rows_and_splits_person_files(tmp_path, monkeypatch):
     """줄을 차례로 열어 소득자를 읽은 뒤(아무것도 바꾸지 않음) — 교과목이 적힌 파일은 그 교과목 줄에만, 교과목이 없는 개인 서류는 그 학생의 모든 줄,
-    동명이인은 파일의 학번, 번호만 적힌 파일도, '이은' 줄에 '이은지' 서류가 붙지 않고, 개별증빙이 없는 줄은 첨부를 지우지 않는다."""
+    동명이인은 파일의 학번, 번호만 적힌 파일도, '이은' 줄에 '이은지' 서류가 붙지 않고, 개별증빙이 없는 줄도 첨부를 지우고 공통증빙만 다시 올린다
+    (담당자 2026-12-11 "첨부된게 있으면 삭제 후 새로 첨부")."""
     folder = _folder(tmp_path, person=PERSON_FILES)
     plan = reattach.plan_for_folder(reattach.load_folder(str(folder), target="223"), "202408470003")
     frame = PeopleSheet()
@@ -152,16 +153,18 @@ def test_folder_run_reads_rows_and_splits_person_files(tmp_path, monkeypatch):
     assert files[1] == ["공문.pdf", "홍길동_자료구조실습 근무일지.pdf", "홍길동_재학증명서.pdf"]
     assert files[2] == ["공문.pdf", "김철수(202400002)_신청서.pdf"]          # 동명이인 — 파일의 학번으로
     assert files[3] == ["공문.pdf", "202400003_통장사본.pdf"]              # 번호만 적힌 파일
-    assert files[5] == ["공문.pdf", "이은지_신청서.pdf"] and files[4] == []   # '이은' 줄에 '이은지' 서류가 붙지 않는다
-    assert report.results[4].status == "skipped" and "그대로" in report.results[4].note
-    assert [r.sheet_row for r in report.results if r.status == "saved"] == [0, 1, 2, 3, 5]
-    assert report.saved == 5 and not report.stopped and not report.blocked
-    # 읽는 동안에는 ○ 만 — 그다음 줄마다 ○ · 삭제 · 저장. 개별증빙이 없는 줄(4)은 읽기만 하고 지우지 않는다
+    assert files[5] == ["공문.pdf", "이은지_신청서.pdf"] and files[4] == ["공문.pdf"]   # '이은' 줄에 '이은지' 서류가 붙지 않는다 — 공통증빙만
+    assert report.results[4].status == "saved" and "공통증빙만" in report.results[4].note
+    assert [r.sheet_row for r in report.results if r.status == "saved"] == [0, 1, 2, 3, 4, 5]
+    assert report.saved == 6 and not report.stopped and not report.blocked
+    # 읽는 동안에는 ○ 만 — 그다음 줄마다 ○ · 삭제 · 저장. 개별증빙이 없는 줄(4)도 옛 첨부를 지우고 공통증빙만
     reading, acting = frame.clicks[:6], frame.clicks[6:]
     assert reading == [f"○{n}" for n in range(6)]
-    assert acting.count("삭제") == 5 and acting.count("저장:저장") == 5 and "○4" not in acting
-    assert frame.files[4] == ["옛.pdf"] and sorted(frame.files[5]) == ["공문.pdf", "이은지_신청서.pdf"]
-    assert any("모르는사람_신청서.pdf" in note for note in report.notes) and any("그대로" in note for note in report.notes)
+    assert acting.count("삭제") == 6 and acting.count("저장:저장") == 6 and "○4" in acting
+    assert frame.files[4] == ["공문.pdf"] and sorted(frame.files[5]) == ["공문.pdf", "이은지_신청서.pdf"]
+    assert all("옛.pdf" not in f for f in frame.files.values())
+    assert any("모르는사람_신청서.pdf" in note for note in report.notes)
+    assert any("1개는 첨부를 지우고 공통증빙만" in note for note in report.notes) and not any("그대로" in note for note in report.notes)
     assert any(line.startswith("확인: 어느 줄의 것인지 모르는 개별증빙") for line in report.lines())
     # 읽기 단계의 기록에는 이름 · 학번을 남기지 않는다
     read_log = next(line for line in logs if "차례로 열어" in line)
@@ -181,6 +184,18 @@ def test_folder_run_without_person_files_puts_common_on_every_row(tmp_path, monk
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
     report = reattach.run(object(), frame, plan, lambda m: None, wait=lambda s: None, dry_run=False)
     assert report.saved == 2 and all(sorted(f) == ["공문.pdf", "명단.pdf"] for f in frame.files.values())
+
+
+def test_folder_run_leaves_a_row_with_nothing_to_attach(tmp_path, monkeypatch):
+    """공통증빙이 없고 그 줄의 개별증빙도 없으면 지우기만 하게 되므로 그 줄은 그대로 — 개별증빙이 있는 줄만 바꾼다."""
+    folder = _folder(tmp_path, person=("홍길동_재학증명서.pdf",), common=())
+    plan = reattach.plan_for_folder(reattach.load_folder(str(folder), target="223"))
+    frame = PeopleSheet(people=[PEOPLE[0], PEOPLE[2]])
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    report = reattach.run(object(), frame, plan, lambda m: None, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in report.results] == ["saved", "skipped"] and "그대로" in report.results[1].note
+    assert frame.files[0] == ["홍길동_재학증명서.pdf"] and frame.files[1] == ["옛.pdf"]
+    assert any("1개는 첨부를 지우지 않고 그대로" in note for note in report.notes)
 
 
 def test_folder_run_leaves_a_row_it_could_not_read(tmp_path, monkeypatch):

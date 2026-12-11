@@ -20,7 +20,8 @@
 사번or학번 등으로 구별") — 명단 엑셀 없이 공통증빙(모든 줄) · 개별증빙(사람마다) 파일만 있고, 청구서는 결의번호나 대표적요로 찾는다(plan_for_folder).
 누구의 줄인지는 ERP 가 안다 — 청구내역 줄을 차례로 열어 입력 칸의 소득자(입금처) 이름 · 학번/사번(#RCV_CD) · 적요를 읽고(read_rows, 읽기만)
 개별증빙 파일을 장학금과 같은 규칙(scholarship.assign_person_files — 긴 이름 먼저 · 동명이인은 번호 · 한 사람의 여러 줄은 적요의 다른 부분(교과목))
-으로 나눈다(folder_rows). 개별증빙이 없는 사람의 줄은 지우지 않고 그대로 둔다 — 그 사람의 첨부가 사라지면 안 된다.
+으로 나눈다(folder_rows). 개별증빙이 없는 사람의 줄도 첨부를 지우고 공통증빙만 다시 올린다(담당자 같은 날 "첨부된게 있으면 삭제 후 새로 첨부") —
+그대로 두는 줄은 누구의 줄인지 못 읽은 줄과 올릴 파일이 하나도 없는 줄뿐이다.
 """
 from __future__ import annotations
 
@@ -156,8 +157,8 @@ class Plan:
             return [f"폴더: {self.name} (첨부만 다시 올리기)",
                     f"ERP 청구서: {self.target_text()} — 진행구분이 임시저장 · 보완요청인 것", project,
                     f"공통증빙 {len(self.common)}개 → 청구내역의 모든 줄 · 개별증빙 {len(self.person)}개 → 이름 · 학번 · 사번이 맞는 줄",
-                    "줄마다 첨부문서를 모두 지우고 다시 올린 뒤 [저장] — 개별증빙이 없는 사람의 줄은 그대로 둡니다"
-                    if self.person else "개별증빙이 없어 모든 줄에 공통증빙만 다시 올립니다"]
+                    "줄마다 첨부문서를 모두 지우고 다시 올린 뒤 [저장] — 개별증빙이 없는 사람의 줄도 지우고 공통증빙만 올립니다"
+                    if self.person else "개별증빙이 없어 모든 줄의 첨부를 지우고 공통증빙만 다시 올립니다"]
         return [f"폴더: {self.name} ({self.kind_name})",
                 f"대표적요: {self.summary or '—'}", project,
                 f"줄 {len(self.rows)}개 · 붙일 파일 {self.files_total()}개 — 줄마다 첨부문서를 모두 지우고 다시 올린 뒤 [저장]"]
@@ -391,7 +392,8 @@ def distinct_parts(texts: list[str]) -> list[str]:
 def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
     """ERP 에서 읽은 줄(RowInfo)로 줄마다 붙일 파일을 정한다 — 공통증빙은 모든 줄, 개별증빙은 scholarship.assign_person_files 의 규칙
     (이름이 든 파일 → 그 사람, '이은' · '이은지' 는 긴 이름, 동명이인은 파일 경로의 학번 · 사번, 이름이 없으면 학번 · 사번만으로도,
-    한 사람의 여러 줄은 경로에 그 줄의 다른 부분(교과목)이 적힌 줄만 — 없으면 그 사람의 모든 줄). (줄이 정해진 계획, 확인할 것)."""
+    한 사람의 여러 줄은 경로에 그 줄의 다른 부분(교과목)이 적힌 줄만 — 없으면 그 사람의 모든 줄). 개별증빙이 없는 사람의 줄은 공통증빙만.
+    (줄이 정해진 계획, 확인할 것)."""
     from . import roster as roster_mod
     from . import scholarship
     keys = [(_squash(i.name or i.owner), i.number or f"#{i.index}") for i in infos]
@@ -417,19 +419,26 @@ def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
             rows.append(RowPlan(k, f"{k + 1}번째 줄", "", [], "줄을 열지 못해 누구의 줄인지 모름 — 그대로 둠(" + info.why + ")", others))
             continue
         mine = assigned.get(k, [])
-        if plan.person and not mine:
-            rows.append(RowPlan(k, label, info.ptcl, [], "개별증빙에 이 줄(이름 · 학번 · 사번)의 서류가 없어 그대로 둠", others))
+        files = list(plan.common) + list(mine)
+        if not files:                                # 올릴 것이 하나도 없으면 지우기만 하게 되므로 그 줄은 그대로
+            rows.append(RowPlan(k, label, info.ptcl, [], "공통증빙도 이 줄의 개별증빙도 없어 그대로 둠", others))
             continue
-        rows.append(RowPlan(k, label, info.ptcl, list(plan.common) + list(mine), "", others))
+        # 개별증빙이 없는 사람의 줄도 첨부를 지우고 공통증빙만 다시 올린다(담당자 2026-12-11 "첨부된게 있으면 삭제 후 새로 첨부")
+        note = "개별증빙에 이 줄(이름 · 학번 · 사번)의 서류가 없어 공통증빙만 다시 올림" if plan.person and not mine else ""
+        rows.append(RowPlan(k, label, info.ptcl, files, note, others))
     notes = []
     if unmatched:
         base = plan.person_base or plan.folder
         names = ", ".join(os.path.relpath(f, base) for f in unmatched[:8]) + (" …" if len(unmatched) > 8 else "")
         notes.append(f"어느 줄의 것인지 모르는 개별증빙 {len(unmatched)}개는 붙이지 않았습니다(파일 이름에 그 사람의 이름이나 학번 · 사번을 넣으세요)"
                      + FILES_MARK + names)
-    left = [r for r in rows if not r.files and r.note.startswith("개별증빙에")]
+    common_only = [r for r in rows if r.files and r.note.startswith("개별증빙에")]
+    if common_only:
+        notes.append(f"개별증빙에 서류가 없는 줄 {len(common_only)}개는 첨부를 지우고 공통증빙만 다시 올렸습니다"
+                     "(그 사람의 서류가 있으면 파일 이름에 이름이나 학번 · 사번을 넣고 다시 하세요)")
+    left = [r for r in rows if not r.files and r.note.startswith("공통증빙도")]
     if left:
-        notes.append(f"개별증빙에 서류가 없는 줄 {len(left)}개는 첨부를 지우지 않고 그대로 두었습니다")
+        notes.append(f"공통증빙도 개별증빙도 없는 줄 {len(left)}개는 첨부를 지우지 않고 그대로 두었습니다")
     return replace(plan, rows=rows), notes
 
 

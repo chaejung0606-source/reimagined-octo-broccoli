@@ -1872,7 +1872,7 @@ class ClaimPage(QWidget):
                     summary=plan.summary_lines(), columns=REATTACH_COLUMNS,
                     rows=reattach_rows(reattach_mod.run(None, None, plan, lambda _m: None, dry_run=True)), notes=plan.problems,
                     footer=(f"앱이 그 과제의 결의서내역에서 {plan.target_text()} 의 임시저장 · 보완요청 청구서를 찾아 [상세조회/변경] 으로 열고, "
-                            "청구내역 줄을 차례로 열어 소득자의 이름 · 학번 · 사번을 읽은 뒤 위 묶음을 그 사람의 줄에 나눕니다(개별증빙이 없는 줄은 그대로). "
+                            "청구내역 줄을 차례로 열어 소득자의 이름 · 학번 · 사번을 읽은 뒤 위 묶음을 그 사람의 줄에 나눕니다(개별증빙이 없는 사람의 줄은 공통증빙만). "
                             if folder_mode else
                             "앱이 그 과제의 결의서내역에서 대표적요가 같은 임시저장 · 보완요청 청구서를 찾아 [상세조회/변경] 으로 엽니다. ")
                            + "줄 다시 열기 · '삭제' 가 기대대로 안 되면 멈추고 위의 노란 띠로 묻습니다. 지운 첨부는 되돌리지 못합니다.",
