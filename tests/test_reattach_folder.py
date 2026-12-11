@@ -144,8 +144,16 @@ def test_folder_run_reads_rows_and_splits_person_files(tmp_path, monkeypatch):
     uploads: list[list[str]] = []
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, uploads))
     logs: list[str] = []
-    report = reattach.run(object(), frame, plan, logs.append, ask=lambda m: False, wait=lambda s: None, dry_run=False,
+    asked: list[tuple[str, list[str]]] = []
+
+    def ask(message: str) -> bool:
+        asked.append((message, list(frame.clicks)))
+        return "어느 청구내역 줄의 것인지" in message       # 어느 줄 것인지 모르는 파일 — 그 파일 없이 이어 간다
+
+    report = reattach.run(object(), frame, plan, logs.append, ask=ask, wait=lambda s: None, dry_run=False,
                           req_cnt="223", state="보완요청")
+    # 지우기 전에 한 번 묻는다 — 그때는 줄을 읽기만 했다(○ 뿐), 파일 이름은 노란 띠에만
+    assert len(asked) == 1 and "모르는사람_신청서.pdf" in asked[0][0] and all(c.startswith("○") for c in asked[0][1])
     assert [r.label for r in report.results] == ["홍길동 (자료구조)", "홍길동 (자료구조실습)", "김철수 · 3번째 줄", "김철수 · 4번째 줄",
                                                   "이은", "이은지"]
     files = [[os.path.basename(f) for f in r.files] for r in report.results]
@@ -184,6 +192,79 @@ def test_folder_run_without_person_files_puts_common_on_every_row(tmp_path, monk
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
     report = reattach.run(object(), frame, plan, lambda m: None, wait=lambda s: None, dry_run=False)
     assert report.saved == 2 and all(sorted(f) == ["공문.pdf", "명단.pdf"] for f in frame.files.values())
+
+
+# ── 미리 보기와 실제가 같게(담당자 2026-12-11 "미리보기랑 실제 첨부된 파일이 다릅니다") ──────────────────
+TRIP = "출장비 지급(26.11.17-21. 시험 출장)"
+TRAVELERS = [(f"출장기간 : 2026-11-17 ~ 2026-11-21/ 출장지 : 가나/ 목적 : 다라", nm, no, "100,000")
+             for nm, no in (("김동현", "952101"), ("김민숙", "952130"), ("방석훈", "952140"), ("방주희", "952150"))]
+TRIP_FILES = ("김동현 국내 출장신청서.pdf", "김동현 출장증빙_26.11.18-20_2.pdf",
+              "김민숙 국내 출장신청서(방주희 외,11_17~21).pdf", "김민숙 출장증빙_26.11.17-21.pdf",
+              "방석훈 국내 출장신청서(방주희 외,11_17~21).pdf", "방석훈 출장증빙_26.11.17-21.pdf",
+              "방주희 국내 출장신청서(방주희 외,11_17~21).pdf", "방주희 출장증빙_26.11.17-21.pdf")
+
+
+def test_two_names_in_a_file_name_go_to_the_name_at_the_front(tmp_path):
+    """'김민숙 국내 출장신청서(방주희 외,…).pdf' 는 김민숙 것 — 전에는 두 사람에 걸려 어느 줄에도 붙지 않았고 옛 첨부만 지워졌다."""
+    people = [roster.Person(nm, no) for _t, nm, no, _a in TRAVELERS]
+    files = [str(tmp_path / f) for f in TRIP_FILES]
+    assigned, unmatched = scholarship.assign_person_files(files, str(tmp_path), people)
+    assert unmatched == []
+    assert {k: [os.path.basename(f) for f in v] for k, v in assigned.items()} == {
+        0: list(TRIP_FILES[0:2]), 1: list(TRIP_FILES[2:4]), 2: list(TRIP_FILES[4:6]), 3: list(TRIP_FILES[6:8])}
+    # 차례 번호가 앞에 붙어도 · 하위 폴더 이름이 맨 앞이어도 · '이은' 과 '이은지' 는 긴 이름
+    more = [roster.Person("이은", "202400004"), roster.Person("이은지", "202400005")]
+    cases = {"01_김민숙 신청서(방주희 외).pdf": 1, "김민숙/출장신청서(방주희 외).pdf": 1, "(2) 이은지_신청서(이은 대리).pdf": 5}
+    for name, owner in cases.items():
+        got, left = scholarship.assign_person_files([str(tmp_path / name)], str(tmp_path), people + more)
+        assert list(got) == [owner] and left == [], name
+    # 맨 앞에 이름이 없거나 · 칸마다 맨 앞의 이름이 다르면 정하지 않는다(사람이 정한다)
+    for name in ("출장신청서(김민숙, 방주희).pdf", "김민숙/방주희 출장신청서.pdf"):
+        got, left = scholarship.assign_person_files([str(tmp_path / name)], str(tmp_path), people)
+        assert got == {} and len(left) == 1, name
+
+
+def test_preview_groups_follow_the_same_rule_as_the_real_split(tmp_path):
+    """③ 의 미리 보기 묶음과 ERP 에서 실제로 나누는 것이 같다 — 이름이 둘이면 맨 앞, 맨 앞이 서류 낱말이면 경로 안의 이름."""
+    folder = _folder(tmp_path, person=TRIP_FILES + ("근무일지_김동현.pdf", "02_방석훈 사진.pdf"))
+    fs = reattach.load_folder(str(folder), target="223")
+    groups = {label: sorted(os.path.basename(f) for f in files) for label, files in fs.groups()}
+    assert set(groups) == {"김동현", "김민숙", "방석훈", "방주희"}
+    assert groups["김민숙"] == sorted(TRIP_FILES[2:4]) and "근무일지_김동현.pdf" in groups["김동현"]
+    assert "02_방석훈 사진.pdf" in groups["방석훈"]
+    people = [roster.Person(nm, no) for _t, nm, no, _a in TRAVELERS]
+    assigned, unmatched = scholarship.assign_person_files(fs.person, fs.person_base, people)
+    assert unmatched == []
+    assert {people[k].name: sorted(os.path.basename(f) for f in v) for k, v in assigned.items()} == groups
+
+
+def test_folder_run_puts_the_front_name_file_on_that_row_without_asking(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, name=TRIP, person=TRIP_FILES, common=(f"{TRIP}.pdf",))
+    plan = reattach.plan_for_folder(reattach.load_folder(str(folder), target="223"))
+    frame = PeopleSheet(people=TRAVELERS)
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    asked: list[str] = []
+    report = reattach.run(object(), frame, plan, lambda m: None, ask=lambda m: asked.append(m) or False, wait=lambda s: None,
+                          dry_run=False)
+    assert asked == [] and report.saved == 4 and not report.notes
+    assert sorted(frame.files[1]) == sorted([f"{TRIP}.pdf", *TRIP_FILES[2:4]])
+
+
+def test_folder_run_asks_before_deleting_when_a_file_fits_no_row(tmp_path, monkeypatch):
+    """어느 줄의 것인지 모르는 개별증빙이 있으면 지우기 전에 묻는다 — [멈추기] 면 ERP 에서 아무것도 바꾸지 않는다."""
+    folder = _folder(tmp_path, person=("홍길동_자료구조 근무일지.pdf", "출장신청서(홍길동, 김철수).pdf"))
+    plan = reattach.plan_for_folder(reattach.load_folder(str(folder), target="223"))
+    frame = PeopleSheet(people=[PEOPLE[0], PEOPLE[2]])
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    logs: list[str] = []
+    asked: list[str] = []
+    report = reattach.run(object(), frame, plan, logs.append, ask=lambda m: asked.append(m) or False, wait=lambda s: None,
+                          dry_run=False)
+    assert len(asked) == 1 and "출장신청서(홍길동, 김철수).pdf" in asked[0] and "아무것도 바꾸지 않았습니다" in asked[0]
+    assert report.stopped and report.saved == 0 and "아무것도 바꾸지 않았습니다" in report.blocked
+    assert "삭제" not in frame.clicks and not frame.saved and frame.files[0] == ["옛.pdf"] and frame.files[1] == ["옛.pdf"]
+    assert all(r.status == "waiting" for r in report.results)
+    assert not any("홍길동" in line or "김철수" in line for line in logs)     # 파일 이름(사람 이름)은 노란 띠에만
 
 
 def test_folder_run_leaves_a_row_with_nothing_to_attach(tmp_path, monkeypatch):

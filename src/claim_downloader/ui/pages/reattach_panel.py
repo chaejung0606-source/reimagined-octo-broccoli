@@ -28,7 +28,8 @@ from ..widgets import Field, WrapLabel, muted_label
 COLUMNS = [("구분", 76), ("이름 · 번호", 150), ("파일", 52), ("파일 이름", None)]
 
 HOW = ("앱이 그 과제의 결의서내역에서 이 청구서(임시저장 · 보완요청)를 찾아 열고, 청구내역 줄마다 소득자(입금처)의 이름 · 학번 · 사번을 읽어 "
-       "개별증빙을 그 사람의 줄에 나눕니다. 공통증빙은 모든 줄에 붙습니다. 개별증빙이 없는 사람의 줄도 첨부를 지우고 공통증빙만 다시 올립니다.")
+       "개별증빙을 그 사람의 줄에 나눕니다 — 파일 이름에 이름이 둘이면 맨 앞의 이름. 공통증빙은 모든 줄에 붙습니다. "
+       "개별증빙이 없는 사람의 줄도 첨부를 지우고 공통증빙만 다시 올립니다. 어느 줄의 것인지 모르는 파일이 있으면 지우기 전에 묻습니다.")
 
 
 class ReattachPanel(QWidget):
@@ -123,7 +124,8 @@ class ReattachPanel(QWidget):
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(r, c, item)
         self.files_note.setText(f"공통증빙 {len(folder_set.common)}개 · 개별증빙 {len(folder_set.person)}개"
-                                + (f"(묶음 {len(folder_set.groups())}개 — 파일 이름 앞부분으로 묶어 보인 것)" if folder_set.person else ""))
+                                + (f"(묶음 {len(folder_set.groups())}개 — 파일 이름 맨 앞의 이름 · 학번 · 사번으로 묶음. ERP 청구내역에 그 사람이 없으면 "
+                                   "붙이기 전에 묻습니다)" if folder_set.person else ""))
 
     def show_problems(self, problems: list[str]) -> None:
         self.problems.setText("\n".join("· " + p for p in problems))

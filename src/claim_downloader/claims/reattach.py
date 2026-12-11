@@ -19,7 +19,7 @@
 ② 폴더(FOLDER, 담당자 2026-12-11 — 일반청구 ① 의 '첨부만 다시 올리기' 카드: "공통증빙, 개별증빙으로 폴더에 서류 정리" · "개별증빙은 이름,
 사번or학번 등으로 구별") — 명단 엑셀 없이 공통증빙(모든 줄) · 개별증빙(사람마다) 파일만 있고, 청구서는 결의번호나 대표적요로 찾는다(plan_for_folder).
 누구의 줄인지는 ERP 가 안다 — 청구내역 줄을 차례로 열어 입력 칸의 소득자(입금처) 이름 · 학번/사번(#RCV_CD) · 적요를 읽고(read_rows, 읽기만)
-개별증빙 파일을 장학금과 같은 규칙(scholarship.assign_person_files — 긴 이름 먼저 · 동명이인은 번호 · 한 사람의 여러 줄은 적요의 다른 부분(교과목))
+개별증빙 파일을 장학금과 같은 규칙(scholarship.assign_person_files — 긴 이름 먼저 · 이름이 둘이면 맨 앞 · 동명이인은 번호 · 한 사람의 여러 줄은 적요의 다른 부분(교과목))
 으로 나눈다(folder_rows). 개별증빙이 없는 사람의 줄도 첨부를 지우고 공통증빙만 다시 올린다(담당자 같은 날 "첨부된게 있으면 삭제 후 새로 첨부") —
 그대로 두는 줄은 누구의 줄인지 못 읽은 줄과 올릴 파일이 하나도 없는 줄뿐이다.
 """
@@ -34,7 +34,8 @@ from dataclasses import dataclass, field, replace
 from . import attach, kinds
 from .form import PICK_EL_JS, PROBE_JS, read_state, save_draft
 from .payee import wait_until
-from .scholarship import MAX_ASKS, Ask, _read_sheet
+from ..share_log import _DOC_WORD as DOC_WORD
+from .scholarship import _LEAD_SKIP, MAX_ASKS, Ask, _read_sheet
 
 STATE_WORDS = ("임시저장", "보완")      # 결의서내역 진행구분 — 이 상태의 청구서만(담당자 2026-10-23: "임시저장이거나 보완요청이 온 상태")
 # 넣기 전 중복 확인 띠(session._duplicate_check)의 셋째 단추 글 — 물음에 이 글이 들어 있으면 일반청구 화면이 그 단추를 보인다(ui/pages/claim.py)
@@ -104,6 +105,9 @@ def _squash(text) -> str:
     return re.sub(r"\s+", "", str(text or ""))
 
 
+NAME_KEY = re.compile(r"[가-힣]{2,4}|\d{6,}")      # 미리 보기 묶음 이름이 사람(이름 · 학번 · 사번)으로 보이는지
+
+
 # ── 계획 ───────────────────────────────────────────────────────────────
 @dataclass
 class RowPlan:
@@ -136,6 +140,7 @@ class Plan:
     common: list[str] = field(default_factory=list)        # FOLDER: 공통증빙(모든 줄에)
     person: list[str] = field(default_factory=list)        # FOLDER: 개별증빙(이름 · 학번 · 사번으로 그 사람의 줄에)
     person_base: str = ""      # FOLDER: 개별증빙 파일 경로를 견줄 때 뗄 앞부분(개별증빙 폴더)
+    unmatched: list[str] = field(default_factory=list)     # FOLDER: ERP 를 읽은 뒤 어느 줄에도 붙지 않는 개별증빙(folder_rows)
 
     @property
     def name(self) -> str:
@@ -228,17 +233,28 @@ class FolderSet:
 
     def groups(self) -> list[tuple[str, list[str]]]:
         """개별증빙을 미리 보기용으로 묶는다 — 하위 폴더면 그 이름, 바로 아래 파일이면 이름 앞부분('홍길동_근무일지' → '홍길동').
-        실제로 어느 줄에 붙는지는 ERP 청구내역을 읽은 뒤 정한다(folder_rows)."""
-        out: dict[str, list[str]] = {}
+        실제로 어느 줄에 붙는지는 ERP 청구내역을 읽은 뒤 정하는데(folder_rows → scholarship.assign_person_files), 미리 보기가 그와 어긋나지 않게
+        같은 규칙으로 묶는다: 맨 앞이 이름이 아닌 파일('근무일지_홍길동')은 경로 안의 이름으로, 이름이 둘 든 파일은 맨 앞의 이름으로
+        (담당자 2026-12-11 "미리보기랑 실제 첨부된 파일이 다릅니다")."""
         base = self.person_base or self.folder
+        entries: list[tuple[str, str, str]] = []
         for path in self.person:
             rel = os.path.relpath(path, base).replace("\\", "/")
             head, _, rest = rel.partition("/")
-            if rest:
-                key = head
-            else:
-                stem = os.path.splitext(head)[0]
-                key = re.split(r"[_\s\-(（·,]+", stem.strip())[0] or stem
+            stem = head if rest else os.path.splitext(head)[0]
+            stem = _LEAD_SKIP.sub("", stem.strip()) or stem
+            key = re.split(r"[_\s\-(（·,]+", stem.strip())[0] or stem
+            entries.append((path, rel, key))
+        # 이름으로 보이는 묶음 — 한글 2~4자(서류 낱말이 아닌 것)나 6자리 넘는 학번 · 사번. ERP 의 소득자 이름은 넣기 전에는 모른다
+        names = {key for _p, _r, key in entries if NAME_KEY.fullmatch(key) and not DOC_WORD.search(key)}
+        out: dict[str, list[str]] = {}
+        for path, rel, key in entries:
+            if key not in names:
+                squashed = _squash(rel)
+                found = [n for n in names if n in squashed]
+                found = [n for n in found if not any(n != other and n in other for other in found)]
+                if len(found) == 1:
+                    key = found[0]
             out.setdefault(key, []).append(path)
         return list(out.items())
 
@@ -439,7 +455,7 @@ def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
     left = [r for r in rows if not r.files and r.note.startswith("공통증빙도")]
     if left:
         notes.append(f"공통증빙도 개별증빙도 없는 줄 {len(left)}개는 첨부를 지우지 않고 그대로 두었습니다")
-    return replace(plan, rows=rows), notes
+    return replace(plan, rows=rows, unmatched=list(unmatched)), notes
 
 
 # ── 결과 ───────────────────────────────────────────────────────────────
@@ -670,6 +686,18 @@ def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sh
     return True, ""
 
 
+def _go_without(plan: Plan, ask: Ask, log: Callable[[str], None]) -> bool:
+    """어느 줄에도 붙지 않는 개별증빙이 있으면 지우기 전에 묻는다 — 이어 가면 그 사람 줄의 옛 첨부가 지워지고 이 파일 없이 올라간다
+    (담당자 2026-12-11: 이름이 둘 든 출장신청서가 붙지 않은 채 옛 첨부가 지워졌다). 파일 이름(사람 이름이 든)은 노란 띠에만, 기록에는 수만."""
+    base = plan.person_base or plan.folder
+    names = "\n".join("  · " + os.path.relpath(f, base) for f in plan.unmatched[:10]) + ("\n  …" if len(plan.unmatched) > 10 else "")
+    log(f"개별증빙 {len(plan.unmatched)}개가 어느 줄의 것인지 몰라 묻습니다 — 아직 ERP 에서 아무것도 바꾸지 않았습니다")
+    return bool(ask(f"개별증빙 {len(plan.unmatched)}개가 어느 청구내역 줄의 것인지 모릅니다 — 파일 이름에 청구내역 소득자의 이름 · 학번 · 사번이 없거나, "
+                    f"두 사람이 들어 있습니다:\n{names}\n\n아직 ERP 에서 아무것도 바꾸지 않았습니다. 이어 가면 줄마다 옛 첨부를 지우고 "
+                    "이 파일 없이 올립니다.\n[멈추기] 뒤 파일 이름 맨 앞에 그 사람의 이름(또는 학번 · 사번)을 두고 다시 하거나, "
+                    "이 파일 없이 올리려면 [계속]."))
+
+
 def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = None, wait: Callable[[float], None] = time.sleep,
         messages: list[str] | None = None, should_stop: Callable[[], bool] = lambda: False, on_row=None,
         dry_run: bool = True, req_cnt: str = "", state: str = "") -> ReattachReport:
@@ -708,6 +736,16 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
             log("확인: " + note.split(FILES_MARK)[0])         # 파일 이름은 결과 창에만 — 기록에 사람 이름이 남지 않게
         report.results = [RowResult(rp.index, rp.label, files=list(rp.files), note=rp.note,
                                     status="skipped" if not rp.files else "planned") for rp in plan.rows]
+        # 바꿀 줄이 있을 때만 묻는다 — 줄을 하나도 못 읽었으면 어차피 아무것도 지우지 않는다
+        if plan.unmatched and any(rp.files for rp in plan.rows) and not _go_without(plan, ask, log):
+            report.stopped = True
+            report.blocked = (f"멈춤 — 개별증빙 {len(plan.unmatched)}개가 어느 줄의 것인지 몰라 ERP 에서 아무것도 바꾸지 않았습니다. "
+                              "파일 이름 맨 앞에 그 사람의 이름(또는 학번 · 사번)을 두고 다시 하세요")
+            for res in report.results:
+                if res.status == "planned":
+                    res.status = "waiting"
+            log(report.blocked)
+            return report
         hits = {k: [rp.index] for k, rp in enumerate(plan.rows) if rp.files}
     else:
         hits = match_rows(plan, sheet_rows)

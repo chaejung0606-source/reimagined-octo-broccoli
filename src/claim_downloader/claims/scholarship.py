@@ -440,6 +440,26 @@ def _rows_of_group(key: str, people: list[roster_mod.Person]) -> list[int]:
     return rows if len(students) == 1 else []
 
 
+_LEAD_SKIP = re.compile(r"^[\s\d._\-()\[\]{}（）·,]+")     # 파일 이름 앞의 차례 번호 '01_' · '1. ' · '(2)' 는 건너뛴다
+
+
+def lead_names(rel: str, names: list[str]) -> list[str]:
+    """경로(개별증빙 폴더 기준)의 칸마다 — 하위 폴더 이름 · 파일 이름 — 맨 앞에 오는 이름. names 는 _squash 한 이름들.
+    한 칸 맨 앞에 둘이 걸리면('이은' · '이은지') 긴 이름."""
+    out: list[str] = []
+    parts = [p for p in str(rel).replace("\\", "/").split("/") if p]
+    for n, part in enumerate(parts):
+        if n == len(parts) - 1:
+            part = os.path.splitext(part)[0]
+        head = _squash(_LEAD_SKIP.sub("", part))
+        hits = [name for name in names if name and head.startswith(name)]
+        if hits:
+            best = max(hits, key=len)
+            if best not in out:
+                out.append(best)
+    return out
+
+
 def assign_person_files(files: list[str], base: str, people: list[roster_mod.Person]) -> tuple[dict[int, list[str]], list[str]]:
     """개별증빙 파일을 학생에게 — 파일명이나 상위 폴더 이름에 이름이 들어 있으면 그 학생. 같은 이름이 둘이면 학번으로 가린다.
     이름이 없으면 명단의 소학회명(동아리 · 팀)으로 찾는다(_rows_of_group)."""
@@ -455,6 +475,12 @@ def assign_person_files(files: list[str], base: str, people: list[roster_mod.Per
         # '이은' 과 '이은지' 처럼 한 이름이 다른 이름에 들어 있으면 긴 이름만 — 둘 다 걸려 '어느 학생 것인지 모름' 이 되면 고칠 길이 없었다(2026-11-16 검수)
         found = [name for name in by_name if name and name in key]
         found = [name for name in found if not any(name != other and name in other for other in found)]
+        if len(found) > 1:
+            # 이름이 둘 이상이면 파일 이름(또는 하위 폴더 이름) 맨 앞의 이름이 그 사람 — '김민숙 국내 출장신청서(방주희 외,…).pdf' 는 김민숙 것.
+            # 전에는 두 사람에 걸려 아무 줄에도 붙지 않았고, 첨부만 다시 올리기가 옛 첨부를 지운 뒤 이 파일 없이 올렸다(담당자 2026-12-11)
+            leads = lead_names(rel, found)
+            if len(leads) == 1:
+                found = leads
         for name in found:
             hits.update(_rows_of_student(key, by_name[name], people))
         if not hits:
