@@ -182,6 +182,7 @@ class EvidenceTable(QTableWidget):
         self.scanned: list[bool] = []              # 글자 없는 그림 · 스캔 영수증 줄 — 칸이 파일 이름으로 다 찼어도 AI 가 한 번 본다(영수증이 여럿이면 나눈다)
         self.keys: list[str] = []                  # 줄마다 영수증 승인번호(같은 영수증이 두 파일에 있으면 한 번만 — model.dedupe)
         self.ai_rows: list[bool] = []              # 줄마다 AI(Claude Code)가 그림 · 스캔 영수증에서 읽은 값이 들었는지
+        self.points: list[tuple | None] = []       # 줄마다 (앱이 적은 금액, 포인트 · 마일리지로 낸 금액) — 금액에서 이미 뺐다. 사람이 금액을 고치면 쓰지 않는다
         self.year = lambda: date.today().year      # 화면이 출장 시작일의 해로 바꿔 끼운다 — '0528' 같은 이름의 해
         self.places = lambda: []                   # 화면이 출장지 목록으로 바꿔 끼운다 — 파일 경로로 출장지를 짐작
         self.people = lambda: []                   # 화면이 출장자 목록으로 바꿔 끼운다 — 파일 이름 맨 앞의 이름으로 출장자를 짐작
@@ -236,7 +237,11 @@ class EvidenceTable(QTableWidget):
                 empty = not item.text().strip()
                 missing = missing or empty
                 item.setData(UNCLEAR_ROLE, empty)
-                item.setToolTip(f"{label}을(를) 확인해 적어 주세요" if empty else "")
+                hint = f"{label}을(를) 확인해 적어 주세요"
+                if empty:
+                    item.setToolTip(hint)
+                elif item.toolTip() == hint:
+                    item.setToolTip("")                # 채운 칸 — 'AI 가 읽은 값' · '포인트 … 뺐습니다' 같은 말풍선은 둔다
             rows += missing
         self.blockSignals(False)
         return rows
@@ -283,6 +288,7 @@ class EvidenceTable(QTableWidget):
         self.scanned.append(ev.scanned and ev.part is None and self.kind in self.SPLIT_KINDS)
         self.keys.append(ev.receipt_key)
         self.ai_rows.append(False)
+        self.points.append((ev.amount, ev.points) if ev.points and ev.amount is not None else None)
         row = self.rowCount()
         self.insertRow(row)
         name = QTableWidgetItem(model.shown_name(path, self.root()) + (f" ({ev.part + 1}번째 영수증)" if ev.part is not None else ""))
@@ -296,6 +302,7 @@ class EvidenceTable(QTableWidget):
             self.setItem(row, 2, QTableWidgetItem(model.other_label(path, self.people())))
         elif self.kind != model.STAY:
             self.setItem(row, 2, QTableWidgetItem(f"{ev.amount:,}" if ev.amount is not None else ""))
+            self._points_tip(row)
         if self.kind in PLACE_COL:
             self.setItem(row, PLACE_COL[self.kind], QTableWidgetItem(model.match_place(str(path), self.places())))
         if self.kind == model.PUBLIC:
@@ -340,6 +347,7 @@ class EvidenceTable(QTableWidget):
         self.scanned.clear()
         self.keys.clear()
         self.ai_rows.clear()
+        self.points.clear()
         self.changed.emit()
 
     def sync(self, paths: list[Path], year: int, changed: set) -> tuple[int, int]:
@@ -359,9 +367,19 @@ class EvidenceTable(QTableWidget):
             self.changed.emit()
         return len(drop), len(new)
 
+    def _points_tip(self, row: int, before: str = "") -> None:
+        """금액 칸 말풍선 — 포인트 · 마일리지로 낸 금액을 뺐으면 그 금액(담당자 2026-12-11 보완 요청 "철도운임을 포인트로 결제한 금액은 청구금액에서 제외")."""
+        pair = self.points[row] if row < len(self.points) else None
+        item = self.item(row, 2)
+        if not pair or item is None:
+            return
+        note = (f"포인트 · 마일리지로 낸 {pair[1]:,}원은 뺐습니다(영수증 합계 {pair[0] + pair[1]:,}원) — "
+                f"출장증빙에는 '(포인트 {pair[1]:,}원 제외)' 로 적습니다")
+        item.setToolTip(f"{before}\n{note}" if before else note)
+
     def _drop(self, row: int) -> None:
         self.removeRow(row)
-        for column in (self.paths, self.parts, self.pieces, self.several, self.scanned, self.keys, self.ai_rows):
+        for column in (self.paths, self.parts, self.pieces, self.several, self.scanned, self.keys, self.ai_rows, self.points):
             del column[row]
 
     # 항목마다 AI 로 채울 칸(칸 번호 → 읽은 값의 이름) — 비어 있는 칸만 채운다
@@ -442,6 +460,8 @@ class EvidenceTable(QTableWidget):
                 if not text or item.text().strip() == text:
                     continue
                 item.setText(text)
+                if key == "amount" and found.get("points"):
+                    self.points[row] = (value, found["points"])
                 if key == "date":
                     item.setData(AUTO_ROLE, text)       # 앱(AI)이 적은 일자 — 나중에 영수증마다 나눌 때 사람이 적은 것으로 보지 않게
                     item.setData(ONE_DAY_ROLE, None)
@@ -451,6 +471,8 @@ class EvidenceTable(QTableWidget):
                                     "영수증마다 파일을 나누면 일자별로 묶입니다")
                 else:
                     item.setToolTip("영수증에서 AI(Claude Code)가 읽은 값 — 다르면 고치세요")
+                if key == "amount":
+                    self._points_tip(row, item.toolTip())
                 count += 1
             if count:
                 self.ai_rows[row] = True
@@ -513,7 +535,7 @@ class EvidenceTable(QTableWidget):
                 amount=receipt.get("amount") if self.kind != model.STAY else None, part=i, pieces=len(receipts),
                 origin=receipt.get("origin", "") if self.kind == model.PUBLIC else "", goal=receipt.get("goal", "") if self.kind == model.PUBLIC else "",
                 shop_region=(model.region_of(receipt.get("address", "")) or shop) if self.kind == model.STAY else "",
-                receipt_key=receipt.get("approvalNo", "")))
+                receipt_key=receipt.get("approvalNo", ""), points=receipt.get("points") if self.kind != model.STAY else None))
             new = self.rowCount() - 1
             self.ai_rows[new] = True
             self.item(new, self.person_col).setText(person)
@@ -532,6 +554,8 @@ class EvidenceTable(QTableWidget):
                 item = self.item(new, col)
                 if wanted and item is not None and item.text().strip():
                     item.setToolTip(tip)
+                    if col == 2:
+                        self._points_tip(new, tip)
                     count += 1
         self.blockSignals(False)
         undated = sum(1 for r in receipts if not r.get("date"))
@@ -619,6 +643,8 @@ class EvidenceTable(QTableWidget):
                 ev.label = cell(2).strip()
             elif self.kind != model.STAY:
                 ev.amount = _parse_int(cell(2))
+                pair = self.points[row]
+                ev.points = pair[1] if pair and pair[0] == ev.amount else None   # 사람이 금액을 고쳤으면 포인트 글을 붙이지 않는다
             if self.kind in PLACE_COL:
                 ev.place = cell(PLACE_COL[self.kind]).strip()
             if self.kind == model.PUBLIC:
@@ -2049,6 +2075,9 @@ class TravelPage(QWidget):
                 mark = (ai_read.file_key(path), ai_read.signature(path))
                 if cached is not None and mark not in self._ai_tried and ai_read.available() and table.one_of_two(path, cached):
                     cached = None                       # 전 판이 한 장으로 읽은 그림인데 영수증 둘로 오려진다 — 다시 읽는다(한 번)
+                elif (cached is not None and kind in (model.PUBLIC, model.LODGING) and mark not in self._ai_tried
+                      and ai_read.available() and ai_read.older(path, ai_read.POINTS_V)):
+                    cached = None                       # 포인트 결제를 금액에 넣었을 수 있는 전 판의 승차권 · 숙박 영수증 — 한 번 다시 읽는다(2026-12-11)
                 if cached is not None:
                     filled += table.apply_ai(path, ai_read.summary(kind, cached))
                     continue

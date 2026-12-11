@@ -36,8 +36,10 @@ from . import model
 TIMEOUT_SEC = 900
 CACHE_NAME = "_출장AI읽기.json"
 CACHE_LIMIT = 600
-READ_V = 4                   # 3: 한 그림에 나란히 든 매출전표도 한 장씩(2026-11-24) — 그 전에 한 장으로 읽은 그림이 둘로 오려지면 다시 읽는다(older)
+READ_V = 5                   # 3: 한 그림에 나란히 든 매출전표도 한 장씩(2026-11-24) — 그 전에 한 장으로 읽은 그림이 둘로 오려지면 다시 읽는다(older)
                              # 4: 나란히 붙여 스캔한 종이 영수증은 높이가 달라도 왼쪽부터(2026-11-26) — 좁은 틈으로도 오리게 되어 차례가 그림과 맞아야 한다
+                             # 5: 포인트 · 마일리지로 낸 금액은 amount 에서 빼고 points 에 따로(2026-12-11 보완 요청)
+POINTS_V = 5                 # 이 판 전에 읽은 승차권 · 숙박 영수증은 포인트 결제를 amount 에 넣었을 수 있다 — 한 번 다시 읽는다(화면 _ai_start)
 ORDER_V = 4                  # 2: 여러 장이면 보이는 차례로(하이패스 영수증 상자와 짝지으려고, 2026-11-16) · 4: 위 — 그 전에 읽은 여러 장 파일은 다시 읽는다
 BATCH = 6                    # 한 번에 읽힐 파일 수 — 많으면 한 번 실패에 다 잃고, 적으면 CLI 를 띄우는 데 시간이 든다
 MODES = ("열차", "고속버스", "시외버스", "시내버스", "택시", "지하철", "항공")
@@ -127,7 +129,7 @@ def build_prompt(files: list[tuple[str, str]], json_path: str) -> str:
         "{\n"
         '  "files": [{"file": "위 목록의 파일 경로 그대로", "receipts": [{"date": "YYYY-MM-DD", "amount": 29800, '
         '"mode": "열차", "origin": "출발역 · 출발지", "goal": "도착역 · 목적지", "address": "가맹점 · 숙소 주소", '
-        '"approvalNo": "승인번호(숫자)", "nights": 1, "page": 1}]}]\n'
+        '"approvalNo": "승인번호(숫자)", "nights": 1, "page": 1, "points": null}]}]\n'
         "}\n"
         "[규칙]\n"
         "- 파일마다 그 안에 보이는 영수증 · 승차권 · 이용 내역을 receipts 에 하나씩 담으세요. 같은 결제를 두 번 담지 마세요. 영수증이 없으면 [] 입니다.\n"
@@ -135,7 +137,9 @@ def build_prompt(files: list[tuple[str, str]], json_path: str) -> str:
         "- 한 파일에 영수증이 여럿이면 보이는 차례로 담으세요 — 위에서 아래로, 같은 줄은 왼쪽에서 오른쪽으로(PDF 는 쪽 차례). 날짜 · 금액 차례로 바꾸지 마세요.\n"
         "  세로로 긴 종이 영수증을 옆으로 나란히 붙여 스캔한 것은 영수증마다 위 끝 높이가 달라도 한 줄입니다 — 왼쪽 영수증부터 오른쪽으로 담으세요.\n"
         "- date 는 실제로 이용한 날입니다 — 승차권은 승차(출발)일, 체류 · 하이패스는 거래 · 이용일, 숙박은 입실일. 예매 · 승인 · 발행 · 인쇄일이 아닙니다.\n"
-        "- amount 는 실제로 결제한 금액(원, 숫자만)입니다. 할인 전 운임 · 부가세 · 공급가가 아닙니다.\n"
+        "- amount 는 실제로 돈을 낸 금액(원, 숫자만)입니다 — 카드 · 계좌이체 · 현금 · 간편결제로 낸 것만. 할인 전 운임 · 부가세 · 공급가가 아닙니다.\n"
+        "- 포인트 · 마일리지 · 쿠폰 · 적립금으로 낸 금액은 amount 에서 빼고 points 에 적으세요(예: 영수금액 40,000원 = 포인트 결제 100원 + "
+        "계좌이체 결제 39,900원이면 amount 39900 · points 100). 포인트 결제가 없으면 points 는 null.\n"
         "- mode 는 대중교통만: " + " · ".join(MODES) + " 중 하나(KTX · SRT · ITX · 무궁화는 열차). 그 밖은 빈 문자열.\n"
         "- origin · goal 은 대중교통만: 승차권에 적힌 출발 · 도착 역(터미널) 이름 그대로. 그 밖은 빈 문자열.\n"
         "- address 는 체류 · 숙박 영수증의 가맹점(숙소) 주소 그대로. 보이지 않으면 빈 문자열.\n"
@@ -166,6 +170,7 @@ def clean_receipt(raw: dict) -> dict:
     mode = out["mode"]
     out["mode"] = mode if mode in MODES else (model.mode_of(mode) or "")
     out["amount"] = _int(raw.get("amount"))
+    out["points"] = _int(raw.get("points"))         # 포인트 · 마일리지로 낸 금액 — amount 에는 들지 않는다
     nights = _int(raw.get("nights"))
     out["nights"] = nights if nights and nights <= 60 else None
     digits = re.sub(r"\D", "", _text(raw.get("approvalNo")))
@@ -216,13 +221,14 @@ def summary(kind: str, data: dict) -> dict:
            "address": next((r["address"] for r in receipts if r.get("address")), ""),
            "nights": sum(r["nights"] for r in receipts if r.get("nights")) or None,
            "approvalNo": receipts[0].get("approvalNo", "") if len(receipts) == 1 else "",
+           "points": sum(r.get("points") or 0 for r in receipts) or None,
            "count": len(receipts)}
     if kind == model.LODGING and len(days) > 1:
         out["date"] = min(days)                           # 숙박이 둘이면 첫 입실일
     if kind in (model.TOLL, model.PUBLIC, model.STAY) and len(receipts) > 1:
         # 한 파일의 영수증 여러 장 — 화면이 영수증마다 줄로 나눈다(receipts, 담당자 2026-11-16 하이패스 · 2026-11-23 KTX 영수증 둘 "일자별로 구분해주세요").
         # 못 나누면(사람이 일자를 적었음 · 같은 날인데 그림을 못 오림) 한 줄 — 하이패스는 첫 이용일 · 합계(days 는 말풍선에)
-        out["receipts"] = [{key: r.get(key) for key in ("date", "amount", "mode", "origin", "goal", "address", "approvalNo")} for r in receipts]
+        out["receipts"] = [{key: r.get(key) for key in ("date", "amount", "mode", "origin", "goal", "address", "approvalNo", "points")} for r in receipts]
         out["days"] = sorted(days)
         if kind == model.TOLL and len(days) > 1:
             out["date"] = min(days)

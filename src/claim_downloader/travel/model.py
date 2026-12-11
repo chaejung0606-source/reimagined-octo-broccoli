@@ -62,6 +62,7 @@ class Evidence:
     shop_region: str = ""   # 체류 영수증 가맹점 주소의 시 · 군 — 출장지와 같아야 한다(담당자 2026-11-10, stay_regions)
     receipt_key: str = ""   # 영수증의 승인번호(숫자) — 같은 영수증이 두 파일(PDF 와 그림)에 있으면 한 번만 넣는다(dedupe, 2026-11-16)
     ai: bool = False        # 그림 · 스캔 영수증이라 AI(Claude Code)가 읽은 값이 들었다 — 미리 보기에서 맞는지 본다(ai_read.py)
+    points: int | None = None   # 포인트 · 마일리지 · 쿠폰으로 낸 금액 — amount 에서 이미 뺐다(담당자 2026-12-11 보완 요청, paid_amount)
 
 
 @dataclass
@@ -371,6 +372,78 @@ def guess_amount(text: str) -> int | None:
     return max(values) if values else None
 
 
+# 포인트 · 마일리지 · 쿠폰으로 낸 금액은 청구금액이 아니다 — 담당자 2026-12-11 보완 요청 "철도운임을 포인트로 결제한 금액은 청구금액에서
+# 제외하여 주시기 바랍니다"(코레일 영수증: 영수금액 40,000원 = '포인트 결제 … 결제금액 100원' + '계좌이체 결제 … 결제금액 39,900원' — 앱은 40,000 을 적었다).
+# 영수증은 결제 수단마다 머리 줄('포인트 결제' · '계좌이체 결제' · '카드 결제') 아래에 그 금액을 적는다 — 머리 줄로 묶음을 나눠 금액을 짝짓는다.
+# '포인트 적립' · '사용가능 포인트' 는 낸 것이 아니다(결제 · 사용 · 차감이 붙은 것만).
+_POINT_PAY = re.compile(r"(?:포인트|마일리지|쿠폰|적립금|캐시백)\s*(?:으로\s*)?(?:결제|사용|차감)(?!\s*가능)"
+                        r"|(?<![가-힣])(?:사용|결제|차감)\s*(?:한\s*)?(?:포인트|마일리지|쿠폰|적립금)")
+_MONEY_PAY = re.compile(r"(?:카드|계좌\s*이체|실시간\s*이체|무통장\s*입금|현금|휴대폰|간편\s*결제|[가-힣A-Za-z]+페이)\s*(?:결제|승인|이체|입금)"
+                        r"|결제\s*(?:수단|방법)\s*[:：]?\s*(?:신용\s*|체크\s*)?(?:카드|계좌\s*이체|현금)")
+_PAY_LABEL = re.compile(r"(?:결제|승인|사용|차감|이체|입금)\s*(?:금액|액)")
+_LABEL_AMOUNT = re.compile(r"(\d{1,3}(?:,\d{3})+|\d+)\s*원|(\d{1,3}(?:,\d{3})+)(?![\d,])")
+
+
+@dataclass
+class Paid:
+    amount: int | None      # 돈(카드 · 계좌이체 · 현금 …)으로 낸 금액 — 포인트 결제가 없으면 None(글자의 다른 금액을 쓴다)
+    points: int = 0         # 포인트 · 마일리지 · 쿠폰으로 낸 금액
+    unsure: bool = False    # 포인트 결제가 보이는데 무엇으로 얼마를 냈는지 가리지 못함 — 금액을 비우고 AI · 사람이 본다
+
+
+def _label_amount(line: str, head: bool) -> int | None:
+    """그 줄의 금액 — 머리 줄은 'N원', 금액 줄('결제금액 …')은 콤마 숫자도. 금액 이름표 뒤의 것이 먼저."""
+    label = _PAY_LABEL.search(line)
+    tail = line[label.end():] if label else line
+    for match in _LABEL_AMOUNT.finditer(tail):
+        if match.group(1) or (label and not head):
+            return int((match.group(1) or match.group(2)).replace(",", ""))
+    return None
+
+
+def paid_amount(text: str) -> Paid:
+    """영수증 글자에서 포인트 · 마일리지 · 쿠폰 결제를 뺀 금액 — 결제 수단 머리 줄마다 그 아래 첫 금액(머리 줄에 금액이 있으면 그것).
+    포인트 결제가 없으면 Paid(None). 포인트도 돈으로 낸 금액도 가렸으면 돈으로 낸 합, 포인트 금액이나 돈으로 낸 금액을 못 가리면 unsure."""
+    lines = (text or "").splitlines()
+    point_heads = 0
+    paid = {"point": [], "money": []}
+    method, taken, waiting = "", True, 0
+    for line in lines:
+        kind = "point" if _POINT_PAY.search(line) else ("money" if _MONEY_PAY.search(line) else "")
+        if kind:
+            method, taken, waiting = kind, False, 0
+            point_heads += kind == "point"
+            value = _label_amount(line, head=True)
+            if value is not None:
+                paid[kind].append(value)
+                taken = True
+            continue
+        if not method or taken:
+            continue
+        if _PAY_LABEL.search(line):
+            value = _label_amount(line, head=False)
+            if value is None:
+                waiting = 2                               # '결제금액' 과 금액이 줄로 나뉜 글 — 다음 두 줄 안의 금액
+                continue
+        elif waiting:
+            waiting -= 1
+            match = _LABEL_AMOUNT.search(line)
+            value = int((match.group(1) or match.group(2)).replace(",", "")) if match else None
+        else:
+            continue
+        if value is not None:
+            paid[method].append(value)
+            taken, waiting = True, 0
+    if not point_heads:
+        return Paid(None)
+    points = sum(paid["point"])
+    if paid["point"] and not points:
+        return Paid(None)                             # '사용 포인트 0원' — 카드 전표에 흔하다
+    if not points or not paid["money"]:
+        return Paid(None, points, unsure=True)
+    return Paid(sum(paid["money"]), points)
+
+
 def pdf_text(path: Path, pages: int = 2) -> str:
     try:
         from pypdf import PdfReader
@@ -438,6 +511,7 @@ def guess(path: Path, year: int, route: bool = False, stay: bool = False) -> Evi
     shop = region_of(stem) if stay else ""
     key = ""
     several = False
+    points = None
     scanned = path.suffix.lower() != ".pdf"
     if path.suffix.lower() == ".pdf":
         text = pdf_text(path)
@@ -456,14 +530,19 @@ def guess(path: Path, year: int, route: bool = False, stay: bool = False) -> Evi
         elif not day:
             day = None if several else (days[0] if days else guess_day("\n".join(_date_lines(text, route)[0]), year))
         if not several:
-            amount = amount or guess_amount(text)
+            if not amount:
+                # 포인트 · 마일리지로 낸 금액은 뺀다 — 포인트 결제가 보이는데 금액을 못 가리면 비워 두고 AI 가 본다(사람에게는 '확인 필요')
+                paid = paid_amount(text)
+                scanned = scanned or (paid.unsure and not stay)    # 체류는 금액을 쓰지 않는다
+                amount = None if paid.unsure else (paid.amount if paid.amount is not None else guess_amount(text))
+                points = paid.points if paid.amount is not None else None
             if route and not (origin and goal):
                 origin, goal = guess_route(text)
             key = approval_of(text)
         if stay and not shop and not several and not bare:
             shop = shop_region_of(text)               # 제목 줄의 '광주' 는 출장지이지 가맹점 주소가 아니다
     return Evidence(path=path, day=day, amount=amount, origin=origin, goal=goal, shop_region=shop, receipt_key=key, several=several,
-                    scanned=scanned)
+                    scanned=scanned, points=points)
 
 
 def page_receipts(path: Path, route: bool = False, stay: bool = False, limit: int = 20) -> list[Evidence]:
@@ -485,8 +564,11 @@ def page_receipts(path: Path, route: bool = False, stay: bool = False, limit: in
         if len(days) != 1:
             return []
         origin, goal = guess_route(text) if route else ("", "")
-        out.append(Evidence(path=path, day=days[0], amount=guess_amount(text), origin=origin, goal=goal,
-                            shop_region=shop_region_of(text) if stay else "", receipt_key=approval_of(text), part=i, pieces=len(texts)))
+        paid = paid_amount(text)                      # 포인트 · 마일리지로 낸 금액은 뺀다 — 못 가리면 금액을 비워 '확인 필요'
+        amount = None if paid.unsure else (paid.amount if paid.amount is not None else guess_amount(text))
+        out.append(Evidence(path=path, day=days[0], amount=amount, origin=origin, goal=goal,
+                            shop_region=shop_region_of(text) if stay else "", receipt_key=approval_of(text), part=i, pieces=len(texts),
+                            points=paid.points if paid.amount is not None else None))
     keys = [e.receipt_key for e in out]
     if len({e.day for e in out}) < len(out) and not (all(keys) and len(set(keys)) == len(keys)):
         return []                                     # 같은 날 · 같은(모르는) 승인번호 — 한 영수증을 여러 쪽에 찍은 것일 수 있다
@@ -668,7 +750,8 @@ def _group(items, key):
 
 def public_caption(e: Evidence) -> str:
     """증빙(승차권) 하나 위에 적는 글 — '열차 · 춘천 → 서울 · 8,000원'. 모르는 것은 '?'(담당자 2026-11-10 "불분명한 경우 확인요청")."""
-    return f"{e.mode.strip() or '이동편 ?'} · {e.origin.strip() or '?'} → {e.goal.strip() or '?'} · {won(e.amount)}"
+    points = f"(포인트 {e.points:,}원 제외)" if e.points and e.amount is not None else ""
+    return f"{e.mode.strip() or '이동편 ?'} · {e.origin.strip() or '?'} → {e.goal.strip() or '?'} · {won(e.amount)}{points}"
 
 
 def public_pages(trip: Trip) -> list[Page]:
