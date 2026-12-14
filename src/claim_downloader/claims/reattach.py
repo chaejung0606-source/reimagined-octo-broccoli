@@ -802,6 +802,8 @@ def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sh
     # ③ 올리기 — attach.py(한 개씩 넣고 [업로드])
     up = attach.upload(page, frame, rp.files, log, wait, messages)
     res.detail.extend(up.lines())
+    if up.renamed:
+        res.review.append(up.review())
     if not up.ok:
         ok, why = _ask_until(
             lambda: (attach.file_count(frame) >= len(rp.files), f"첨부문서 {attach.file_count(frame)}개(기대 {len(rp.files)}개)"), ask,

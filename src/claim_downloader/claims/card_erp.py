@@ -870,6 +870,8 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
         before = attach.file_count(frame)
         sent = attach.upload(page, frame, files, log, wait, messages)
         result.lines.extend(sent.lines())
+        if sent.renamed:
+            result.review.append(sent.review())
         if not sent.ok:
             ok, why = _ask_until(lambda: (attach.file_count(frame) - before >= len(files), f"첨부 {attach.file_count(frame) - before}/{len(files)}개"),
                                  ask, lambda w: f"{item.name}: 첨부를 마치지 못했습니다({sent.note}). '첨부' 로 마저 올린 뒤 [계속].", wait)

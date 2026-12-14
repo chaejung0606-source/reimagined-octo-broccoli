@@ -1246,6 +1246,8 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
             base = attach.file_count(frame)
         rep = attach.upload(page, frame, files, log, wait=wait, messages=messages)
         result.lines.extend(rep.lines())
+        if rep.renamed:
+            result.review.append(rep.review())
         if not rep.ok:
             def attached_ok() -> tuple[bool, str]:
                 added = attach.file_count(frame) - base

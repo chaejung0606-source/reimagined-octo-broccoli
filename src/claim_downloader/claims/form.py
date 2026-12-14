@@ -305,8 +305,17 @@ def save_draft(frame, log: Callable[[str], None], messages: list[str],
     report.ok = _changed(before, after) or any(_is_done_message(m) for m in messages)
     if not report.ok and not messages:
         report.note = "화면이 바뀌지 않았습니다. ERP 에서 저장됐는지 직접 확인하세요."
+    elif not report.ok and any(DB_ERROR.search(m) for m in messages):
+        report.note = DB_ERROR_HINT
     log("임시저장 결과: %s" % " / ".join(report.lines()[:3]))
     return report
+
+
+# ERP 가 [저장] 을 서버에서 거절한 알림 — 'Database 를 처리하던중 정의되지 않은 오류가 발생하였습니다.'(2026-12-14 실제: 첨부만 다시 올리기에서
+# 이름이 긴 첨부를 붙인 줄. attach.erp_name 이 이제 긴 이름을 줄여 올린다). 다른 까닭일 수도 있어 할 일을 함께 적는다.
+DB_ERROR = re.compile(r"Database|데이터베이스")
+DB_ERROR_HINT = ("ERP 서버가 저장을 거절했습니다(Database 오류) — 첨부 파일 이름이 너무 길 때 이렇게 된 적이 있습니다(앱은 긴 이름을 줄여 올립니다). "
+                 "ERP 쪽 일시 오류일 수도 있으니 잠시 뒤 다시 하고, 또 나면 [로그 보내기]")
 
 
 def _changed(before: dict, after: dict) -> bool:
