@@ -11,8 +11,9 @@
 
 **한 줄이 안 되면 그 줄만 다시 해 보고, 그래도 안 되면 그 줄만 '실패' 로 두고 다음 줄로 간다**(담당자 2026-12-14: 26줄 중 셋째 줄에서 멈춰
 "간단한 파일 올리기 하는데 계속 멈췄다가 다시 했다가" · "사이트에서 오류가 뜰수도 있는거고" · "내가 잘못해서 오류가 뜬게 아니라면 다시 시도해보면되지" ·
-"처음부터 다시해야하고"). 줄마다 ROW_ATTEMPTS 번까지 — 다시 할 때는 줄을 새로 열어(ERP 가 저장된 값을 다시 넣는다) 처음부터, [저장] 이 Database 오류로
-거절되면 파일 이름을 더 줄여(attach.limits_for). 노란 띠로 묻고 기다리지 않는다(전에는 줄 다시 열기 · '삭제' · 첨부 · 청구액마다 물었다).
+"처음부터 다시해야하고"). [저장] 을 ERP 가 Database 오류로 거절하면 먼저 같은 화면에서 [저장] 을 다시 누르고(SAVE_AGAIN — 담당자가 손으로 다시 눌러
+그대로 저장된 것을 따름), 그래도 안 되거나 다른 단계가 안 되면 줄마다 ROW_ATTEMPTS 번까지 줄을 새로 열어(ERP 가 저장된 값을 다시 넣는다) 처음부터.
+그래도 실패한 줄은 끝에서 잠시 쉬고 한 번 더 해 본다(LAST_PASS_WAIT). 노란 띠로 묻고 기다리지 않는다(전에는 줄 다시 열기 · '삭제' · 첨부 · 청구액마다 물었다).
 멈추는 것은 멈추기 · 청구내역 줄 수나 결의번호가 바뀜(새 줄로 저장 — 다른 청구서) · 작성 화면이 사라짐 · FAIL_STREAK 줄이 잇달아 실패(ERP 쪽 문제)뿐.
 **저장한 줄은 기억한다**(_첨부다시올림기록.json — 결의번호 · 적요 · 이름과 파일 서명의 해시만, 사람 이름은 남기지 않는다): 다시 누르면 폴더 파일이
 그대로인 줄은 '이미 올림' 으로 건너뛰고 실패한 줄 · 남은 줄만 한다. 모두 다시 올리려면 패널의 [올린 줄도 다시 올리기](Plan.redo). 값 넣기(form.fill) · 파일 넣기(set_input_files)는
@@ -54,7 +55,13 @@ FILE_LIST_ID = "fileList"
 PREFIX_MIN = 20                        # 입력 칸의 적요가 청구내역 줄 글자(잘렸을 수 있음)와 같은지 볼 앞 글자 수 — sheet_check.PREFIX_MIN 과 같다
 ROW_TRIES = 32                         # 줄을 열고 입력 칸이 채워지기까지 기다리는 횟수(0.25초씩 — 8초)
 ROW_ATTEMPTS = 3                       # 한 줄을 해 보는 횟수 — ERP 가 [저장] 을 거절하거나 단계가 안 되면 줄을 새로 열어 다시
-RETRY_WAIT = 2.0                       # 다시 하기 전 쉬는 초(두 번째는 두 배) — ERP 쪽 일시 오류가 풀릴 틈
+RETRY_WAIT = 5.0                       # 줄을 새로 열어 다시 하기 전 쉬는 초(두 번째는 두 배) — ERP 쪽 일시 오류가 풀릴 틈
+# [저장] 을 ERP 가 Database 오류로 거절하면 같은 화면에서 [저장] 을 다시 누르는 횟수 · 그 전에 쉬는 초(두 번째는 두 배) — 2026-12-14 실제: 거절된 뒤
+# 담당자가 손으로 [저장] 을 다시 누르자 같은 첨부 그대로 저장됐고(13:54 → 14:05 · 14:57 → 14:59), 거절된 [저장] 은 아무것도 남기지 않았다
+# (다시 연 줄의 첨부가 겹치거나 비지 않았다). 줄을 새로 열어 다시 올리면 파일등록 창의 '첨부파일 저장 중 오류' 를 또 만날 수 있어 이것이 먼저다
+SAVE_AGAIN = 2
+SAVE_AGAIN_WAIT = 5.0
+LAST_PASS_WAIT = 20                    # 끝에서 실패한 줄을 한 번 더 해 보기 전 쉬는 초 — 같은 날 26줄 중 둘이 세 번 다 안 됐다(ERP 쪽 일시 오류)
 FAIL_STREAK = 4                        # 이만큼 줄이 잇달아(줄마다 ROW_ATTEMPTS 번 해 보고도) 안 되면 멈춘다 — 로그인 풀림 · 서버 오류처럼 줄 탓이 아닌 것
 STOP_NOTE = "멈춤 요청"
 DONE_NAME = "_첨부다시올림기록.json"    # 저장한 줄의 기억 — 다시 누르면 그 줄은 건너뛴다(해시만, 사람 이름 없음)
@@ -848,7 +855,7 @@ def clear_files(frame, wait: Callable[[float], None], log: Callable[[str], None]
 
 
 def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sheet_text: str, log, wait,
-                  messages: list[str], squeeze: int = 0) -> tuple[bool, str]:
+                  messages: list[str]) -> tuple[bool, str]:
     """한 줄을 한 번 — ① 줄 다시 열기 ② 첨부문서 지우기 ③ 올리기 ④ [저장]. 안 되면 (False, 까닭) — 다시 할지는 부르는 쪽(_try_row)이 정한다.
     사람에게 묻지 않는다(담당자 2026-12-14 "그걸또 멈췄다가"). 청구내역 값은 넣지 않는다."""
     res.sheet_row = sheet_index
@@ -858,7 +865,8 @@ def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sh
     if not ok:
         return False, "줄 다시 열기: " + why
     res.detail.append("✓ 청구내역 %d번째 줄 다시 열림" % (sheet_index + 1))
-    loaded_amt = _state(frame, ["REQ_AMT"]).get("REQ_AMT", "")
+    loaded = _state(frame, ["REQ_AMT", "REQ_PTCL"])
+    loaded_amt = loaded.get("REQ_AMT", "")
     # ② 첨부문서 비우기
     if attach.file_count(frame):
         ok, removed, why = clear_files(frame, wait, log)
@@ -868,8 +876,8 @@ def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sh
         res.detail.append("✓ 첨부문서 %d개 지움" % res.removed)
     else:
         res.detail.append("첨부문서 없음 — 지울 것 없음")
-    # ③ 올리기 — attach.py(한 개씩 넣고 [업로드]). 다시 할 때 [저장] 이 Database 오류였으면 이름을 더 줄인다
-    up = attach.upload(page, frame, rp.files, log, wait, messages, **({"squeeze": squeeze} if squeeze else {}))
+    # ③ 올리기 — attach.py(한 개씩 넣고 [업로드])
+    up = attach.upload(page, frame, rp.files, log, wait, messages)
     res.detail.extend(up.lines())
     if up.renamed:
         res.review.append(up.review())
@@ -884,6 +892,21 @@ def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sh
     # ④ [저장] — 수정 저장. 앞 줄의 알림이 남아 있으면 이 줄 저장이 끝난 것으로 보이므로 비운다(scholarship 과 같다)
     messages.clear()
     save = save_draft(frame, log, messages, wait)
+    for again in range(1, SAVE_AGAIN + 1):
+        if save.ok or not any(DB_ERROR.search(m) for m in save.messages):
+            break
+        # 같은 화면에서 다시 누른다 — 입력 칸이 아직 이 줄(적요)이고 올린 첨부가 그대로일 때만. 화면이 바뀌었으면 줄을 새로 연다(_try_row)
+        now = _state(frame, ["REQ_PTCL"]).get("REQ_PTCL", "")
+        if _squash(now) != _squash(loaded.get("REQ_PTCL", "")) or attach.file_count(frame) != res.uploaded:
+            log("  [저장] 이 Database 오류로 거절된 뒤 입력 칸이 바뀌어 같은 화면에서 다시 누르지 않습니다")
+            break
+        pause = SAVE_AGAIN_WAIT * again
+        log("  [저장] 을 ERP 가 Database 오류로 거절해 %d초 뒤 같은 화면에서 [저장] 을 다시 누릅니다(%d/%d)" % (pause, again, SAVE_AGAIN))
+        wait(pause)
+        messages.clear()
+        save = save_draft(frame, log, messages, wait)
+        if save.ok:
+            res.detail.append(f"[저장] 을 {again + 1}번째 눌러 저장됨 — 앞의 [저장] 은 ERP 가 Database 오류로 거절")
     res.detail.extend(save.lines()[:3])
     if not save.ok:
         return False, "[저장]: " + (save.note or " / ".join(save.messages) or "화면이 바뀌지 않음")
@@ -905,9 +928,9 @@ def _sheet_changed(frame, count_before: int, first_cnt: str) -> tuple[str, list[
 def _try_row(page, frame, rp: RowPlan, res: RowResult, target: int, sheet_rows: list[str], count_before: int, first_cnt: str,
              log, wait, messages: list[str], should_stop) -> tuple[bool, str, bool, list[str]]:
     """한 줄을 ROW_ATTEMPTS 번까지 — (됐는지, 까닭, 여기서 멈춰야 하는지, 지금 청구내역 줄).
-    다시 할 때는 남은 파일등록 창을 닫고 잠시 쉰 뒤 줄을 새로 연다. [저장] 이 Database 오류면 파일 이름을 한 단계 더 줄인다(attach.limits_for).
+    다시 할 때는 남은 파일등록 창을 닫고 잠시 쉰 뒤 줄을 새로 연다(같은 화면의 [저장] 다시 누르기는 _reattach_row 안에서 먼저 한다).
     멈춰야 하는 것: 멈추기 · 작성 화면이 사라짐 · 줄 수 · 결의번호가 바뀜 — 계속하면 다른 줄 · 다른 청구서를 건드릴 수 있다."""
-    why, first_why, squeeze = "", "", 0
+    why, first_why = "", ""
     base_review = list(res.review)
     for attempt in range(1, ROW_ATTEMPTS + 1):
         if attempt > 1:
@@ -925,7 +948,7 @@ def _try_row(page, frame, rp: RowPlan, res: RowResult, target: int, sheet_rows: 
             if changed:
                 return False, changed, True, sheet_rows
             sheet_rows = rows_now
-        ok, why = _reattach_row(page, frame, rp, res, target, sheet_rows[target], log, wait, messages, squeeze)
+        ok, why = _reattach_row(page, frame, rp, res, target, sheet_rows[target], log, wait, messages)
         if ok:
             wait_until(lambda: frame.evaluate(PROBE_JS) is True, wait, tries=40)
             changed, rows_now = _sheet_changed(frame, count_before, first_cnt)
@@ -938,9 +961,19 @@ def _try_row(page, frame, rp: RowPlan, res: RowResult, target: int, sheet_rows: 
             first_why = why
         last = attempt == ROW_ATTEMPTS
         log("  %s — %d번째 시도 안 됨: %s%s" % (rp.label, attempt, why, "" if last else " — 줄을 새로 열어 다시 합니다"))
-        if DB_ERROR.search(why):
-            squeeze += 1
     return False, f"{why} ({ROW_ATTEMPTS}번 해 봄)", False, sheet_rows
+
+
+def _row_targets(page, frame, rp: RowPlan, res: RowResult, targets: list[int], sheet_rows: list[str], count_before: int, first_cnt: str,
+                 log, wait, messages: list[str], should_stop) -> tuple[bool, str, bool, list[str]]:
+    """계획의 한 줄을 청구내역의 맞는 줄마다(보통 하나) — 하나라도 안 되면 거기서. (됐는지, 까닭, 멈춰야 하는지, 지금 청구내역 줄)."""
+    ok, why, halt = True, "", False
+    for target in targets:
+        ok, why, halt, sheet_rows = _try_row(page, frame, rp, res, target, sheet_rows, count_before, first_cnt, log, wait, messages,
+                                             should_stop)
+        if not ok:
+            break
+    return ok, why, halt, sheet_rows
 
 
 def _go_without(plan: Plan, ask: Ask, log: Callable[[str], None]) -> bool:
@@ -1021,6 +1054,8 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
     cnt = req_cnt or first_cnt
     done = {} if plan.redo else load_done(plan.folder)
     streak = 0
+    later: list[tuple[int, list[int], str, str]] = []     # 끝에서 한 번 더 해 볼 줄 — (줄, 청구내역 줄들, 기억 열쇠, 파일 서명)
+    review_at: dict[int, list[str]] = {}                   # 줄마다 처음 해 보기 전의 확인할 것 — 한 번 더 할 때 앞 시도의 것을 버린다
     for k, (rp, res) in enumerate(zip(plan.rows, report.results)):
         if should_stop():
             res.status, res.note = "stopped", STOP_NOTE
@@ -1051,12 +1086,9 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
             res.note = "청구내역에 같은 적요 줄이 %d개 — 모두에 붙임" % len(targets)
         on_row(rp.index, "erp", "")
         log("── %s (청구내역 %s번째 줄 · 파일 %d개)" % (rp.label, " · ".join(str(t + 1) for t in targets), len(rp.files)))
-        ok, why, halt = True, "", False
-        for target in targets:
-            ok, why, halt, sheet_rows = _try_row(page, frame, rp, res, target, sheet_rows, count_before, first_cnt, log, wait, messages,
+        review_at[k] = list(res.review)
+        ok, why, halt, sheet_rows = _row_targets(page, frame, rp, res, targets, sheet_rows, count_before, first_cnt, log, wait, messages,
                                                  should_stop)
-            if not ok:
-                break
         if ok:
             res.status = "saved"
             streak = 0
@@ -1071,6 +1103,7 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
         if halt:
             report.stopped = True
             break
+        later.append((k, targets, key, sig))
         streak += 1
         if streak >= FAIL_STREAK:
             report.stopped = True
@@ -1078,7 +1111,46 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
                                 "ERP 화면을 확인하고 잠시 뒤 다시 누르면 올린 줄은 건너뛰고 남은 줄만 합니다")
             log("줄 %d개가 잇달아 안 돼 멈춥니다 — ERP 쪽 문제로 보입니다" % streak)
             break
-        log("  이 줄은 '실패' 로 두고 다음 줄로 갑니다 — 다시 누르면 이 줄만 다시 합니다")
+        log("  이 줄은 '실패' 로 두고 다음 줄로 갑니다 — 끝에서 한 번 더 해 봅니다")
+    # 끝에서 실패한 줄만 한 번 더 — 2026-12-14 실제: 26줄 중 둘이 세 번 다 안 됐다(파일등록 창의 '첨부파일 저장 중 오류' · [저장] 의 Database 오류 —
+    # ERP 쪽 일시 오류). 담당자가 [첨부만 다시 올리기] 를 다시 누르지 않아도 되게, 잠시 쉬고 그 줄들만 다시 해 본다
+    if later and not report.stopped and not should_stop():
+        log("실패한 줄 %d개를 %d초 쉬고 한 번 더 해 봅니다 — ERP 쪽 일시 오류였으면 이번에 됩니다" % (len(later), LAST_PASS_WAIT))
+        for _ in range(LAST_PASS_WAIT):
+            if should_stop():
+                break
+            wait(1)
+        streak = 0
+        for k, targets, key, sig in later:
+            rp, res = plan.rows[k], report.results[k]
+            if should_stop():
+                report.stopped = True
+                break
+            res.review[:] = review_at[k]
+            res.detail.append("— 끝에서 한 번 더")
+            on_row(rp.index, "erp", "")
+            log("── %s 한 번 더 (청구내역 %s번째 줄 · 파일 %d개)" % (rp.label, " · ".join(str(t + 1) for t in targets), len(rp.files)))
+            ok, why, halt, sheet_rows = _row_targets(page, frame, rp, res, targets, sheet_rows, count_before, first_cnt, log, wait,
+                                                     messages, should_stop)
+            if ok:
+                res.status, res.note = "saved", "끝에서 한 번 더 해 저장됨"
+                streak = 0
+                remember_done(plan.folder, key, sig)
+                on_row(rp.index, "saved", res.note)
+                log("✓ %s — 한 번 더 해 저장됨 · 지움 %d · 올림 %d" % (rp.label, res.removed, res.uploaded))
+                continue
+            res.status = "stopped" if why == STOP_NOTE else "failed"
+            res.note = why if why == STOP_NOTE else why + " · 끝에서 한 번 더 해도 안 됨"
+            on_row(rp.index, res.status, res.note)
+            log("✗ %s — 한 번 더 해도 안 됨: %s" % (rp.label, why))
+            if halt:
+                report.stopped = True
+                break
+            streak += 1
+            if streak >= FAIL_STREAK:
+                report.stopped = True
+                log("줄 %d개가 잇달아 안 돼 멈춥니다 — ERP 쪽 문제로 보입니다" % streak)
+                break
     for res in report.results:                       # 멈춘 뒤의 줄 — 손대지 않았다
         if res.status == "planned":
             res.status = "waiting"
