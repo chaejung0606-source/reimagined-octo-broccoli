@@ -430,7 +430,7 @@ function makeSheet(name) {
     setColumnWidth: (i, w) => { sh.widths[i] = w; }, setRowHeight: (i, h) => { sh.heights[i] = h; },
     hideColumns: (i, n) => { sh.hidden.push([i, n || 1]); },
     setTabColor: (v) => { if (BREAK) throw new Error(BREAK); sh.tab = v; },
-    getFilter: () => sh.filter, getRange: (r, c, nr, nc) => range(r, c, nr, nc),
+    getFilter: () => sh.filter, getRange: (r, c, nr, nc) => range(r, c, nr, nc), getSheetId: () => 77,
   });
   return sh;
 }

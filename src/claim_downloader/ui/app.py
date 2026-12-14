@@ -225,6 +225,7 @@ class MainWindow(QMainWindow):
         elif task.id == "meeting":
             page.busy_changed.connect(lambda busy: self._on_busy(task.id, busy))
             page.need_settings.connect(lambda: self.open_ai_settings("minutes"))
+            page.need_sheet.connect(self.open_sheet_settings)
         elif task.id == "claim":
             page.busy_changed.connect(lambda busy: self._on_busy(task.id, busy))
         # 브라우저 스레드가 띠([계속]/[멈추기])에서 기다리기 시작하면 그 화면으로 — 다른 탭에 있으면 띠가 안 보여
@@ -243,6 +244,11 @@ class MainWindow(QMainWindow):
         """설정을 열고 AI 플랫폼 칸으로 — 위쪽 AI 단추 메뉴와 업무 화면의 [설정에서 바꾸기]. use 는 그 업무의 고르기 칸."""
         self.open("settings")
         self.page("settings").focus_ai(use)
+
+    def open_sheet_settings(self) -> None:
+        """설정을 열고 구글 시트 연동 칸으로 — 회의록 생성의 외부참석자 명단을 읽지 못할 때."""
+        self.open("settings")
+        self.page("settings").focus_sheet()
 
     def open(self, task_id: str) -> None:
         """독·홈 카드·[+]·메뉴에서 부른다. 이미 열려 있으면 그 탭으로 간다."""
