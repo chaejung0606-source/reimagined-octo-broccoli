@@ -60,6 +60,7 @@ class SessionWorker(QObject):
     site_opened = Signal(str, str)      # 화면 구조 저장: 사이트를 열었거나 앞으로 가져왔다 — (사이트, 한 줄 안내)
     routes_found = Signal(object)       # 출장증빙: 네이버 지도 최단거리 — [(키, RouteResult)] (session.find_routes)
     rebudget_applied = Signal(object)   # 대응자금 파일 정리: 옮긴 결과(rebudget.Move 목록)
+    explored = Signal(object)           # 화면 구조 저장: 증빙 창 자동 탐색 결과(claims.explore.Report)
 
     def __init__(self) -> None:
         super().__init__()
@@ -161,6 +162,11 @@ class SessionWorker(QObject):
     def open_site(self, site: str) -> None:
         """화면 구조 저장 업무 — 고른 사이트를 연다. 이미 열려 있으면 그 창을 앞으로만(다시 불러오지 않는다 — 로그인 · 띄운 화면 그대로)."""
         self._put("open_site", (site,), "structure")
+
+    def explore_evidence(self, code: str, project_no: str = "") -> None:
+        """화면 구조 저장 — 미실측 증빙 창(카드청구 청구구분 code)을 앱이 열어 보고 창마다 화면 구조를 남긴다. 저장하지 않는다(claims/explore.py)."""
+        self._stop.clear()
+        self._put("explore", (str(code), project_no), "structure")
 
     def find_routes(self, legs: list, folder: str, keys: list, owner: str = "travel") -> None:
         """출장증빙 — 구간마다 네이버 지도 최단거리를 앱 브라우저의 네이버 지도 탭에서(담당자 2026-11-10 "백그라운드에서 자동으로"). keys 는 화면이 줄을 찾는 열쇠."""
@@ -431,6 +437,10 @@ class SessionWorker(QObject):
     def _do_capture(self, session: ErpSession, site: str = "") -> None:
         self.busy.emit(True, "화면 구조를 읽는 중…")
         self.structure_saved.emit(str(session.capture_structure(site)))
+
+    def _do_explore(self, session: ErpSession, code: str, project_no: str = "") -> None:
+        self.busy.emit(True, "증빙 창을 열어 보며 화면 구조를 남기는 중… (아무것도 저장하지 않습니다)")
+        self.explored.emit(session.explore_evidence(code, project_no))
 
     def _do_find_routes(self, session: ErpSession, legs: list, folder: str, keys: list) -> None:
         self.busy.emit(True, "네이버 지도에서 최단거리를 찾는 중…")

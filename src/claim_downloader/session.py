@@ -632,6 +632,69 @@ class ErpSession:
         windows = diagnose.capture(pages[0].context, frame_kind=erp.frame_kind, pages=pages)
         self._save_watched(watch, windows, f"팝업 {len(pages)}개")
 
+    # ── 증빙 창 자동 탐색 (claims/explore.py) ──────────────────────────────
+    def explore_evidence(self, code: str, project_no: str = ""):
+        """미실측 증빙 창(카드청구 청구구분 code)을 앱이 열어 보고 창마다 화면 구조를 남긴다 — 아무것도 저장하지 않는다.
+        담당자 2026-12-14 "학회 등록 창의 화면 구조 브라우저 열어줄테니깐 자동 탐색해주세요". 남긴 것은 [로그 보내기] 가 싣는다(screen_watch)."""
+        from .claims import card, card_erp, explore
+        if not self.browser_open:
+            raise BrowserClosed("브라우저가 닫혀 있습니다. 화면 구조 저장 ② 에서 ERP 를 열고 로그인하세요.")
+        report = explore.Report(code=str(code), name=card.REQ_DIV_NAMES.get(str(code), ""))
+        context = self.page.context
+        if navigate.logged_out(context):
+            report.stopped = "ERP 에 로그인돼 있지 않습니다 — 앱 브라우저에서 로그인한 뒤 다시 누르세요"
+            self.log("증빙 창 자동 탐색: " + report.stopped)
+            return report
+        project = self._project(project_no)
+        self.log(f"증빙 창 자동 탐색 시작 — 청구구분 ({code}) {report.name} · 과제 {project} (아무것도 저장하지 않습니다)")
+        _page, frame = card_erp.find_card_form(context)
+        usable = False
+        if frame is not None:
+            state = navigate._sheet_state(frame)
+            saved = bool(state.get("REQ_CNT")) or state.get("APPR_DIV_CD") == "40"
+            shown = navigate._evaluate(frame, claim_form.FRAME_VISIBLE_JS) is not False
+            usable = navigate.frame_project(frame) in ("", project) and not saved and shown
+        if not usable:
+            if navigate.list_frame(context, project) is None:
+                self.go_to_claims(project)
+            opened, note, _fresh = navigate.open_card_sheet(context, self.log, self._wait, project, replace_empty=True)
+            if not opened:
+                report.stopped = ("새 카드청구 화면을 띄우지 못했습니다 — " + note
+                                  + ". 위쪽 '청구서(카드)' 탭을 눌러 저장 전 카드청구 화면을 앞에 띄운 뒤 다시 누르세요")
+                self.log("증빙 창 자동 탐색: " + report.stopped)
+                return report
+
+        def snap(what: str, pages: list, keep_frame=None) -> bool:
+            return self._explore_snap(what, pages, keep_frame)
+
+        result = explore.run(context, str(code), lambda: card_erp.wait_for_card_form(context, self._wait, tries=8), self.log,
+                             self._wait, snap, self.should_stop)
+        self.log("증빙 창 자동 탐색 끝 — " + " / ".join(result.lines()[:1] + ([result.stopped] if result.stopped else []))
+                 + (" · [로그 보내기] 를 누르면 함께 보냅니다" if result.captures else ""))
+        return result
+
+    def _explore_snap(self, what: str, pages: list, keep_frame=None) -> bool:
+        """탐색 중 한 장면 — 그 창들(keep_frame 이면 그 프레임만)의 화면 구조를 _화면구조_자동.txt 와 모음에. 읽기만 한다(diagnose)."""
+        from . import screen_watch
+        pages = [p for p in pages if p is not None and not p.is_closed()]
+        if not pages:
+            return False
+        try:
+            windows = diagnose.capture(pages[0].context, frame_kind=erp.frame_kind, pages=pages, keep_frame=keep_frame)
+        except Exception as error:  # noqa: BLE001 — 닫히는 창 — 다음 장면으로
+            self.log("화면 구조를 읽지 못함(%s): %s" % (what, str(error).splitlines()[0][:120] if str(error) else type(error).__name__))
+            return False
+        if not any(win["frames"] for win in windows):
+            return False
+        report = diagnose.format_report(windows, target=f"증빙 창 자동 탐색 · {what} — 앱이 저절로 남김")
+        if not screen_watch.save(report):
+            self.log("화면 구조를 더 남기지 않습니다 — 보내지 않은 것이 많습니다. [로그 보내기] 를 눌러 주세요")
+            return False
+        diagnose.append_to_book(settings_mod.structure_book_path(), report)
+        elements = sum(len(fr.get("elements", [])) for win in windows for fr in win["frames"])
+        self.log("화면 구조 남김(%s): 창 %d · 요소 %d개" % (what, len(windows), elements))
+        return True
+
     # ── 로그인 뒤 청구서 화면까지 (navigate.py) ────────────────────────────
     def read_projects(self) -> list:
         """메인화면 과제현황의 과제들 — 로그인 전이면 빈 목록. 읽기만 한다."""

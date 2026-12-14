@@ -453,3 +453,27 @@ def test_purchase_presses_only_menu_search_pick_detail_list_and_item_rows():
                       "btnMyGrid2", "btnImgIns", "btnImgDel", "btnFileAdd", "btnFileDel", "btnPrint", "gridDonw", "btnDownload", "btnSaveAdd",
                       "btnUpdate", "btnImpCopy", "btn_detail", "btnContItem", "btnCAC"):
         assert f"'{forbidden}'" not in text and f'"{forbidden}"' not in text and f"#{forbidden}" not in text.replace("`#btnDetail`", ""), forbidden
+
+
+def test_explore_presses_only_evidence_search_register_and_row_add_and_never_saves():
+    """증빙 창 자동 탐색(claims/explore.py, 담당자 2026-12-14 "자동 탐색해주세요") — 카드청구의 [조회] · 결제 건 라디오 · 비목 · 청구구분(card_erp 의
+    허락된 도구) 뒤, 증빙 단추([등록] · [신규등록] · [불러오기])와 뜬 창 안의 [검색] · [등록] · [행 추가] 만 누른다. 저장 · 삭제 · 신청 · 확인 · 선택 ·
+    닫기 같은 글자는 고르지 않고, 값을 넣거나 파일을 올리거나 [저장] 하는 코드가 없다. 창은 닫기만 한다(ERP 의 [닫기] 가 아님)."""
+    from claim_downloader.claims import explore
+    text = (SRC / "claims" / "explore.py").read_text(encoding="utf-8")
+    assert text.count(".click()") == 2                       # 증빙 단추 하나 · 창 안의 단추 하나(같은 스크립트의 두 갈래)
+    assert explore.CLICK_EVIDENCE_JS.count("el.click()") == 1 and "['btn_addEvid', 'btn_addEvid2', 'btn_addEvid3'].includes(id)" in explore.CLICK_EVIDENCE_JS
+    assert explore.CLICK_TARGET_JS.count(".click()") == 1
+    never = re.search(r"const NEVER = /\((.+?)\)/;", explore.CLICK_TARGET_JS).group(1).split("|")
+    for word in ("저장", "삭제", "취소", "신청", "승인", "제출", "확인", "선택", "닫기", "첨부", "수정", "로그아웃"):
+        assert word in never, word
+    assert "if (t.length > 12 || NEVER.test(t)) return '';" in explore.CLICK_TARGET_JS
+    assert set(re.findall(r"_evaluate\(\w+, (\w+(?:\.\w+)?)", text)) <= {
+        "TARGETS_JS", "CLICK_TARGET_JS", "OPTIONS_JS", "card_erp.REQ_DIV_JS", "card_erp.REQ_DIV_CLICK_JS", "CLICK_EVIDENCE_JS",
+        "EVIDENCE_LIST_JS", "SIGNATURE_JS", "js"}
+    for name in (".fill(", ".type(", ".press(", "set_input_files(", "keyboard.", "save_draft", "dblclick", "import playwright", "from playwright",
+                 "SET_TEXT_JS"):
+        assert name not in text, name
+    assert re.findall(r"_set\((\w+), \"(\w+)\", \"(\w+)\"", text) == [("frame", "select", "PAY_EXP_CD")]      # 비목 고르기뿐
+    body = text.split("def explore_window(", 1)[1].split("\n    def ", 1)[0]
+    assert 'if kind != "register" and depth < MAX_DEPTH:' in body          # [등록] 으로 뜬 창(등록 칸) 안은 누르지 않는다

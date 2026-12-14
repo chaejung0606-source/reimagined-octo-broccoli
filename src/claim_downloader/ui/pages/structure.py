@@ -11,16 +11,19 @@
   앞으로 가져오기만 하고 다시 불러오지 않는다 — 로그인과 띄워 둔 화면이 그대로다. 열려 있는지는 브라우저 스레드가 2초마다 알린다(worker.sites).
 - 장학금 노란 띠 · 재로그인 띠에서 기다리는 중에도 바로 읽힌다(worker._wait_resume) — 그때 열어 둔 팝업을 실측한다.
 - 읽기만 한다 — 누르거나 값을 넣지 않는다(tests/test_safety.py 의 diagnose 검사).
+- 예외 하나 — ③ 의 [증빙 창 자동 탐색](ERP, 2026-12-14 담당자 "학회 등록 창의 화면 구조 브라우저 열어줄테니깐 자동 탐색해주세요"): 로그인만 하면 앱이
+  새 카드청구 화면에서 고른 청구구분의 증빙 창을 열고 [검색] · [등록] · [행 추가] 를 눌러 보며 창마다 남긴다. 저장하지 않는다(claims/explore.py).
 """
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from ... import settings
 from ..art import Art
-from ..log_button import LogSendButton, warn
+from ...claims import explore
+from ..log_button import LogSendButton, send_log, warn
 from ..flow import CURRENT, HIDDEN, ChoiceCard, FlowStep, RestartButton
 from ..flowlogic import STRUCTURE_ORDER, flow_states, structure_stage
 from ..report_dialog import save_structure_to_desktop, show_structure_saved
@@ -47,6 +50,7 @@ class StructurePage(QWidget):
         self._busy = False
         self._asked = False            # 이 화면이 넣은 저장 · 열기만 창을 띄운다(다른 업무도 같은 신호를 받을 수 있다)
         self._open_note = ""           # 사이트를 열고 받은 한 줄(주차 자동 로그인 결과 등) — 지금 단계 아래에 보인다
+        self._exploring = False        # 이 화면이 넣은 증빙 창 자동 탐색 — 결과 창은 그때만
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 18, 24, 30)          # 아래 26px 이상 — 접힌 독이 마지막 줄을 가리지 않게
@@ -68,6 +72,7 @@ class StructurePage(QWidget):
         w.structure_saved.connect(self._on_saved)
         w.busy.connect(self._on_busy)
         w.failed.connect(self._on_failed)
+        w.explored.connect(self._on_explored)
         self._sync()
 
     # ── 구성 ────────────────────────────────────────────────────────────
@@ -143,7 +148,37 @@ class StructurePage(QWidget):
         step.add_layout(row)
         step.add(muted_label("읽기만 합니다 — 누르거나 값을 넣지 않고, 비밀번호 칸의 값은 적지 않습니다. 계좌번호 같은 값이 섞일 수 있으니 "
                              "작성 화면은 빈 채로 저장하세요. 장학금 노란 띠에서 기다리는 중에도 됩니다(그때 열어 둔 팝업까지)."))
+        step.add(self._build_explore())
         return step
+
+    def _build_explore(self) -> QWidget:
+        """ERP 만 — 미실측 증빙 창을 앱이 직접 열어 보고 남긴다(담당자 2026-12-14 "자동 탐색해주세요"). 저장하지 않는다."""
+        self.explore_box = QWidget()
+        box = QVBoxLayout(self.explore_box)
+        box.setContentsMargins(0, 10, 0, 0)
+        box.setSpacing(6)
+        title = QLabel("증빙 창 자동 탐색 (카드청구)")
+        title.setObjectName("cardTitle")
+        box.addWidget(title)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.explore_code = QComboBox()
+        for code, name in explore.choices():
+            self.explore_code.addItem(f"({code}) {name}", code)
+        self.explore_code.setToolTip("어느 청구구분의 증빙 창을 열어 볼지 — (97) 학회참가가 먼저입니다")
+        row.addWidget(self.explore_code)
+        self.explore_button = QPushButton("증빙 창 자동 탐색")
+        self.explore_button.setObjectName("primary")
+        self.explore_button.setToolTip("로그인한 ERP 에서 앱이 새 카드청구 화면을 띄워 그 청구구분의 증빙 창을 열고 [검색] · [등록] · [행 추가] 를 "
+                                       "눌러 보며 창마다 화면 구조를 남깁니다. 저장 · 신청 · 삭제는 누르지 않습니다")
+        self.explore_button.clicked.connect(self._explore)
+        row.addWidget(self.explore_button)
+        row.addStretch(1)
+        box.addLayout(row)
+        self.explore_note = muted_label("")
+        self.explore_note.setWordWrap(True)
+        box.addWidget(self.explore_note)
+        return self.explore_box
 
     def _build_send(self) -> FlowStep:
         """④ 저장한 파일 보내기 — 모음 파일 하나면 된다."""
@@ -206,6 +241,16 @@ class StructurePage(QWidget):
         self.open_button.setEnabled(not self._busy)
         self.front_button.setEnabled(not self._busy)
         self.save_button.setEnabled(opened and (not self._busy or waiting))
+        logged_in = self._site == "erp" and opened and bool(sites.get("erp_login"))
+        self.explore_box.setVisible(self._site == "erp")
+        self.explore_button.setEnabled(logged_in and not self._busy)
+        self.explore_code.setEnabled(not self._exploring)
+        project = getattr(settings.load(), "project_no", "") or settings.DEFAULT_PROJECT_NO
+        self.explore_note.setText(
+            "탐색하는 중입니다 — 브라우저를 건드리지 말고 기다려 주세요(1~2분)." if self._exploring else
+            (f"로그인만 하면 앱이 과제 {project} 의 새 카드청구 화면을 띄워 고른 청구구분의 증빙 창을 열고 [검색] · [등록] · [행 추가] 를 "
+             "눌러 보며 창마다 화면 구조를 남깁니다. 저장 · 신청 · 삭제는 누르지 않고, 연 창은 닫습니다. 끝나면 [로그 보내기] 만 누르세요."
+             if logged_in else "ERP 에 로그인하면 누를 수 있습니다."))
         self.step_site.edit_button.setEnabled(not self._busy)
         self.restart_button.setEnabled(not (self._asked and self._busy))     # 여는 중 · 읽는 중이면 그 결과가 올 때까지
 
@@ -297,10 +342,39 @@ class StructurePage(QWidget):
         self._busy = busy
         self._sync()
 
+    def _explore(self) -> None:
+        code = self.explore_code.currentData()
+        if not code or self._busy:
+            return
+        self._exploring = True
+        self.state.set_status("탐색 중", "info")
+        self.worker.explore_evidence(str(code))
+        self._sync()
+
+    def _on_explored(self, report) -> None:
+        if not self._exploring:
+            return
+        self._exploring = False
+        captured = bool(getattr(report, "captures", 0))
+        self.state.set_status("남김" if captured else "못 함", "success" if captured else "danger")
+        if captured:
+            self._saved = True
+            self.last.setText("증빙 창 자동 탐색 — " + report.lines()[0])
+        self._sync()
+        box = QMessageBox(QMessageBox.Information if captured else QMessageBox.Warning, "증빙 창 자동 탐색",
+                          "\n".join(report.lines()[:16]) + ("\n\n[로그 보내기] 를 누르면 남긴 화면을 함께 보냅니다 — 받으면 다음부터 앱이 그 창을 작성합니다."
+                                                       if captured else ""), parent=self)
+        send = box.addButton("로그 보내기", QMessageBox.AcceptRole) if captured else None
+        box.addButton("닫기", QMessageBox.RejectRole)
+        box.exec()
+        if send is not None and box.clickedButton() is send:
+            send_log(self, "화면 구조 저장")
+
     def _on_failed(self, owner: str, message: str) -> None:
         if owner != "structure":
             return
         self._asked = False
+        self._exploring = False
         self.state.set_status("못 함", "danger")
         warn(self, "화면 구조 저장", message, "화면 구조 저장", "고른 사이트의 창이 열려 있는지 보세요.")
         self._sync()
