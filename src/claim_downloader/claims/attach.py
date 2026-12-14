@@ -44,12 +44,15 @@ CLICK_TEXT_JS = """(text) => {
 }"""
 
 ROW_COUNT_JS = "() => document.querySelectorAll('input[name=filechkKey]').length"
+# 파일등록 창의 거절 알림 — '첨부파일 저장 중 오류가 발생하였습니다.'(2026-12-14 실제). '파일명의 특수문자는 제거됩니다.' 는 거절이 아니다
+UPLOAD_REFUSED = re.compile(r"오류|실패|error", re.I)
 
-# 파일 이름 길이 — ERP 가 받아 준 가장 긴 이름(2026-12-11 장학금 결의번호 474: CP949 106바이트 · UTF-8 136바이트)은 저장됐고,
-# 그보다 긴 이름(2026-12-14 첨부만 다시 올리기 결의번호 316: 115 · 147바이트 — '[지원금 신청]…TA근로 (2026년 11월분)(교과목)_(이름_학번).pdf')을
-# 올린 줄은 [저장] 에서 'Database 를 처리하던중 정의되지 않은 오류가 발생하였습니다.' 로 거절됐다. ERP 의 파일 이름 칸 길이로 본다(추정 —
-# 정확한 한도는 모른다). 그래서 받아 준 길이를 넘는 이름은 가운데 낱말을 덜어 낸 **사본**으로 올린다 — 폴더의 파일은 그대로다.
-NAME_LIMITS = (("cp949", 106), ("utf-8", 136))
+# 파일 이름 길이 — ERP 가 받아 준 것이 확인된 가장 긴 이름(2026-12-14 첨부만 다시 올리기 결의번호 316: CP949 115바이트 · UTF-8 147바이트 —
+# '2026-447 [지원금 신청]근로장학금_2026학년도 2학기 TA근로 (2026년 11월분)(자료구조기초및활용)_(이름_학번).pdf')까지만 그대로 올린다.
+# 그 이름의 줄은 앱의 [저장] 이 'Database 를 처리하던중 정의되지 않은 오류가 발생하였습니다.' 로 거절됐지만 담당자가 손으로 [저장] 을 다시 누르자
+# 같은 첨부 그대로 저장됐다(13:54 → 14:05) — Database 오류는 이름 길이 탓이 아니라 ERP 쪽 일시 오류였다(같은 이름이 한 번은 거절되고 한 번은 저장됨,
+# reattach 가 [저장] 을 다시 누른다). 그보다 긴 이름은 받아 주는지 모르니(정확한 한도는 모른다) 가운데 낱말을 덜어 낸 **사본**으로 올린다 — 폴더의 파일은 그대로다.
+NAME_LIMITS = (("cp949", 115), ("utf-8", 147))
 # 덜어 낼 낱말 — 대괄호 · 괄호 묶음은 통째로, 그 밖은 띄어쓰기 · 밑줄 사이 낱말 하나씩
 _TOKEN = re.compile(r"[(\[][^)\]]*[)\]]?|[^\s_(\[]+|[\s_]+")
 
@@ -67,13 +70,6 @@ def _size(name: str, codec: str) -> int:
 def name_fits(name: str, limits=NAME_LIMITS) -> bool:
     """ERP 가 받아 준 길이 안의 파일 이름인지."""
     return all(_size(name, codec) <= limit for codec, limit in limits)
-
-
-def limits_for(squeeze: int = 0) -> tuple:
-    """다시 할 때의 길이 — ERP 가 [저장] 을 Database 오류로 거절하면(첨부만 다시 올리기의 다시 하기) 한 번마다 받아 준 길이의 2할씩 더 줄여 본다.
-    받아 준 한도를 정확히 모르니(2026-12-14 — 115 · 147바이트는 거절, 106 · 136바이트는 받음) 숫자를 박지 않고 그 한도에서 덜어 낸다."""
-    factor = max(0.4, 1.0 - 0.2 * max(0, squeeze))
-    return tuple((codec, int(limit * factor)) for codec, limit in NAME_LIMITS)
 
 
 def erp_name(name: str, used: set[str] | frozenset = frozenset(), limits=NAME_LIMITS) -> str:
@@ -222,10 +218,9 @@ def close_popup(page, log: Callable[[str], None]) -> None:
 
 
 def upload(page, frame, paths: list[str], log: Callable[[str], None],
-           wait: Callable[[float], None] = time.sleep, messages: list[str] | None = None, squeeze: int = 0) -> AttachReport:
+           wait: Callable[[float], None] = time.sleep, messages: list[str] | None = None) -> AttachReport:
     """파일들을 파일등록 팝업으로 올린다. 한 개씩 넣고 행이 생기는 것을 확인한 뒤 [업로드].
-    squeeze 는 다시 할 때 파일 이름을 더 짧게(limits_for) — 0 이면 ERP 가 받아 준 길이까지."""
-    limits = limits_for(squeeze)
+    ERP 가 [업로드] 를 거절하면(창의 알림 '첨부파일 저장 중 오류가 발생하였습니다.') 창이 닫히기를 90초 기다리지 않고 그 알림을 까닭으로 돌려준다."""
     messages = messages if messages is not None else []
     files = attachable(list(paths))
     report = AttachReport(ok=False, files=files, messages=messages)
@@ -258,7 +253,7 @@ def upload(page, frame, paths: list[str], log: Callable[[str], None],
             return report
         for index, path in enumerate(files):
             rows_before = int(popup.evaluate(ROW_COUNT_JS))
-            name = erp_name(os.path.basename(path), used, limits)
+            name = erp_name(os.path.basename(path), used)
             used.add(name.lower())
             source = path
             try:
@@ -283,8 +278,18 @@ def upload(page, frame, paths: list[str], log: Callable[[str], None],
         if not clicked.get("ok"):
             report.note = "[업로드] 를 누르지 못했습니다: " + str(clicked.get("why", ""))
             return report
-        if not wait_closed(popup, wait, seconds=90):
+        # 2026-12-14 실제: ERP 가 '첨부파일 저장 중 오류가 발생하였습니다.' 로 거절하면 창은 그대로 열려 있다 — 전에는 그래도 90초를 기다려
+        # 줄마다 1분 반을 헛기다렸다. 거절 알림이 오면 조금만 더 보고(알림 뒤 닫히는 화면일 수도 있다) 그 알림을 까닭으로 돌려준다
+        mark = len(messages)
+
+        def refused() -> str:
+            return next((m for m in messages[mark:] if UPLOAD_REFUSED.search(m)), "")
+
+        if not wait_until(lambda: _closed(popup) or bool(refused()), wait, tries=180, step=0.5):
             report.note = "[업로드] 를 눌렀지만 팝업이 닫히지 않음"
+            return report
+        if not _closed(popup) and not wait_closed(popup, wait, seconds=3):
+            report.note = "[업로드] 를 ERP 가 거절했습니다: " + refused()
             return report
         wait(0.5)
         after = file_count(frame)

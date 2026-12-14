@@ -1,5 +1,6 @@
-"""첨부 파일 이름이 ERP 가 받는 길이를 넘으면 줄인 사본으로 올리기 (attach.erp_name — 2026-12-14 실제: 이름이 긴 첨부를 붙인 줄의 [저장] 이
-'Database 를 처리하던중 정의되지 않은 오류' 로 거절됐다). 이름 · 학번은 가짜다."""
+"""첨부 파일 이름이 ERP 가 받아 준 것이 확인된 길이를 넘으면 줄인 사본으로 올리기 (attach.erp_name) · 파일등록 창이 [업로드] 를 거절하면 바로 돌아오기.
+2026-12-14 실제: 115바이트 이름의 줄이 [저장] 에서 'Database 를 처리하던중 정의되지 않은 오류' 로 거절됐지만 담당자가 [저장] 을 다시 누르자
+같은 이름 그대로 저장됐다 — 그 길이까지는 그대로 올린다. 이름 · 학번은 가짜다."""
 from __future__ import annotations
 
 import os
@@ -9,9 +10,9 @@ import pytest
 
 from claim_downloader.claims import attach, form
 
-# 실제 기록의 모양 그대로(이름 · 학번만 가짜) — 앞은 거절된 이름(CP949 115바이트), 뒤는 받아 준 이름(106바이트)
-TOO_LONG = "2026-447 [지원금 신청]근로장학금_2026학년도 2학기 TA근로 (2026년 11월분)(자료구조기초및활용)_(홍길동_202412345).pdf"
-ACCEPTED = "2026-473 [지원금 신청]근로장학금_1단계 개발 교육 콘텐츠 최신화 근로 (2026년 11월분)_(가나다_202312345).pdf"
+# 실제 기록의 모양 그대로(이름 · 학번만 가짜) — 앞은 받아 준 것이 확인된 가장 긴 이름(CP949 115바이트), 뒤는 그보다 긴 이름(127바이트 — 모름)
+ACCEPTED = "2026-447 [지원금 신청]근로장학금_2026학년도 2학기 TA근로 (2026년 11월분)(자료구조기초및활용)_(홍길동_202412345).pdf"
+TOO_LONG = "2026-506 [지원금 신청]근로장학금_2026학년도 2학기 TA근로 (2026년 11월분)(데이터보안활용혁신융합진로설계)_(홍길동_202612345).pdf"
 
 
 def test_names_the_erp_accepted_are_kept_and_longer_ones_are_shortened_keeping_who_and_which_course():
@@ -20,11 +21,11 @@ def test_names_the_erp_accepted_are_kept_and_longer_ones_are_shortened_keeping_w
     assert not attach.name_fits(TOO_LONG)
     short = attach.erp_name(TOO_LONG)
     assert attach.name_fits(short) and short != TOO_LONG
-    assert short.startswith("2026-447") and short.endswith("(자료구조기초및활용)_(홍길동_202412345).pdf")   # 문서번호 · 교과목 · 이름 · 학번은 남김
+    assert short.startswith("2026-506") and short.endswith("(데이터보안활용혁신융합진로설계)_(홍길동_202612345).pdf")   # 문서번호 · 교과목 · 이름 · 학번은 남김
     # 교과목이 아주 길어도 받아 주는 길이 안으로 — 덜어 내는 것은 가운데 낱말
-    longer = TOO_LONG.replace("자료구조기초및활용", "데이터보안활용혁신융합진로설계와실습")
+    longer = TOO_LONG.replace("데이터보안활용혁신융합진로설계", "데이터보안활용혁신융합진로설계와실습및캡스톤디자인")
     out = attach.erp_name(longer)
-    assert attach.name_fits(out) and out.endswith("(데이터보안활용혁신융합진로설계와실습)_(홍길동_202412345).pdf")
+    assert attach.name_fits(out) and out.endswith("(데이터보안활용혁신융합진로설계와실습및캡스톤디자인)_(홍길동_202612345).pdf")
     # 띄어쓰기 없는 긴 이름 · 영문 — 그래도 길이 안으로, 확장자는 그대로
     for name in ("가" * 90 + ".pdf", "a" * 200 + ".PDF"):
         out = attach.erp_name(name)
@@ -53,7 +54,8 @@ def test_save_rejected_by_the_erp_database_says_what_to_check():
 
     messages = ["수정하시겠습니까?", "Database 를 처리하던중 정의되지 않은 오류가 발생하였습니다."]
     report = form.save_draft(Frame(), lambda m: None, list(messages), wait=lambda s: None, tries=2)
-    assert not report.ok and "Database 오류" in report.note and "이름" in report.note and "[로그 보내기]" in report.note
+    assert not report.ok and "Database 오류" in report.note and "일시 오류" in report.note and "[로그 보내기]" in report.note
+    assert "이름" not in report.note           # 이름 길이 탓이 아니었다(같은 이름이 다시 눌러 저장됨)
 
 
 FORM_PAGE = """<!doctype html><html><head><meta charset="utf-8"></head><body>
@@ -124,6 +126,44 @@ def test_long_name_is_uploaded_under_the_short_name_and_the_folder_file_is_left_
     after = set(n for n in os.listdir(tempfile.gettempdir()) if n.startswith(attach.SCRATCH_PREFIX))
     assert after <= before                                                   # 임시 사본은 치움
     assert "파일명의 특수문자는 제거됩니다." in report.messages
+
+
+# [업로드] 를 ERP 가 거절하는 파일등록 창 — 2026-12-14 실제: '첨부파일 저장 중 오류가 발생하였습니다.' 를 띄우고 창은 그대로 열려 있다
+REFUSING_PAGE = ATTACH_PAGE.replace(
+    "function up(){ setTimeout(() => { window.opener.doUploadAttfile(names.slice()); window.close(); }, 200); }",
+    "function up(){ setTimeout(() => alert('첨부파일 저장 중 오류가 발생하였습니다.'), 300); }")
+
+
+def test_refused_upload_returns_at_once_with_the_erp_message(tmp_path):
+    """실제 Chromium — 거절 알림이 오면 창이 닫히기를 90초 기다리지 않고 그 알림을 까닭으로 돌려준다(전에는 줄마다 1분 반을 헛기다렸다)."""
+    import time
+    sync_api = pytest.importorskip("playwright.sync_api")
+    assert REFUSING_PAGE != ATTACH_PAGE
+    executable = os.environ.get("CHROMIUM_PATH", "/opt/pw-browsers/chromium")
+    folder = tmp_path / "개별증빙"
+    folder.mkdir()
+    file = folder / "통장사본.pdf"
+    file.write_bytes(b"%PDF-1.4")
+    pages = {"http://erp.test/form": FORM_PAGE, "http://erp.test/attach": REFUSING_PAGE}
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=executable if os.path.exists(executable) else None)
+            context = browser.new_context()
+            context.route("http://erp.test/**", lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8",
+                                                                            body=pages[route.request.url]))
+            page = context.new_page()
+            page.goto("http://erp.test/form")
+            wait = lambda s: page.wait_for_timeout(int(s * 1000))  # noqa: E731
+            started = time.monotonic()
+            report = attach.upload(page, page.main_frame, [str(file)], lambda m: None, wait=wait)
+            took = time.monotonic() - started
+            browser.close()
+    except Exception as error:  # noqa: BLE001
+        if "Executable doesn't exist" in str(error) or "BrowserType.launch" in str(error):
+            pytest.skip("브라우저 없음")
+        raise
+    assert not report.ok and "거절" in report.note and "첨부파일 저장 중 오류" in report.note
+    assert took < 20
 
 
 def test_stale_scratch_folders_are_swept_but_fresh_ones_kept(tmp_path, monkeypatch):

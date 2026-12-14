@@ -111,11 +111,9 @@ def job(tmp_path):
     return j
 
 
-def _upload_fake(frame, calls, squeezes=None):
-    def upload(page, fr, files, log, wait=None, messages=None, squeeze=0):
+def _upload_fake(frame, calls):
+    def upload(page, fr, files, log, wait=None, messages=None):
         calls.append([os.path.basename(f) for f in files])
-        if squeezes is not None:
-            squeezes.append(squeeze)
         fr.list = fr.list + [os.path.basename(f) for f in files]
         return attach.AttachReport(ok=True, files=list(files), uploaded=len(files))
     return upload
@@ -203,8 +201,10 @@ def test_row_that_keeps_failing_is_failed_and_the_next_rows_go_on(job, monkeypat
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
     report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
     assert [r.status for r in report.results] == ["failed", "saved"] and not report.stopped
-    assert frame.clicks.count("○0") == reattach.ROW_ATTEMPTS and "삭제" in frame.clicks and len(frame.saved) == 1
+    # 줄마다 ROW_ATTEMPTS 번, 끝에서 한 번 더(다시 ROW_ATTEMPTS 번)
+    assert frame.clicks.count("○0") == 2 * reattach.ROW_ATTEMPTS and "삭제" in frame.clicks and len(frame.saved) == 1
     assert "줄 다시 열기" in report.results[0].note and f"{reattach.ROW_ATTEMPTS}번 해 봄" in report.results[0].note
+    assert "끝에서 한 번 더 해도 안 됨" in report.results[0].note
     assert frame.files[0] == ["옛공문.pdf", "옛명단.pdf"]          # 못 연 줄은 건드리지 않았다
     lines = report.lines()
     assert "실패 1줄" in lines[0] and reattach.RERUN_NOTE in lines and report.failed == 1
@@ -217,26 +217,78 @@ def test_row_that_keeps_failing_is_failed_and_the_next_rows_go_on(job, monkeypat
     assert [r.status for r in report.results] == ["stopped", "waiting"] and report.stopped and frame.clicks.count("○0") == 1
 
 
-def test_database_error_on_save_is_retried_with_shorter_names(job, monkeypatch):
-    """[저장] 을 ERP 가 Database 오류로 거절하면 줄을 새로 열어 다시 — 파일 이름은 한 단계 더 줄여 올린다(attach.limits_for)."""
+def test_database_error_on_save_presses_save_again_on_the_same_screen(job, monkeypatch):
+    """[저장] 을 ERP 가 Database 오류로 거절하면 같은 화면에서 [저장] 을 다시 누른다 — 2026-12-14 실제: 담당자가 손으로 다시 누르자 같은 첨부
+    그대로 저장됐다. 줄을 새로 열거나 다시 올리지 않고, 파일 이름도 줄이지 않는다(이름 길이 탓이 아니었다)."""
     messages: list[str] = []
     frame = FakeSheet(save_errors=1, messages=messages)
-    squeezes: list[int] = []
-    monkeypatch.setattr(attach, "upload", _upload_fake(frame, [], squeezes))
+    uploads: list[list[str]] = []
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, uploads))
+    logs: list[str] = []
+    waits: list[float] = []
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), logs.append, ask=_no_ask, wait=waits.append, dry_run=False,
+                          messages=messages)
+    assert [r.status for r in report.results] == ["saved", "saved"]
+    assert frame.clicks == ["○0", "삭제", "저장:저장", "저장:저장", "○1", "삭제", "저장:저장"]     # 다시 열지도 · 다시 올리지도 않음
+    assert len(uploads) == 2 and frame.files[0] == ["공문.pdf", "명단.pdf", "가나다.pdf"]
+    assert reattach.SAVE_AGAIN_WAIT in waits and any("같은 화면에서 [저장] 을 다시 누릅니다" in line for line in logs)
+    assert any("2번째 눌러 저장됨" in line for line in report.results[0].detail) and not report.results[0].review
+
+
+def test_database_error_that_persists_reopens_the_row(job, monkeypatch):
+    """같은 화면에서 SAVE_AGAIN 번 더 눌러도 거절되면 그때 줄을 새로 열어 다시 올린다."""
+    messages: list[str] = []
+    frame = FakeSheet(save_errors=1 + reattach.SAVE_AGAIN, messages=messages)
+    uploads: list[list[str]] = []
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, uploads))
     report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False,
                           messages=messages)
-    assert [r.status for r in report.results] == ["saved", "saved"] and squeezes == [0, 1, 0]
-    assert frame.files[0] == ["공문.pdf", "명단.pdf", "가나다.pdf"]      # 옛 파일 · 앞 시도의 파일이 섞이지 않았다
-    assert any("Database" in item for item in report.results[0].review)
+    assert [r.status for r in report.results] == ["saved", "saved"]
+    assert frame.clicks[:2 + 1 + reattach.SAVE_AGAIN + 1] == ["○0", "삭제"] + ["저장:저장"] * (1 + reattach.SAVE_AGAIN) + ["○0"]
+    assert len(uploads) == 3 and frame.files[0] == ["공문.pdf", "명단.pdf", "가나다.pdf"]      # 앞 시도의 파일이 섞이지 않았다
+    assert any("2번째 시도에서 저장됨" in item and "Database" in item for item in report.results[0].review)
 
 
-def test_limits_for_squeezes_the_accepted_length():
-    assert attach.limits_for(0) == attach.NAME_LIMITS
-    tighter = dict(attach.limits_for(1))
-    assert all(tighter[codec] < limit for codec, limit in attach.NAME_LIMITS)
-    name = "2026-447 [지원금 신청]근로장학금_2026학년도 2학기 TA근로 (2026년 11월분)(자료구조기초및활용)_(홍길동_202412345).pdf"
-    short = attach.erp_name(name, limits=attach.limits_for(1))
-    assert attach.name_fits(short, attach.limits_for(1)) and short.startswith("2026-447") and short.endswith("(홍길동_202412345).pdf")
+def test_screen_changed_after_database_error_is_not_saved_again_in_place(job, monkeypatch):
+    """거절된 뒤 입력 칸이 이 줄이 아니게 됐으면(화면이 다시 뜸) 그 자리에서 다시 누르지 않고 줄을 새로 연다."""
+    messages: list[str] = []
+    frame = FakeSheet(save_errors=1, messages=messages)
+    real = frame.evaluate
+
+    def evaluate(js, arg=None):
+        out = real(js, arg)
+        if js is form.CLICK_SAVE_JS and any("Database" in m for m in messages):
+            frame.v["REQ_PTCL"] = ""                 # ERP 가 화면을 다시 띄워 입력 칸이 빔
+        return out
+    frame.evaluate = evaluate
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    logs: list[str] = []
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), logs.append, ask=_no_ask, wait=lambda s: None, dry_run=False,
+                          messages=messages)
+    assert [r.status for r in report.results] == ["saved", "saved"] and frame.clicks[:4] == ["○0", "삭제", "저장:저장", "○0"]
+    assert any("입력 칸이 바뀌어" in line for line in logs)
+
+
+def test_failed_rows_are_tried_once_more_at_the_end(job, monkeypatch):
+    """줄마다 ROW_ATTEMPTS 번 해 봐도 안 된 줄은 끝에서 잠시 쉬고 한 번 더 — 2026-12-14 실제: 26줄 중 둘이 세 번 다 안 됐다(ERP 쪽 일시 오류).
+    담당자가 다시 누르지 않아도 그 줄이 저장된다."""
+    frame = FakeSheet(open_fails=reattach.ROW_ATTEMPTS)          # 첫 줄은 처음 세 번 안 열리고 그 뒤엔 열림
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    logs: list[str] = []
+    waits: list[float] = []
+    seen: list[tuple[int, str]] = []
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), logs.append, ask=_no_ask, wait=waits.append, dry_run=False,
+                          on_row=lambda i, st, n: seen.append((i, st)))
+    assert [r.status for r in report.results] == ["saved", "saved"] and report.failed == 0 and not report.stopped
+    assert [c for c in frame.clicks if c.startswith("○")] == ["○0"] * reattach.ROW_ATTEMPTS + ["○1", "○0"]
+    assert report.results[0].note == "끝에서 한 번 더 해 저장됨" and not report.results[0].review
+    assert waits.count(1) == reattach.LAST_PASS_WAIT and any("한 번 더 해 봅니다" in line for line in logs)
+    assert seen[-1] == (0, "saved") and reattach.RERUN_NOTE not in report.lines()
+    # 다시 누르면 두 줄 다 이미 올린 줄
+    frame = FakeSheet()
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    again = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in again.results] == ["done", "done"]
 
 
 def test_delete_or_upload_failure_fails_the_row_without_asking(job, monkeypatch):
@@ -248,7 +300,7 @@ def test_delete_or_upload_failure_fails_the_row_without_asking(job, monkeypatch)
     frame = FakeSheet()
     tries = {"n": 0}
 
-    def flaky(page, fr, files, log, wait=None, messages=None, squeeze=0):
+    def flaky(page, fr, files, log, wait=None, messages=None):
         tries["n"] += 1
         if tries["n"] == 1:
             return attach.AttachReport(ok=False, files=list(files), note="팝업이 열리지 않았습니다")
