@@ -384,6 +384,10 @@ class SettingsPage(QWidget):
         if box is not None:
             box.setFocus()
 
+    def focus_sheet(self) -> None:
+        """회의록 생성의 외부참석자 줄 [설정 열기] 로 왔을 때 — 구글 시트 연동 칸을 보이게."""
+        self._scroll.ensureWidgetVisible(self.sheet_card, 0, 24)
+
     def _rebuild_shortcuts(self) -> None:
         from ... import shortcuts
         self.shortcut_button.setEnabled(False)

@@ -163,6 +163,11 @@ def parking_sheet_path() -> Path:
     return data_dir() / "_구글시트연동.json"
 
 
+def external_people_path() -> Path:
+    """회의록 외부참석자 명단(minutes/externals.py) — 구글 시트 '외부참석자' 탭에서 읽은 이름 · 소속의 사본과 마지막으로 넣은 사람. 저장소 · 배포에서 뺀다."""
+    return data_dir() / "_외부참석자.json"
+
+
 def progress_path() -> Path:
     """다운로드 현황(progress.py) — 결의서 · 구매요구 건마다 받았는지. 대표적요 · 대표건명(사람 이름이 들 수 있음)이 있어 저장소 · 배포에서 뺀다."""
     return data_dir() / "_증빙현황.json"

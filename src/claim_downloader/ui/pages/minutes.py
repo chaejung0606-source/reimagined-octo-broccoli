@@ -12,6 +12,10 @@ AI 플랫폼은 설정(`minutes_backend`)에서 정하고 로그인은 위쪽 �
 ui/ai_status.py 의 상태를 ② 에 보여 주기만 한다. Claude Code 가 없는 PC 에서는 화면은 보이되 ② 의 안내와 함께
 [작업 시작] 이 비활성이다. 확인은 뒤 스레드에서 하므로 화면은 바로 뜬다. 다른 화면은 영향을 받지 않는다.
 진행 기록 · 규칙 파일은 머리 오른쪽 [진행 기록] · [도구] 에 둔다 — 늘 펼쳐 두지 않는다.
+
+외부참석자(담당자 2026-12-14 "회의록 생성할 때 이제 외부참석자가 필수" · "외부인력 풀을 가지고 회의록 마다 외부참석자 1명"): 회의 자료에 외부참석자가
+없으면 구글 시트 '외부참석자' 탭(이름 · 소속)의 명단에서 회의록마다 1명씩 차례로 넣는다(minutes/externals.py). ② 에 명단 수 · [명단 열기] · [다시 읽기],
+표의 '외부참석자' 칸에 회의록마다 누구를 넣었는지(또는 자료에서 찾았는지).
 """
 from __future__ import annotations
 
@@ -38,7 +42,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ... import ai, settings
+from ... import ai, parking_sheet, settings
+from ...minutes import externals as minutes_externals
 from ...minutes import rules
 from ...minutes.backends import claude_cli
 from .. import ai_status
@@ -46,12 +51,12 @@ from ..art import Art
 from ..log_button import LogSendButton, warn
 from ..flow import CURRENT, HIDDEN, FlowArea, FlowStep, RestartButton
 from ..flowlogic import MINUTES_ORDER, flow_states, minutes_stage
-from ..minutes_worker import MinutesWorker
-from ..widgets import Card, Pill, PillDelegate, WrapLabel, muted_label
+from ..minutes_worker import MinutesWorker, PoolInfo
+from ..widgets import Card, ElideLabel, Pill, PillDelegate, WrapLabel, muted_label
 
 # (머리글, 너비). None 이면 남는 폭을 채운다.
-COLUMNS = [("상태", 104), ("회의 (폴더)", 360), ("생성된 회의록", 300), ("보완요청", None)]
-COL_STATUS, COL_DIR, COL_FILE, COL_NOTE = 0, 1, 2, 3
+COLUMNS = [("상태", 104), ("회의 (폴더)", 320), ("생성된 회의록", 280), ("외부참석자", 240), ("보완요청", None)]
+COL_STATUS, COL_DIR, COL_FILE, COL_EXT, COL_NOTE = 0, 1, 2, 3, 4
 
 ROW_STATUS = {
     "waiting": ("대기", "neutral"),
@@ -103,6 +108,7 @@ NO_BACKEND = ("이 기능은 Claude Code 가 필요합니다. Claude Code 를 �
 class MinutesPage(QWidget):
     busy_changed = Signal(bool)     # 작업 중인지 — 작업 탭의 점이 본다
     need_settings = Signal()        # [설정에서 바꾸기] — AI 플랫폼은 설정에서 고른다
+    need_sheet = Signal()           # 외부참석자 명단을 읽을 구글 시트가 연결돼 있지 않을 때 [설정 열기]
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -148,8 +154,11 @@ class MinutesPage(QWidget):
         w.stopped.connect(self._on_stopped)
         w.finished.connect(self._on_finished)
         w.error.connect(self._on_error)
+        w.pool.connect(self._show_pool)
 
         self._on_platform(self.platform.status())
+        self._show_pool(self._cached_pool())
+        self.worker.refresh_pool()             # 시트에서 명단을 다시 읽는다(뒤 스레드) — 그동안은 지난번 사본
 
     # ── 구성 ────────────────────────────────────────────────────────────
     def _build_head(self) -> QHBoxLayout:
@@ -225,6 +234,7 @@ class MinutesPage(QWidget):
         self.platform.changed.connect(self._on_platform)
         self.platform.settings_requested.connect(self.need_settings.emit)
         step.add(self.platform)
+        step.add(self._build_externals())
         step.add(self._build_table(), 1)
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -248,6 +258,72 @@ class MinutesPage(QWidget):
         row.addWidget(self.progress_label, 0, Qt.AlignVCenter)
         step.add_layout(row)
         return step
+
+    def _build_externals(self) -> QWidget:
+        """② 의 '외부참석자' 한 줄 — 명단 수 · 언제 읽었는지 · [명단 열기] · [다시 읽기]. 명단의 이름은 보이지 않는다(시트에서 본다)."""
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        label = QLabel("외부참석자")
+        label.setObjectName("fieldLabel")
+        row.addWidget(label)
+        self.ext_pill = Pill("확인 중", "neutral")
+        row.addWidget(self.ext_pill, 0, Qt.AlignVCenter)
+        self.ext_note = ElideLabel("")
+        self.ext_note.setObjectName("muted")
+        row.addWidget(self.ext_note, 1)
+        self.ext_open = QPushButton("명단 열기")
+        self.ext_open.setObjectName("ghost")
+        self.ext_open.clicked.connect(self._open_pool)
+        row.addWidget(self.ext_open)
+        self.ext_reload = QPushButton("다시 읽기")
+        self.ext_reload.setObjectName("ghost")
+        self.ext_reload.setToolTip("구글 시트 '외부참석자' 탭을 다시 읽습니다 — [작업 시작] 때도 저절로 다시 읽습니다")
+        self.ext_reload.clicked.connect(self._reload_pool)
+        row.addWidget(self.ext_reload)
+        return box
+
+    @staticmethod
+    def _cached_pool() -> PoolInfo:
+        pool, config = minutes_externals.load(), parking_sheet.load_config()
+        return PoolInfo(len(pool.people), pool.read_at, pool.gid, config.sheet_url, "", config.connected)
+
+    def _show_pool(self, info: PoolInfo) -> None:
+        self._pool_info = info
+        if not info.connected:
+            pill = ("시트 연결 안 됨", "warning")
+            text = ("구글 시트가 연결돼 있지 않아 외부참석자 명단을 읽지 못합니다 — [설정 열기] → '구글 시트 연동'"
+                    + (f" (지난번 사본 {info.count}명을 씁니다)" if info.count else ""))
+        elif info.count:
+            pill = (f"명단 {info.count}명", "success")
+            text = ("회의 자료에 외부참석자가 없으면 회의록마다 1명씩 명단 위에서부터 차례로 넣습니다"
+                    + (f" · {info.read_at[5:]} 읽음" if info.read_at else "") + (f" · ⚠ {info.note}" if info.note else ""))
+        else:
+            pill = ("명단 없음", "warning")
+            text = info.note or "구글 시트 '외부참석자' 탭에 이름 · 소속을 적은 뒤 [다시 읽기] 를 누르세요"
+        self.ext_pill.set_status(*pill)
+        self.ext_note.setText(text)
+        self.ext_note.setToolTip(text)
+        self.ext_open.setText("명단 열기" if info.connected else "설정 열기")
+        self.ext_open.setToolTip("구글 시트의 '외부참석자' 탭을 엽니다 — 한 줄에 한 사람, 이름 · 소속" if info.connected
+                                 else "설정의 '구글 시트 연동' 칸으로 갑니다")
+        self.ext_reload.setEnabled(not self._running)
+
+    def _open_pool(self) -> None:
+        info = self._pool_info
+        if not info.connected or not info.sheet_url:
+            self.need_sheet.emit()
+            return
+        url = info.sheet_url.split("#")[0] + (f"#gid={info.gid}" if info.gid else "")
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _reload_pool(self) -> None:
+        if self._running:
+            return
+        self.ext_pill.set_status("읽는 중", "info")
+        self.ext_reload.setEnabled(False)
+        self.worker.refresh_pool()
 
     def _build_result(self) -> FlowStep:
         """③ 결과 — 한 번 돌고 끝나면. 회의록은 ② 의 표에서 더블클릭으로 연다."""
@@ -312,6 +388,7 @@ class MinutesPage(QWidget):
         for button in (self.add_one_button, self.add_parent_button):
             button.setEnabled(can_edit)
         self.platform.set_enabled_for_run(can_edit)
+        self.ext_reload.setEnabled(can_edit)
         self.clear_button.setEnabled(can_edit and bool(self._dirs))
         self.restart_button.setEnabled(can_edit)
         self.start_button.setEnabled(can_edit and bool(self._dirs) and self._available is True)
@@ -364,7 +441,7 @@ class MinutesPage(QWidget):
         self.progress.setValue(done)
         self.progress_label.setText(f"{done} / {total}")
 
-    def _set_status(self, row: int, status: str, file_text: str = "", note: str = "") -> None:
+    def _set_status(self, row: int, status: str, file_text: str = "", note: str = "", external: str = "") -> None:
         if row >= len(self._status):
             return
         self._status[row] = status
@@ -372,7 +449,7 @@ class MinutesPage(QWidget):
         item = QTableWidgetItem(text)
         item.setData(PillDelegate.ROLE, tone)
         self.table.setItem(row, COL_STATUS, item)
-        for col, value in ((COL_FILE, file_text), (COL_NOTE, note)):
+        for col, value in ((COL_FILE, file_text), (COL_EXT, external), (COL_NOTE, note)):
             cell = QTableWidgetItem(value)
             cell.setToolTip(value)
             self.table.setItem(row, col, cell)
@@ -533,10 +610,17 @@ class MinutesPage(QWidget):
             return
         label = ai.label_of(self._backend_key)
         made = sum(1 for status in self._status if status == "done")
+        pool = self._pool_info
+        if pool.connected:
+            external = "외부참석자: 회의 자료에 없으면 구글 시트 '외부참석자' 명단에서 회의록마다 1명씩 차례로 넣습니다(시작할 때 명단을 다시 읽습니다).\n"
+        else:
+            external = ("⚠ 구글 시트가 연결돼 있지 않아 외부참석자 명단을 읽지 못합니다 — "
+                        + (f"지난번 사본 {pool.count}명에서 넣습니다.\n" if pool.count else "자료에 외부참석자가 없는 회의록은 외부참석자 없이 만들어집니다.\n"))
         answer = QMessageBox.question(
             self, "작업 시작",
             f"회의 {len(todo)}건의 자료가 '{label}' 로 전송되어 회의록이 만들어집니다.\n"
             + (f"회의록이 이미 있는 {made}건은 건너뜁니다.\n" if made else "")
+            + external
             + "회의록은 각 회의 폴더 안에 저장되며 기존 파일은 덮어쓰지 않습니다.\n\n시작할까요?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if answer != QMessageBox.Yes:
@@ -598,7 +682,8 @@ class MinutesPage(QWidget):
             self._results[row] = result.info
             receipts = getattr(result, "receipts", 0)       # 회의록 아래 '기타' 칸에 붙인 카드 영수증(minutes/receipt.py)
             self._set_status(row, "done", os.path.basename(result.info)
-                             + (f" · 기타 칸에 영수증 {receipts}장" if receipts else ""), result.note)
+                             + (f" · 기타 칸에 영수증 {receipts}장" if receipts else ""), result.note,
+                             getattr(result, "external", ""))      # 회의록마다 외부참석자(minutes/externals.py)
         else:
             self._set_status(row, "failed", "⚠ " + result.info)
         self._advance()
@@ -616,6 +701,11 @@ class MinutesPage(QWidget):
         self._on_platform(self.platform.status())       # 도는 동안 바뀐 설정·로그인 상태를 이제 반영
         self.busy_changed.emit(False)
         summary = f"완료 {ok_count}건 · 실패 {fail_count}건"
+        lacking = sum(1 for row in self._run_rows if (self.table.item(row, COL_EXT) or QTableWidgetItem("")).text().startswith("⚠"))
+        if lacking:
+            # 외부참석자는 회의록마다 1명 이상이어야 한다(담당자 2026-12-14) — 명단이 비어 넣지 못한 회의록이 있으면 결과 줄에 남긴다
+            summary += (f" · ⚠ 외부참석자가 없는 회의록 {lacking}건(명단이 비어 있음) — 구글 시트 '외부참석자' 탭에 이름 · 소속을 적고, "
+                        "그 회의록 파일을 옮긴 뒤 다시 만드세요")
         self._sync_buttons()
         if stop == "login":
             self._set_state("로그인 필요", "danger", "")

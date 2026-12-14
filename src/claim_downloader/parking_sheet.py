@@ -14,6 +14,8 @@
   스크립트의 doGet 이 열쇠(log_key)가 맞는 요청에만 그 기록을 글로 돌려준다 — 그 주소를 채팅에 붙이면 Claude 가 읽는다. 열쇠로는 기록만 읽힌다.
 - '다운로드 현황' 탭: 증빙 다운로드의 건마다 청구서 · 구매요청 · 검사처리 서류를 받았는지 O/X(progress.py, 담당자 2026-10-23). 앱이 표를 통째로
   다시 쓰고(status_put) 스크립트가 서식(머리 고정 · 거르기 · 칸 너비 · O/X 색)을 입힌다 — 시트에서 고쳐도 다음에 쓸 때 덮인다(앱의 기록이 기준).
+- '외부참석자' 탭: 회의록 생성이 회의록마다 외부참석자 1명을 차례로 넣는 명단(이름 · 소속, 담당자 2026-12-14). 담당자가 적고 앱은 읽기만 한다
+  (externals_get → minutes/externals.py). [연결 확인](ping)이 머리글만 둔 탭을 만든다.
 웹 앱은 '모든 사용자' 접근으로 배포해야 앱이 로그인 없이 부를 수 있다 — 그래서 앱이 만든 토큰을 스크립트에 넣어, 토큰이 없는 요청은 아무것도 주지 않는다.
 주소 · 토큰은 이 PC 의 `_구글시트연동.json` 에만(저장소 · 배포 · 기록에는 두지 않는다). 시트의 줄(이름 · 차량번호)은 기록에 남기지 않는다.
 """
@@ -53,6 +55,8 @@ const LOGS = '로그';
 const LOG_HEAD = ['id', '보낸 때', '업무', '오류', '앱', '조각', '내용'];
 const LOG_KEEP = 30;                  // 최근 30번 보낸 것만 남긴다
 const STATUS = '다운로드 현황';        // 증빙 다운로드 — 건마다 청구서 · 구매요청 · 검사처리 O/X (앱이 통째로 다시 쓴다)
+const EXTERNAL = '외부참석자';        // 회의록 생성 — 회의록마다 외부참석자 1명을 이 명단에서 차례로(담당자가 적고 앱은 읽기만, 2026-12-14)
+const EXTERNAL_HEAD = ['이름', '소속'];
 const MARK_STYLE = {'O': ['#1E7F37', '#D9EAD3'], 'X': ['#B3261E', '#F4CCCC'], '△': ['#8A6D00', '#FFF2CC'], '': ['#9E9E9E', '#E3E3E3']};
 // 관리대장 · 할인내역 서식(담당자 2026-10-27 "보기좋게 서식") — 머리글은 1행 그대로(앱이 2행부터 읽는다)
 const HEAD_BG = '#EEEAFB', HEAD_FG = '#3B3366', GRID = '#DDDDDD', INK = '#202124', DIM = '#8A8A8A';
@@ -82,13 +86,16 @@ function doPost(e) {
     if (body.action === 'ping') {
       // 연결 확인 — 이미 있는 두 탭에 서식을 입힌다(옛 스크립트로 만든 탭도 바로 보기 좋게)
       const sh = ledgerSheet();
-      const styleError = tryStyle(() => { styleLedger(sh); const h = ss.getSheetByName(HISTORY); if (h) styleHistory(h); });
-      return out(Object.assign({ok: true, logs: true, status: true, styled: true, styleError}, info));
+      const ledgerError = tryStyle(() => { styleLedger(sh); const h = ss.getSheetByName(HISTORY); if (h) styleHistory(h); });
+      const externalError = tryStyle(() => externalSheet());   // '외부참석자' 탭도 여기서 만든다 — 붙여 넣고 [연결 확인] 하면 바로 적을 수 있게
+      const styleError = ledgerError || externalError;
+      return out(Object.assign({ok: true, logs: true, status: true, styled: true, externals: true, styleError}, info));
     }
     if (body.action === 'log_add') return out(Object.assign({ok: true, id: addLog(body)}, info));
     if (body.action === 'status_put') return out(Object.assign({ok: true, count: writeStatus(body)}, info));
     if (body.action === 'ledger_get') return out(Object.assign({ok: true, rows: readLedger()}, info));
     if (body.action === 'ledger_put') { const styleError = writeLedger(body.rows || []); return out(Object.assign({ok: true, count: (body.rows || []).length, styleError}, info)); }
+    if (body.action === 'externals_get') { const sh = externalSheet(); return out(Object.assign({ok: true, rows: readExternals(sh), gid: String(sh.getSheetId())}, info)); }
     if (body.action === 'history_add') return out(Object.assign({ok: true, added: addHistory(body.headers || [], body.rows || [], body.keys || [])}, info));
     return out({ok: false, error: '모르는 요청: ' + body.action});
   } finally {
@@ -283,6 +290,37 @@ function addHistory(headers, rows, keys) {
   }
   tryStyle(() => styleHistory(sh));
   return add.length;
+}
+
+// ── 외부참석자 — 회의록 생성이 회의록마다 1명씩 차례로 넣는 명단. 담당자가 이름 · 소속을 적는다(앱은 읽기만) ──
+function externalSheet() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(EXTERNAL);
+  if (!sh) sh = ss.insertSheet(EXTERNAL);
+  if (sh.getLastRow() === 0) sh.getRange(1, 1, 1, EXTERNAL_HEAD.length).setValues([EXTERNAL_HEAD]);
+  tryStyle(() => {
+    if (styledOnce(sh)) return;
+    sh.setColumnWidth(1, 120);
+    sh.setColumnWidth(2, 260);
+    sh.setTabColor('#F29E4C');
+    sh.getRange(1, 1).setNote('회의록 생성이 회의록마다 외부참석자 1명을 이 명단에서 위에서부터 차례로 넣습니다(회의 자료에 외부참석자가 없을 때). '
+      + '한 줄에 한 사람 — 이름 · 소속만 적으세요. 빈 줄은 건너뜁니다.');
+    styleHead(sh, EXTERNAL_HEAD.length);
+  });
+  return sh;
+}
+
+// 머리글 글자로 칸을 찾는다(담당자가 '소속 | 이름' 차례로 적어도) — 이름이 빈 줄은 뺀다
+function readExternals(sh) {
+  const n = sh.getLastRow();
+  if (n < 2) return [];
+  const width = Math.max(sh.getLastColumn(), EXTERNAL_HEAD.length);
+  const head = sh.getRange(1, 1, 1, width).getDisplayValues()[0].map(h => String(h).replace(/\s+/g, ''));
+  let name = head.findIndex(h => h.indexOf('이름') >= 0 || h.indexOf('성명') >= 0);
+  let org = head.findIndex(h => h.indexOf('소속') >= 0);
+  if (name < 0) name = org === 0 ? 1 : 0;
+  if (org < 0) org = name === 0 ? 1 : 0;
+  return sh.getRange(2, 1, n - 1, width).getDisplayValues().map(r => [String(r[name]).trim(), String(r[org]).trim()]).filter(r => r[0]);
 }
 
 // ── 로그 보내기 — 앱이 개인정보를 가린 실행 기록을 보낸다. 칸 하나에 5만 자까지라 앱이 나눠 보낸 조각을 한 줄씩 ──
@@ -561,6 +599,7 @@ class Result:
     logs: bool = False       # 붙여 넣은 스크립트가 [로그 보내기] 를 받는 판인지(ping)
     status: bool = False     # 붙여 넣은 스크립트가 [다운로드 현황] 을 받는 판인지(ping)
     styled: bool = False     # 붙여 넣은 스크립트가 관리대장 · 할인내역 탭에 서식을 입히는 판인지(ping, 2026-10-27)
+    externals: bool = False  # 붙여 넣은 스크립트가 '외부참석자' 탭을 만들고 읽는 판인지(ping, 2026-12-14)
     when: str = field(default_factory=lambda: time.strftime("%H:%M"))
 
 
@@ -659,7 +698,8 @@ def check(config: Config | None = None, opener=None) -> Result:
     _remember(config, data)
     _note_style(data)
     return Result(ok=True, note=f"연결됐습니다 — 시트 '{data.get('name', '')}'", sheet_url=config.sheet_url, sheet_name=config.sheet_name,
-                  logs=bool(data.get("logs")), status=bool(data.get("status")), styled=bool(data.get("styled")))
+                  logs=bool(data.get("logs")), status=bool(data.get("status")), styled=bool(data.get("styled")),
+                  externals=bool(data.get("externals")))
 
 
 _STYLE_NOTED: set[str] = set()
@@ -729,3 +769,32 @@ def push_history(headers: list[str], rows: list[list[str]], config: Config | Non
         return Result(note=str(error))
     _remember(config, data)
     return Result(ok=True, note="쌓음", added=int(data.get("added") or 0), sheet_url=config.sheet_url, sheet_name=config.sheet_name)
+
+
+# ── 외부참석자 명단(회의록 생성) ─────────────────────────────────────────────
+OLD_EXTERNALS = ("구글 시트의 스크립트가 옛 판이라 '외부참석자' 탭을 읽지 못했습니다 — 설정 → '구글 시트 연동' 의 [스크립트 복사] 로 새 글을 "
+                 "Apps Script 에 붙여 넣고 저장 → 배포 → 배포 관리 → (연필) 수정 → 버전 '새 버전' → 배포 하세요(주소는 그대로)")
+
+
+@dataclass
+class People:
+    ok: bool = False
+    rows: list = field(default_factory=list)   # [[이름, 소속], …] — 이름이 빈 줄은 스크립트가 뺀다
+    gid: str = ""                              # '외부참석자' 탭 번호 — [명단 열기] 가 그 탭으로 연다
+    note: str = ""
+    sheet_url: str = ""
+
+
+def read_externals(config: Config | None = None, opener=None) -> People:
+    """시트의 '외부참석자' 탭(이름 · 소속)을 읽는다 — 탭이 없으면 스크립트가 머리글만 둔 채 만든다. 시트의 이름은 기록에 남기지 않는다."""
+    config = config or load_config()
+    if not config.connected:
+        return People(note="구글 시트가 연결돼 있지 않습니다 — 설정 → '구글 시트 연동' 에서 연결하세요")
+    try:
+        data = call(config, "externals_get", opener=opener)
+    except SheetError as error:
+        note = OLD_EXTERNALS if "모르는 요청" in str(error) else str(error)
+        return People(note=note, sheet_url=config.sheet_url)
+    _remember(config, data)
+    rows = [[str(c).strip() for c in (list(r) + ["", ""])[:2]] for r in (data.get("rows") or []) if isinstance(r, (list, tuple))]
+    return People(ok=True, rows=rows, gid=str(data.get("gid") or ""), sheet_url=config.sheet_url)
