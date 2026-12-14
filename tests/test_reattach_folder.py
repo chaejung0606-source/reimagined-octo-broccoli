@@ -238,6 +238,56 @@ def test_preview_groups_follow_the_same_rule_as_the_real_split(tmp_path):
     assert {people[k].name: sorted(os.path.basename(f) for f in v) for k, v in assigned.items()} == groups
 
 
+# 담당자 2026-12-14 그림 — (나)형 TA 개별증빙 51개가 '지원신청]' · '지원금' 두 묶음으로만 보였다. 이름 · 학번 · 과목은 바꾼 본뜸
+TA_FILES = ("2026-133 [지원신청] 근로장학금 지출자료(자료구조)_(가나다_202630307).pdf",
+            "2026-134 [지원신청] 근로장학금 지출자료(운영체제)_(라마바_202416354).pdf",
+            "2026-135 [지원신청] 근로장학금 지출자료(데이터보안개론)_(사아자_202012245).pdf",
+            "2026-136 [지원신청] 근로장학금 지출자료(첨단ICT 기술이해)_(사아자_202012245).pdf",
+            "2026-137 [지원신청] 근로장학금 지출자료(데이터활용개론)_(카타파하예브 거너더_202516324).pdf",
+            "2026-138 [지원금] 신청서_(가나다_202630307).pdf")
+
+
+def test_preview_groups_read_name_number_pairs_not_bracket_heads(tmp_path):
+    """명단 없이 파일 이름만으로 — '[지원신청]' 같은 대괄호 머리말 · 서류 낱말은 이름이 아니고 '(이름_학번)' 짝이 사람. 외국인 이름은 띄어 써도 하나,
+    번호만 있는 파일은 번호로, 날짜 꼴 숫자 · 이름 없는 파일은 맨 끝 '누구 것인지 모름'."""
+    extra = ("202400003_통장사본.pdf", "신청서 202400009.pdf", "20261120_명단.pdf", "홍길동_근무일지.pdf", "근무일지_홍길동.pdf")
+    folder = _folder(tmp_path, name="11월", person=TA_FILES + extra)
+    fs = reattach.load_folder(str(folder), target="223")
+    groups = {label: sorted(os.path.basename(f) for f in files) for label, files in fs.groups()}
+    assert set(groups) == {"가나다", "라마바", "사아자", "카타파하예브 거너더", "202400003", "202400009", "홍길동", reattach.UNKNOWN_GROUP}
+    assert groups["가나다"] == sorted([TA_FILES[0], TA_FILES[5]]) and groups["사아자"] == sorted(TA_FILES[2:4])
+    assert groups[reattach.UNKNOWN_GROUP] == ["20261120_명단.pdf"] and fs.groups()[-1][0] == reattach.UNKNOWN_GROUP
+    assert not any("지원" in label for label in groups)
+
+
+def test_preview_groups_use_the_roster_and_match_the_real_split(tmp_path):
+    """폴더에 명단 엑셀이 있으면 그 이름 · 학번으로 묶는다 — 파일의 외국인 이름 표기가 달라도 학번으로, 한 학생의 두 과목은 한 묶음.
+    ERP 에서 같은 사람들(소득자 이름 · 학번 · 과목)을 읽었을 때의 실제 나눔과 묶음이 같다."""
+    folder = _folder(tmp_path, name="11월", person=TA_FILES)
+    wb_people = [("가나다", 202630307, "자료구조"), ("라마바", 202416354, "운영체제"), ("사아자", 202012245, "데이터보안개론"),
+                 ("사아자", 202012245, "첨단ICT 기술이해"), ("카타파하에브 거너더", 202516324, "데이터활용개론")]
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["B2"] = "2026년도 11월 (나)형 근로장학금 지급내역"
+    for col, text in zip("BCDEFG", ("연번", "이   름", "학   번", "강좌명", "은행", "계   좌")):
+        ws[f"{col}3"] = text
+    ws["H3"], ws["H4"], ws["I4"], ws["J4"] = "산출내역", "단가(A)", "시간(B)", "금액(C=A*B)"
+    for i, (name, no, course) in enumerate(wb_people):
+        for col, value in zip("BCDEFGHIJ", (i + 1, name, no, course, "국민", "111-11-1111", 20000, "15", 300000)):
+            ws[f"{col}{5 + i}"] = value
+    ws[f"B{5 + len(wb_people)}"], ws[f"J{5 + len(wb_people)}"] = "합   계", 300000 * len(wb_people)
+    wb.save(folder / "2026학년도 (나)형 근로장학금 지급내역.xlsx")
+    fs = reattach.load_folder(str(folder))
+    assert fs.target.startswith("02_2026년도 11월 (나)형 근로장학금") and len(fs.known) == 5
+    groups = {label: sorted(os.path.basename(f) for f in files) for label, files in fs.groups()}
+    assert groups == {"가나다": sorted([TA_FILES[0], TA_FILES[5]]), "라마바": [TA_FILES[1]], "사아자": sorted(TA_FILES[2:4]),
+                      "카타파하에브 거너더": [TA_FILES[4]]}
+    people = [roster.Person(name, str(no), course=course) for name, no, course in wb_people]
+    assigned, unmatched = scholarship.assign_person_files(fs.person, fs.person_base, people)
+    assert unmatched == [] and [os.path.basename(f) for f in assigned[2]] == [TA_FILES[2]] and [os.path.basename(f) for f in assigned[3]] == [TA_FILES[3]]
+
+
 def test_folder_run_puts_the_front_name_file_on_that_row_without_asking(tmp_path, monkeypatch):
     folder = _folder(tmp_path, name=TRIP, person=TRIP_FILES, common=(f"{TRIP}.pdf",))
     plan = reattach.plan_for_folder(reattach.load_folder(str(folder), target="223"))
@@ -370,6 +420,10 @@ def test_claim_page_reattach_card(tmp_path, monkeypatch):
         app.processEvents()
         assert page.form_stack.currentWidget() is page.reattach_scroll
         assert page.reattach_panel.table.rowCount() == 3                  # 공통증빙 · 김철수 · 홍길동
+        # ERP 청구서 칸이 좁은 스크롤 칸 안에 가려지지 않는다 — 칸 · 안내 · 묶음 표 머리글과 줄까지 보이는 높이(담당자 2026-12-14)
+        panel = page.reattach_panel
+        least = panel.target_field.sizeHint().height() + panel.table.horizontalHeader().sizeHint().height() + panel.table.verticalHeader().defaultSectionSize()
+        assert page.reattach_scroll.minimumHeight() >= least
         assert page.reattach_panel.target.text() == "" and page.reattach_panel.problems.isVisibleTo(page)
         assert page._status == ["problem"] and not page.fill_button.isEnabled()
         assert page.fill_button.text().startswith("미리 보기 (첨부 · 공통 1 · 개별 3개)")
@@ -408,6 +462,7 @@ def test_claim_page_reattach_card(tmp_path, monkeypatch):
         page.row_kind.setCurrentIndex(page.row_kind.findData(kinds.SCHOLARSHIP))
         assert page._kinds == [kinds.SCHOLARSHIP] and page._folder_sets == [None]
         assert page.form_stack.currentWidget() is page.scholarship_scroll
+        assert page.reattach_scroll.minimumHeight() == 0                   # 다른 종류에서는 높이를 풀어 둔다
     finally:
         _close(page)
         app.processEvents()

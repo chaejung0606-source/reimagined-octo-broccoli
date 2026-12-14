@@ -226,58 +226,146 @@ class FolderSet:
     target: str = ""           # 결의번호(예: 223) 또는 대표적요 — 화면에서 고친다
     guessed: str = ""          # 짐작한 곳 — '폴더 이름' · '명단 엑셀 제목(장학금 규칙)'(비면 짐작 못 함)
     problems: list[str] = field(default_factory=list)
+    known: list = field(default_factory=list)       # 폴더의 명단 엑셀에서 읽은 사람(roster.Person) — 미리 보기 묶음에만 쓴다(실제는 ERP 의 소득자)
 
     @property
     def name(self) -> str:
         return os.path.basename(os.path.normpath(self.folder))
 
     def groups(self) -> list[tuple[str, list[str]]]:
-        """개별증빙을 미리 보기용으로 묶는다 — 하위 폴더면 그 이름, 바로 아래 파일이면 이름 앞부분('홍길동_근무일지' → '홍길동').
-        실제로 어느 줄에 붙는지는 ERP 청구내역을 읽은 뒤 정하는데(folder_rows → scholarship.assign_person_files), 미리 보기가 그와 어긋나지 않게
-        같은 규칙으로 묶는다: 맨 앞이 이름이 아닌 파일('근무일지_홍길동')은 경로 안의 이름으로, 이름이 둘 든 파일은 맨 앞의 이름으로
-        (담당자 2026-12-11 "미리보기랑 실제 첨부된 파일이 다릅니다")."""
+        """개별증빙을 미리 보기용으로 사람마다 묶는다. 실제로 어느 줄에 붙는지는 ERP 청구내역을 읽은 뒤 정하는데(folder_rows →
+        scholarship.assign_person_files), 미리 보기가 그와 어긋나지 않게 같은 함수로 나눈다(담당자 2026-12-11 "미리보기랑 실제 첨부된 파일이 다릅니다").
+        사람은 ERP 를 읽기 전이라 ① 폴더의 명단 엑셀(이름 · 학번 — known) ② 명단에 없으면 파일 이름에서 짐작한다(_file_people — '이름_학번' 짝 ·
+        맨 앞의 이름 · 맨 앞의 번호, '[지원신청]' 같은 대괄호 머리말은 이름이 아님 — 담당자 2026-12-14 그림: '2026-133 [지원신청] 근로장학금
+        지출자료(과목)_(이름_학번).pdf' 51개가 '지원신청]' · '지원금' 두 묶음으로만 보였다). 누구 것인지 못 정한 파일은 맨 끝 한 묶음."""
+        from . import scholarship
         base = self.person_base or self.folder
-        entries: list[tuple[str, str, str]] = []
-        for path in self.person:
-            rel = os.path.relpath(path, base).replace("\\", "/")
-            head, _, rest = rel.partition("/")
-            stem = head if rest else os.path.splitext(head)[0]
-            stem = _LEAD_SKIP.sub("", stem.strip()) or stem
-            key = re.split(r"[_\s\-(（·,]+", stem.strip())[0] or stem
-            entries.append((path, rel, key))
-        # 이름으로 보이는 묶음 — 한글 2~4자(서류 낱말이 아닌 것)나 6자리 넘는 학번 · 사번. ERP 의 소득자 이름은 넣기 전에는 모른다
-        names = {key for _p, _r, key in entries if NAME_KEY.fullmatch(key) and not DOC_WORD.search(key)}
-        out: dict[str, list[str]] = {}
-        for path, rel, key in entries:
-            if key not in names:
-                squashed = _squash(rel)
-                found = [n for n in names if n in squashed]
-                found = [n for n in found if not any(n != other and n in other for other in found)]
-                if len(found) == 1:
-                    key = found[0]
-            out.setdefault(key, []).append(path)
-        return list(out.items())
+        known = list(self.known)
+        assigned, left = scholarship.assign_person_files(self.person, base, known) if known else ({}, list(self.person))
+        owner: dict[str, tuple[str, str]] = {}          # 파일 → (이름, 번호)
+        for i, files in assigned.items():
+            for path in files:
+                owner.setdefault(path, (known[i].name, known[i].student_no))
+        if left:
+            guessed = _file_people(left, base)
+            more, left = scholarship.assign_person_files(left, base, guessed) if guessed else ({}, left)
+            for i, files in more.items():
+                for path in files:
+                    owner.setdefault(path, (guessed[i].name, guessed[i].student_no))
+        out: dict[tuple[str, str], list[str]] = {}
+        for path in self.person:                         # 폴더 차례 그대로 — 한 사람의 여러 교과목 줄에 걸린 파일도 한 번만
+            if path in owner:
+                name, no = owner[path]
+                out.setdefault((_squash(name), no), []).append(path)
+        names = [name for name, _no in out]
+        groups = []
+        for (name, no), files in out.items():
+            label = owner[files[0]][0] or no
+            if name and no and names.count(name) > 1:   # 같은 이름이 둘이면 번호로 가른다
+                label = f"{label} ({no})"
+            groups.append((label, files))
+        unknown = [p for p in self.person if p not in owner]
+        if unknown:
+            groups.append((UNKNOWN_GROUP, unknown))
+        return groups
 
 
-def guess_target(folder: str) -> tuple[str, str]:
+UNKNOWN_GROUP = "누구 것인지 모름"
+# 파일 이름에서 사람 짐작(미리 보기 묶음) — '[지원신청]' 같은 대괄호 머리말은 지우고, 이름 바로 옆에 학번 · 사번이 붙은 짝을 먼저 본다
+_BRACKET = re.compile(r"[\[［【][^\]］】]*[\]］】]")
+_NAME_NO = re.compile(r"(?<![가-힣])([가-힣]{2,}(?: [가-힣]{2,}){0,2})\s*[_\s(（]\s*(\d{6,13})(?!\d)")     # '(김성빈_202630307)' · '김철수(202400002)'
+_NO_NAME = re.compile(r"(?<![\d\-])(\d{6,13})\s*[_\s)）]\s*([가-힣]{2,4})(?![가-힣])")                     # '202630307_김성빈'
+_LEAD_NO = re.compile(r"\s*(\d{6,13})(?=[_\s\-(.)]|$)")                                                  # 맨 앞의 번호만('202400003_통장사본')
+# 서류 낱말이 낱말 안 어디에 있어도('통장사본' · '근무일지모음') 사람 이름으로 보지 않는다 — share_log 의 _DOC_WORD 는 낱말 끝만 본다
+_DOC_PART = re.compile(DOC_WORD.pattern[:-1] if DOC_WORD.pattern.endswith("$") else DOC_WORD.pattern)
+
+
+def _date_like(number: str) -> bool:
+    """맨 앞의 6 · 8자리 숫자가 날짜(YYMMDD · YYYYMMDD)면 사번 · 학번으로 보지 않는다 — 학번 202400003 · 사번 952130 은 날짜가 아니다."""
+    import datetime
+    fmt = {6: "%y%m%d", 8: "%Y%m%d"}.get(len(number))
+    if not fmt:
+        return False
+    try:
+        datetime.datetime.strptime(number, fmt)
+    except ValueError:
+        return False
+    return True
+
+
+def _clean_name(phrase: str) -> str:
+    """'이름_학번' 짝의 이름 쪽 — 서류 낱말로 끝나면 이름이 아니다('신청서 202400001'), 앞에 붙은 서류 낱말은 뗀다."""
+    from ..share_log import _NOT_NAMES
+    words = phrase.split()
+    while words and (_DOC_PART.search(words[0]) or words[0] in _NOT_NAMES):
+        words = words[1:]
+    if not words or _DOC_PART.search(words[-1]) or words[-1] in _NOT_NAMES:
+        return ""
+    return " ".join(words)
+
+
+def _file_people(files: list[str], base: str) -> list:
+    """명단 없이 파일 이름에서 사람을 짐작한다 — ① '이름_학번' · '학번_이름' 짝 ② 짝이 없는 파일은 경로 칸(하위 폴더 · 파일 이름) 맨 앞의 이름
+    (차례 번호 '01_' 는 건너뜀 · 서류 낱말 아님) ③ 맨 앞의 학번 · 사번(날짜 꼴 아님). 짐작일 뿐이라 미리 보기 묶음에만 쓴다."""
+    from ..share_log import _NOT_NAMES
+    from .roster import Person
+    paired: dict[str, str] = {}       # 번호 → 이름
+    leads: list[str] = []
+    numbers: list[str] = []
+    for path in files:
+        text = _BRACKET.sub(" ", os.path.splitext(os.path.relpath(path, base).replace("\\", "/"))[0])
+        found = [(_clean_name(m.group(1)), m.group(2)) for m in _NAME_NO.finditer(text)]
+        found += [(_clean_name(m.group(2)), m.group(1)) for m in _NO_NAME.finditer(text)]
+        pairs = [(name, no) for name, no in found if name]
+        if pairs:
+            for name, no in pairs:
+                paired.setdefault(no, name)
+            continue
+        loose = [no for _name, no in found if not _date_like(no)]      # 서류 낱말 옆의 번호('신청서 202400009')는 번호만으로
+        if loose:
+            numbers.extend(loose)
+            continue
+        for part in text.split("/"):
+            m = _LEAD_NO.match(part)
+            if m and not _date_like(m.group(1)):
+                numbers.append(m.group(1))
+                break
+            head = _LEAD_SKIP.sub("", part.strip())
+            key = re.split(r"[_\s\-(（·,]+", head)[0] if head else ""
+            if NAME_KEY.fullmatch(key) and not key.isdigit() and not _DOC_PART.search(key) and key not in _NOT_NAMES:
+                leads.append(key)
+                break
+    named = {_squash(name) for name in paired.values()}
+    people = [Person(name=name, student_no=no) for no, name in paired.items()]
+    people += [Person(name=name) for name in dict.fromkeys(leads) if _squash(name) not in named]
+    people += [Person(name="", student_no=no) for no in dict.fromkeys(numbers) if no not in paired]
+    return people
+
+
+def _roster_job(folder: str):
+    """폴더 바로 아래 명단 엑셀을 장학금(이름이 혁신인재면 그 규칙)으로 읽는다 — 없거나 못 읽으면 None."""
+    try:
+        has_excel = any(n.lower().endswith(kinds.EXCEL_SUFFIXES) and not n.startswith(("~$", ".")) for n in os.listdir(folder))
+    except OSError:
+        has_excel = False
+    if not has_excel:
+        return None
+    from . import scholarship
+    try:
+        return scholarship.load_job(folder, kind=kinds.named_kind(folder) or kinds.SCHOLARSHIP)
+    except Exception:  # noqa: BLE001 — 명단을 못 읽으면 짐작하지 않는다(사람이 적는다)
+        return None
+
+
+def guess_target(folder: str, job=None) -> tuple[str, str]:
     """ERP 청구서를 짐작 — 폴더 이름이 '02_…' 처럼 대표적요 꼴이면 그것, 명단 엑셀이 있으면 그 제목으로 만든 대표적요(장학금 · 혁신인재지원금 규칙).
     못 하면 ('', '') — 사람이 결의번호나 대표적요를 적는다."""
     name = os.path.basename(os.path.normpath(folder))
     if re.match(r"\d{2}_\S", name):
         return name, "폴더 이름"
-    try:
-        has_excel = any(n.lower().endswith(kinds.EXCEL_SUFFIXES) and not n.startswith(("~$", ".")) for n in os.listdir(folder))
-    except OSError:
-        has_excel = False
-    if has_excel:
-        from . import scholarship
-        kind = kinds.named_kind(folder) or kinds.SCHOLARSHIP
-        try:
-            job = scholarship.load_job(folder, kind=kind)
-        except Exception:  # noqa: BLE001 — 명단을 못 읽으면 짐작하지 않는다(사람이 적는다)
-            return "", ""
-        if job.main_summary:
-            return job.main_summary, f"명단 엑셀 제목({kinds.name_of(kind)} 규칙)"
+    job = job if job is not None else _roster_job(folder)
+    if job is not None and job.main_summary:
+        return job.main_summary, f"명단 엑셀 제목({kinds.name_of(job.kind)} 규칙)"
     return "", ""
 
 
@@ -293,8 +381,11 @@ def load_folder(folder: str, target: str | None = None) -> FolderSet:
     for d in person_dirs:
         fs.person.extend(scholarship._files_under(d))
     fs.person_base = person_dirs[0] if len(person_dirs) == 1 else folder
+    job = _roster_job(folder)
+    if job is not None:
+        fs.known = [p for p in job.roster.people if p.name]
     if target is None:
-        fs.target, fs.guessed = guess_target(folder)
+        fs.target, fs.guessed = guess_target(folder, job)
     else:
         fs.target = str(target).strip()
     if not fs.common and not fs.person:

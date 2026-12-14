@@ -111,7 +111,8 @@ class ReattachPanel(QWidget):
         rows: list[tuple[str, str, list[str]]] = []
         if folder_set.common:
             rows.append(("공통증빙", "모든 줄", folder_set.common))
-        for label, files in folder_set.groups():
+        groups = folder_set.groups()
+        for label, files in groups:
             rows.append(("개별증빙", label, files))
         self.table.setRowCount(len(rows))
         for r, (kind, label, files) in enumerate(rows):
@@ -124,8 +125,26 @@ class ReattachPanel(QWidget):
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(r, c, item)
         self.files_note.setText(f"공통증빙 {len(folder_set.common)}개 · 개별증빙 {len(folder_set.person)}개"
-                                + (f"(묶음 {len(folder_set.groups())}개 — 파일 이름 맨 앞의 이름 · 학번 · 사번으로 묶음. ERP 청구내역에 그 사람이 없으면 "
-                                   "붙이기 전에 묻습니다)" if folder_set.person else ""))
+                                + (f"(묶음 {len(groups)}개 — " + ("명단 엑셀의 이름 · 학번과 " if folder_set.known else "")
+                                   + "파일 이름의 '이름_학번' · 맨 앞의 이름으로 묶은 미리 보기. 실제로는 ERP 청구내역의 소득자로 나누고, 어느 줄의 것인지 "
+                                   "모르는 파일은 붙이기 전에 묻습니다)" if folder_set.person else ""))
+
+    def needed_height(self) -> int:
+        """ERP 청구서 칸부터 묶음 표 몇 줄 · 다시 읽기 줄까지의 높이 — 바깥 스크롤 칸이 이만큼은 보이게 한다(담당자 2026-12-14: 일반청구 ③ 의
+        오른쪽 칸이 낮아 스크롤 칸이 140점쯤만 남았고, 맨 위 ERP 청구서 칸이 가려져 '청구서 번호 입력하는 게 사라졌다'). 글자 크기 · 줄 높이에서 잰다."""
+        layout = self.layout()
+        width = max(self.width(), 320)
+        parts = [self.target_field.sizeHint().height()]
+        if self.target_note.text():
+            parts.append(self.target_note.heightForWidth(width))
+        if self.problems.isVisibleTo(self):
+            parts.append(self.problems.heightForWidth(width))
+        rows = min(max(self.table.rowCount(), 1), 4)
+        parts.append(self.table.horizontalHeader().sizeHint().height() + rows * self.table.verticalHeader().defaultSectionSize()
+                     + 2 * self.table.frameWidth())
+        parts.append(max(self.reload_button.sizeHint().height(), self.files_note.heightForWidth(width)))
+        margins = layout.contentsMargins()
+        return sum(max(p, 0) for p in parts) + layout.spacing() * (len(parts) - 1) + margins.top() + margins.bottom()
 
     def show_problems(self, problems: list[str]) -> None:
         self.problems.setText("\n".join("· " + p for p in problems))

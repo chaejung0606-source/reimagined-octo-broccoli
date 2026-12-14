@@ -1084,9 +1084,11 @@ class ClaimPage(QWidget):
         self.row_kind.setCurrentIndex(max(self.row_kind.findData(kind), 0))
         self.row_kind.blockSignals(False)
         self._show_row_project(row)
+        self.reattach_scroll.setMinimumHeight(0)        # 쌓인 칸 높이는 가장 큰 칸을 따르므로 다른 종류에서는 풀어 둔다
         if kind == kinds.REATTACH and 0 <= row < len(self._folder_sets):
             self.form_stack.setCurrentWidget(self.reattach_scroll)
             self.reattach_panel.set_folder(self._folder_sets[row], self._problems[row] if row < len(self._problems) else [])
+            self._fit_reattach()
             self.form_card.title_label.setText("첨부만 다시 올리기")
             self.form_card.hint_label.setText("ERP 에 이미 있는 청구서(임시저장 · 보완요청)의 첨부문서만 바꿉니다. 서류는 폴더의 공통증빙 · 개별증빙에.")
             self._set_wide_form(True)
@@ -1187,8 +1189,14 @@ class ClaimPage(QWidget):
             return
         self._reattach_status(row)
         self.reattach_panel.show_problems(self._problems[row])
+        self._fit_reattach()
         self._refresh_row(row)
         self._sync_buttons()
+
+    def _fit_reattach(self) -> None:
+        """첨부만 다시 올리기 칸이 ERP 청구서 칸부터 묶음 표 몇 줄까지 늘 보이게 — ③ 이 낮으면 바깥 단계 칸이 내려간다(담당자 2026-12-14
+        '청구서 번호도 입력하는게 사라졌고': 스크롤 칸이 140점쯤만 남아 맨 위 칸이 가려졌다)."""
+        self.reattach_scroll.setMinimumHeight(self.reattach_panel.needed_height() + 2 * self.reattach_scroll.frameWidth())
 
     def _reload_reattach(self) -> None:
         """패널의 [다시 읽기] — 폴더의 서류만 다시 읽고 적어 둔 ERP 청구서는 그대로."""
