@@ -14,7 +14,7 @@
   스크립트의 doGet 이 열쇠(log_key)가 맞는 요청에만 그 기록을 글로 돌려준다 — 그 주소를 채팅에 붙이면 Claude 가 읽는다. 열쇠로는 기록만 읽힌다.
 - '다운로드 현황' 탭: 증빙 다운로드의 건마다 청구서 · 구매요청 · 검사처리 서류를 받았는지 O/X(progress.py, 담당자 2026-10-23). 앱이 표를 통째로
   다시 쓰고(status_put) 스크립트가 서식(머리 고정 · 거르기 · 칸 너비 · O/X 색)을 입힌다 — 시트에서 고쳐도 다음에 쓸 때 덮인다(앱의 기록이 기준).
-- '외부참석자' 탭: 회의록 생성이 회의록마다 외부참석자 1명을 차례로 넣는 명단(이름 · 소속, 담당자 2026-12-14). 담당자가 적고 앱은 읽기만 한다
+- '외부참석자' 탭: 회의록 생성이 회의 자료에 외부참석자가 없을 때 묻는 창에 보이는 명단(이름 · 소속, 담당자 2026-12-14). 담당자가 적고 앱은 읽기만 한다
   (externals_get → minutes/externals.py). [연결 확인](ping)이 머리글만 둔 탭을 만든다.
 웹 앱은 '모든 사용자' 접근으로 배포해야 앱이 로그인 없이 부를 수 있다 — 그래서 앱이 만든 토큰을 스크립트에 넣어, 토큰이 없는 요청은 아무것도 주지 않는다.
 주소 · 토큰은 이 PC 의 `_구글시트연동.json` 에만(저장소 · 배포 · 기록에는 두지 않는다). 시트의 줄(이름 · 차량번호)은 기록에 남기지 않는다.
@@ -292,19 +292,20 @@ function addHistory(headers, rows, keys) {
   return add.length;
 }
 
-// ── 외부참석자 — 회의록 생성이 회의록마다 1명씩 차례로 넣는 명단. 담당자가 이름 · 소속을 적는다(앱은 읽기만) ──
+// ── 외부참석자 — 회의 자료에 외부참석자가 없을 때 회의록 생성이 묻는 창에 보이는 명단. 담당자가 이름 · 소속을 적는다(앱은 읽기만) ──
 function externalSheet() {
   const ss = SpreadsheetApp.getActive();
   let sh = ss.getSheetByName(EXTERNAL);
   if (!sh) sh = ss.insertSheet(EXTERNAL);
   if (sh.getLastRow() === 0) sh.getRange(1, 1, 1, EXTERNAL_HEAD.length).setValues([EXTERNAL_HEAD]);
   tryStyle(() => {
+    // 메모는 늘 새 글로 — 처음 판(차례로 넣기)의 메모가 남지 않게
+    sh.getRange(1, 1).setNote('회의 자료에 외부참석자가 없으면 회의록 생성이 회의마다 묻는 창에 이 명단을 보입니다 — 실제로 참석한 사람을 고릅니다(앱이 스스로 넣지 않음). '
+      + '한 줄에 한 사람 — 이름 · 소속만 적으세요. 빈 줄은 건너뜁니다.');
     if (styledOnce(sh)) return;
     sh.setColumnWidth(1, 120);
     sh.setColumnWidth(2, 260);
     sh.setTabColor('#F29E4C');
-    sh.getRange(1, 1).setNote('회의록 생성이 회의록마다 외부참석자 1명을 이 명단에서 위에서부터 차례로 넣습니다(회의 자료에 외부참석자가 없을 때). '
-      + '한 줄에 한 사람 — 이름 · 소속만 적으세요. 빈 줄은 건너뜁니다.');
     styleHead(sh, EXTERNAL_HEAD.length);
   });
   return sh;

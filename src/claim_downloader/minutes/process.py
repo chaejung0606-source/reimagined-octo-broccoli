@@ -34,7 +34,7 @@ class MeetingResult:
     note: str = ""     # 보완요청 (성공일 때만)
     kind: str = ""     # 실패가 남은 회의까지 막는 종류면 login · limit · balance
     receipts: int = 0  # 회의록 아래 '기타' 칸에 붙인 카드 영수증 그림 수(receipt.py)
-    external: str = "" # 외부참석자 — 자료에서 찾았는지 · 명단에서 넣은 사람(externals.py). 앱 화면에만 — 문서에는 넣은 사람 이름만 참석자로
+    external: str = "" # 외부참석자 — 자료에서 찾았는지 · 정해 둔 사람 · 없음(externals.py). 앱 화면에만 — 문서에는 정한 사람이 참석자로
 
 
 _XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
@@ -88,7 +88,7 @@ def write_minutes(data: dict, meeting_dir: str | Path) -> tuple[str, str, int]:
 
 def process_meeting(meeting_dir: str | Path, backend: MinutesBackend,
                     rules: str | None = None, externals=None) -> MeetingResult:
-    """externals 는 externals.Picker — 있으면 문서를 쓰기 전에 외부참석자를 1명 이상으로(담당자 2026-12-14). 없으면 전처럼."""
+    """externals 는 externals.Picker — 있으면 문서를 쓰기 전에 담당자가 정해 둔 외부참석자를 넣는다(2026-12-14). 없으면 전처럼."""
     meeting_dir = Path(meeting_dir)
     if not meeting_dir.is_dir():
         return MeetingResult(False, "회의 폴더가 없음")
@@ -97,7 +97,7 @@ def process_meeting(meeting_dir: str | Path, backend: MinutesBackend,
         data = backend.generate(meeting_dir, load_rules() if rules is None else rules)
         if not isinstance(data, dict):
             raise BackendError("회의록 데이터가 생성되지 않음")
-        external = externals.apply(data) if externals is not None else ""
+        external = externals.apply(data, meeting_dir) if externals is not None else ""
         out, note, receipts = write_minutes(data, meeting_dir)
     except BackendError as error:
         return MeetingResult(False, str(error), kind=fatal_kind(error))

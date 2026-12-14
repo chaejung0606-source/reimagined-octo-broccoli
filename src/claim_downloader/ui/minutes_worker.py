@@ -10,6 +10,7 @@ Playwright 동기 API 는 시작한 스레드에서만 쓸 수 있다.
 
 외부참석자 명단(minutes/externals.py)은 [작업 시작] 때마다 구글 시트의 '외부참석자' 탭에서 다시 읽는다(시트를 못 읽으면 지난번 사본) —
 담당자가 명단을 늘려 가며 쓴다("명단은 위 3명부터 시작해서 알려줄게요", 2026-12-14). 시트 부르기도 이 스레드에서 한다(화면이 얼지 않게).
+회의 폴더마다의 외부참석자는 [작업 시작] 전에 화면에서 담당자가 정해 run(chosen) 으로 넘긴다 — 이 스레드는 묻지 않고 이어 만든다(앱이 스스로 사람을 넣지 않는다).
 """
 from __future__ import annotations
 
@@ -70,9 +71,10 @@ class MinutesWorker(QObject):
         self._thread.start()
 
     # ── 화면 스레드에서 부르는 것 ──────────────────────────────────────────
-    def run(self, meeting_dirs: list[str], key: str) -> None:
+    def run(self, meeting_dirs: list[str], key: str, chosen: dict | None = None) -> None:
+        """chosen: {회의 폴더: [externals.Person, …]} — 화면에서 정한 외부참석자(빈 목록이면 회의 자료대로)."""
         self._stop.clear()
-        self._queue.put(("run", (list(meeting_dirs), key)))
+        self._queue.put(("run", (list(meeting_dirs), key, dict(chosen or {}))))
 
     def refresh_pool(self) -> None:
         """② 의 [다시 읽기] — 외부참석자 명단만 시트에서 다시 읽는다."""
@@ -107,13 +109,13 @@ class MinutesWorker(QObject):
         self.busy.emit(True, "외부참석자 명단을 읽는 중…")
         self.pool.emit(read_pool()[1])
 
-    def _do_run(self, meeting_dirs: list[str], key: str) -> None:
+    def _do_run(self, meeting_dirs: list[str], key: str, chosen: dict | None = None) -> None:
         backend = backends.get(key)
         self.busy.emit(True, "회의록을 만드는 중…")
         logbook.log("회의록 작업 시작: %d건 · %s" % (len(meeting_dirs), backend.label))
         pool, info = read_pool()
         self.pool.emit(info)
-        picker = externals.Picker(pool)
+        picker = externals.Picker(pool, chosen=chosen)
         stop, ok_count, fail_count = "", 0, 0
         for index, event, payload in process.run(meeting_dirs, backend, should_stop=self._stop.is_set, externals=picker):
             if event == "start":
