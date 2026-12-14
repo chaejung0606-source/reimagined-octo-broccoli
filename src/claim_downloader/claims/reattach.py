@@ -41,7 +41,7 @@ from dataclasses import dataclass, field, replace
 
 from .. import settings
 from . import attach, kinds
-from .form import DB_ERROR, PICK_EL_JS, PROBE_JS, read_state, save_draft
+from .form import DB_ERROR, PICK_EL_JS, PROBE_JS, SAVE_AGAIN, SAVE_AGAIN_WAIT, read_state, save_draft
 from .payee import wait_until
 from ..share_log import _DOC_WORD as DOC_WORD
 from .scholarship import _LEAD_SKIP, Ask, _read_sheet
@@ -56,11 +56,9 @@ PREFIX_MIN = 20                        # 입력 칸의 적요가 청구내역 �
 ROW_TRIES = 32                         # 줄을 열고 입력 칸이 채워지기까지 기다리는 횟수(0.25초씩 — 8초)
 ROW_ATTEMPTS = 3                       # 한 줄을 해 보는 횟수 — ERP 가 [저장] 을 거절하거나 단계가 안 되면 줄을 새로 열어 다시
 RETRY_WAIT = 5.0                       # 줄을 새로 열어 다시 하기 전 쉬는 초(두 번째는 두 배) — ERP 쪽 일시 오류가 풀릴 틈
-# [저장] 을 ERP 가 Database 오류로 거절하면 같은 화면에서 [저장] 을 다시 누르는 횟수 · 그 전에 쉬는 초(두 번째는 두 배) — 2026-12-14 실제: 거절된 뒤
-# 담당자가 손으로 [저장] 을 다시 누르자 같은 첨부 그대로 저장됐고(13:54 → 14:05 · 14:57 → 14:59), 거절된 [저장] 은 아무것도 남기지 않았다
-# (다시 연 줄의 첨부가 겹치거나 비지 않았다). 줄을 새로 열어 다시 올리면 파일등록 창의 '첨부파일 저장 중 오류' 를 또 만날 수 있어 이것이 먼저다
-SAVE_AGAIN = 2
-SAVE_AGAIN_WAIT = 5.0
+# [저장] 을 ERP 가 Database 오류로 거절하면 같은 화면에서 [저장] 을 다시 누르는 횟수 · 쉬는 초는 form.SAVE_AGAIN · SAVE_AGAIN_WAIT(카드청구도 쓴다).
+# 2026-12-14 실제: 거절된 뒤 담당자가 손으로 [저장] 을 다시 누르자 같은 첨부 그대로 저장됐고(13:54 → 14:05 · 14:57 → 14:59), 거절된 [저장] 은
+# 아무것도 남기지 않았다. 줄을 새로 열어 다시 올리면 파일등록 창의 '첨부파일 저장 중 오류' 를 또 만날 수 있어 이것이 먼저다
 LAST_PASS_WAIT = 20                    # 끝에서 실패한 줄을 한 번 더 해 보기 전 쉬는 초 — 같은 날 26줄 중 둘이 세 번 다 안 됐다(ERP 쪽 일시 오류)
 FAIL_STREAK = 4                        # 이만큼 줄이 잇달아(줄마다 ROW_ATTEMPTS 번 해 보고도) 안 되면 멈춘다 — 로그인 풀림 · 서버 오류처럼 줄 탓이 아닌 것
 STOP_NOTE = "멈춤 요청"

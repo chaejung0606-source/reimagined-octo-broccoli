@@ -65,7 +65,7 @@ BULLET_RE = re.compile(r"^\s*(?:[▪■□●○◦•·\-–※▶►◆◇]+|\
 PAGE_LINE_RE = re.compile(r"^\s*[-–]?\s*\d{1,3}\s*[-–]?\s*$|^\s*\d{1,3}\s*/\s*\d{1,3}\s*$")
 _WIDE = str.maketrans({chr(0xFF10 + i): str(i) for i in range(10)} | {"：": ":", "（": "(", "）": ")", "－": "-", "～": "~", "．": ".",
                                                                        " ": " ", "　": " "})
-CONTENT_LIMIT = 1500           # 회의내용이 이보다 길면 앞부분만(문장 끝에서) — ERP 칸 한도는 모른다
+CONTENT_LIMIT = 1500           # 회의내용을 읽을 때의 한도(문장 끝에서). ERP 칸 한도(한글 1000자)는 넣을 때 card_erp.FIELD_LIMITS 로 다시 자른다
 
 
 @dataclass
@@ -441,6 +441,10 @@ def _table_rows(tokens: list[str], cols: list[str]) -> list[tuple[str, str, str]
                     if not taken and _is_dash(t):
                         i += 1
                         break
+                    if t in ROLE_WORDS and "role" in cols:
+                        # 구분 열이 있는 표에서 '팀장' · '멘토' 는 다음 사람 줄의 첫 칸이다 — 소속 칸이 빈 줄이 다음 줄의 '팀장 신○○ AI융합학과' 를
+                        # 소속으로 가져가고 번호까지 밀려 맞지 않았다(2026-12-14 실제)
+                        break
                     taken.append(t)
                     i += 1
                     # 마지막 열이면 한 낱말. 한 글자씩 띄워 읽힌 학과('데 이 터 사 이 언 스 학 과')는 길게
@@ -556,6 +560,7 @@ def parse(text: str, kind: str = "minutes") -> Parsed:
         n = next(k for k, h in enumerate(hits) if h[2] == "people")
         wide = text[hits[n - 1][1] if n else 0:hits[n + 1][0] if n + 1 < len(hits) else len(text)]
         out.people, how = _people(wide, values["people"])
+        out.people = _not_elsewhere(out.people, text, hits, n, values)
         if how:
             out.found.append(f"참석자({how} {len(out.people)}명 · 번호 {sum(1 for p in out.people if p[2])}명)")
     if kind == "event" and not out.people:
@@ -568,6 +573,26 @@ def parse(text: str, kind: str = "minutes") -> Parsed:
     if out.content:
         out.found.append("내용")
     return out
+
+
+def _not_elsewhere(people: list[tuple[str, str, str]], text: str, hits, at: int, values: dict) -> list[tuple[str, str, str]]:
+    """참석자 표로 읽은 줄 가운데 그 글이 다른 칸(팀명 · 프로젝트명 · 주제 · 안건)이나 문서 첫머리에도 그대로 있는 것은 사람이 아니다 —
+    2026-12-14 실제: 프로젝트 이름 'AI Data Center 장애 로그 분석 Agent' 가 참석자 표 글에 섞여 이름 'AI Data Center' · 소속 '장애 로그 분석 Agent' 인
+    외부참석자로 ERP 회의록등록에 들어갔다. 번호(학번 · 사번)가 있는 줄은 사람으로 둔다."""
+    others = [v for k, v in values.items() if k != "people" and v]
+    if hits and at:
+        others.append(text[:hits[0][0]])
+    # 표 머리글(이름 · 성명)이 든 값은 표 자체다 — 합친 '참 석 자' 칸 이름이 표 뒤에 읽혀 앞 칸의 값에 표가 들어간 꼴(_people 의 wide)
+    pool = [_squash(v) for v in others if v and not any(_head_kind(w) == "name" for w, _e in _merge_spaced(v.split()))]
+    if not pool:
+        return people
+    kept = []
+    for org, name, no in people:
+        joined = _squash(name + org)
+        if not no and len(joined) >= 6 and any(joined in v for v in pool):
+            continue
+        kept.append((org, name, no))
+    return kept
 
 
 def shape(text: str, limit: int = 40) -> list[str]:

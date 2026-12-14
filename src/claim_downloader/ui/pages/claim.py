@@ -264,6 +264,7 @@ class ClaimPage(QWidget):
         # 카드: 영수증 그림 · 회의록 PDF 를 AI 로 읽기(claims/card_ai.py) — 스레드는 처음 필요할 때 만든다
         self._card_ai_worker = None
         self._ai_reading: set[str] = set()                         # 읽는 중인 결제 건 폴더(card_ai.folder_key)
+        self._resume_card = -1                                     # 멈춘 결제 건 폴더를 AI 로 다시 읽는 줄 — 끝나면 [ERP 에 넣기] 를 이어서(_fill_card)
         self._ai_results: dict[str, tuple[str, dict | str]] = {}  # 이번 실행에서 읽은 것 · 못 읽은 까닭 — (파일 서명, 결과)
         self._ai_missing_told = False
         self._ai_retry_on_login = False          # 로그인이 풀려 못 읽은 결제 건 — 로그인되면(위쪽 AI 단추가 초록) 저절로 다시 맡긴다
@@ -1292,6 +1293,22 @@ class ClaimPage(QWidget):
                 continue
             if self._erp_running and row == self._erp_row:
                 continue                            # 넣는 중인 청구서는 바꾸지 않는다 — 끝난 뒤 [다시 읽기]
+            if row == self._resume_card:
+                # 멈춘 결제 건만 다시 읽는 중 — 그 결제 건만 바꿔 넣고, 다 읽었으면 이어서 넣기(_fill_card)
+                for sheet_obj in job.sheets:
+                    for k, it in enumerate(sheet_obj.items):
+                        if card_ai.folder_key(it.folder) == key:
+                            card_mod.reread_item(sheet_obj, k, ai_lookup=self._ai_lookup)
+                self._problems[row] = job.problems()
+                if not self._card_ai_busy(job):
+                    self._resume_card = -1
+                    self._set_status(row, "partial" if any(i.status == "saved" for i in job.items) else "read")
+                    self._append_log("멈춘 결제 건을 다시 읽었습니다(AI 가 읽은 것으로) — 이어서 넣습니다")
+                    if row == self._current:
+                        self._card_show_keep(job)
+                        QTimer.singleShot(0, lambda r=row: self._fill_card(r))
+                self._refresh_row(row)
+                continue
             sheet = self.card_panel.chosen_sheet() if row == self._current else -1
             self._load_card(row, quiet=True)
             self._refresh_row(row)
@@ -1415,12 +1432,50 @@ class ClaimPage(QWidget):
                     footer="왼쪽에서 결제 건을 고르면 오른쪽에 확인할 것 · ERP 에 넣을 값(칠한 줄이 볼 값) · 읽은 곳이 보입니다. 실제로 넣으려면 '미리 보기만' 체크를 풀고 "
                            "[ERP 에 넣기] 를 누르세요.")
 
+    def _reread_stopped(self, row: int, job, sheet) -> bool:
+        """멈춘 결제 건 폴더만 다시 읽는다 — 바뀐 파일을 쓰게(담당자 2026-12-14 "이어서 시작할 때는 멈춘 폴더의 파일만 다시 읽고 변경된 파일을 사용하기").
+        다른 결제 건은 읽어 둔 그대로. 바뀐 파일을 AI 로 읽어야 하면 맡기고 True — 다 읽으면 _on_card_ai_done 이 이어서 _fill_card 를 부른다."""
+        stopped = [k for k, it in enumerate(sheet.items) if it.status == "stopped"]
+        for k in stopped:
+            old = sheet.items[k]
+            item = card_mod.reread_item(sheet, k, ai_lookup=self._ai_lookup)
+            changed = card_mod.files_changed(old, item)
+            self._append_log(f"멈춘 결제 건 폴더만 다시 읽음: {item.name} — "
+                             + (f"바뀐 파일 {len(changed)}개: " + ", ".join(changed[:6]) + (" 외" if len(changed) > 6 else "")
+                                if changed else "바뀐 파일 없음"))
+            for line in item.read_log:
+                self._append_log(f"  {item.name}: {line}" if not line.startswith("    ") else line)
+        if not stopped:
+            return False
+        self._problems[row] = job.problems()
+        self._queue_card_ai(job)                   # 바뀐 파일이면 캐시가 맞지 않아 그 결제 건만 다시 맡겨진다(card_ai.pending)
+        if self._card_ai_busy(job):
+            self._resume_card = row
+            self._set_status(row, "ai")
+            self._set_state("다시 읽는 중", "info", "멈춘 결제 건의 바뀐 파일을 AI 로 읽고 있습니다 — 끝나면 이어서 넣기 확인 창이 저절로 뜹니다.")
+            self._refresh_row(row)
+            self._sync_buttons()
+            return True
+        if self._current == row:
+            self._card_show_keep(job)
+        self._refresh_row(row)
+        return False
+
+    def _card_show_keep(self, job) -> None:
+        """카드 패널을 다시 그리되 보던 청구서 그대로 — set_job 은 남은 결제 건이 있는 첫 청구서를 고른다."""
+        sheet = self.card_panel.chosen_sheet()
+        self.card_panel.set_job(job)
+        if 0 <= sheet < self.card_panel.sheet_box.count():
+            self.card_panel.sheet_box.setCurrentIndex(sheet)
+
     def _fill_card(self, row: int) -> None:
         job = self._cards[row] if 0 <= row < len(self._cards) else None
         index = self.card_panel.chosen_sheet()
         if job is None or index < 0 or self._erp_running or self._browser_busy or not self._browser_open:
             return
         sheet = job.sheets[index]
+        if self._reread_stopped(row, job, sheet):
+            return
         left = [i for i in sheet.items if i.status != "saved"]
         hard = ([] if sheet.code else ["이 청구서의 비목을 모릅니다 — 청구서 폴더 이름을 '03_[비목명] …' 처럼 비목 번호로 시작하게 하세요"]) + \
                [f"{i.name}: " + " · ".join(i.blocking()) for i in left if i.blocking()]

@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from . import attach, attendees, card, participants as part_mod
-from .form import FRAME_VISIBLE_JS, SET_SELECT_JS, SET_TEXT_JS, read_state, save_draft
+from .form import DB_ERROR, FRAME_VISIBLE_JS, SAVE_AGAIN, SAVE_AGAIN_WAIT, SET_SELECT_JS, SET_TEXT_JS, read_state, save_draft
 from .payee import CLICK_ID_JS, ROWS_JS, close_stale, find_popup, open_popup, wait_closed, wait_until
 from .schema import CATEGORY_CODES, parse_amount
 
@@ -52,6 +52,18 @@ FORBIDDEN_IDS = ("btn_addEvid", "btn_addEvid3", "btn_gridCard", "btnRowDel", "bt
 ATTACH_SUFFIXES = (".pdf", ".jpg", ".jpeg", ".png", ".gif", ".bmp")
 WEEKEND_WORDS = ("토요일", "일요일")
 MIN_CONTENT = 20                         # 회의내용 20자 이상(#CFRC_CONTENT_LENGTH_LIMITED, 실측 ②)
+# 회의록등록 칸의 글자 한도 — (영문 기준 자 수, 한글 한 자를 몇 자로 세나). 2026-12-14 실제(담당자 기록 18:49): 학생 회의록 PDF 의 내용(1,500자)을
+# 넣자 ERP 가 '한글 1000자(영문 2000자) 초과 입력할 수 없습니다.' 를 띄웠고, 그 창의 [저장] 이 Database 오류로 거절됐다 — 담당자가 손으로 세 번
+# 다시 눌러도 같았다(내용이 짧은 앞 결제 건 넷은 저장됨). 넣기 전에 한도까지 문장 끝에서 자르고(fit_erp), 다른 칸 · 다른 한도의 알림이 오면 그 글에서
+# 한도를 읽어(limit_from) 그 칸을 다시 자른다 — 한도를 코드에 박아 두지 않고 ERP 가 말하는 대로
+FIELD_LIMITS: dict[str, tuple[int, int]] = {"CFRC_CONT": (2000, 2)}
+LIMIT_RE = re.compile(r"한\s*글\s*([\d,]+)\s*자\s*\(\s*영\s*문\s*([\d,]+)\s*자\s*\)\s*(?:초과|이상|까지|이내)")
+CUT_RE = re.compile(r"(?<=[.!?。])\s+|\s+(?=(?:\d{1,2}[.)]|[-•·▪○◦※]|[가-하][.)])\s)")
+# 회의록등록 [저장] 때 ERP 가 '김○○ 외 0명이 회의일자(2026-11-12)에 출장중입니다. … 계속 처리하시겠습니까?' 를 묻는다(2026-12-14 실제).
+# 담당자 2026-12-14 "이럴땐 가능한 참여인력 중 아무나 선택해서 넣고 검토필요로 표시하기" — 그 확인 창은 '취소' 하고 그 사람을 뺀 채 창을 새로 열어
+# 다시 넣는다(빠진 자리는 참여인력 임의로). 확인 창은 한 사람 이름만 대므로('외 N명') 한 번에 한 사람씩, TRIP_ROUNDS 번까지
+TRIP_RE = re.compile(r"([^\s,]+?)\s*외\s*(\d+)\s*명이\s*회의\s*일자.{0,24}?출장\s*중")
+TRIP_ROUNDS = 4
 WATCH_NOTE = "(그동안 앱이 이 창들의 화면 구조를 저절로 남깁니다 — 끝나고 [로그 보내기] 를 누르면 다음부터 앱이 합니다)"
 DEFAULT_LIMIT = 50000                    # 회의비 1인 한도 — 회의록등록 창의 숨은 #CFRC_LIMITED_AMT(실측 50000). 미리 보기에서만 이 값을 쓴다
 
@@ -257,11 +269,53 @@ def attachments(item: card.CardItem) -> list[str]:
     return attach.attachable(files)
 
 
+def erp_len(text: str, wide: int = 2) -> int:
+    """ERP 가 세는 글자 수 — 영문 · 숫자 · 기호는 한 자, 한글처럼 넓은 글자는 wide 자('한글 1000자(영문 2000자)')."""
+    return sum(1 if ord(c) < 128 else wide for c in text or "")
+
+
+def fit_erp(text: str, limit: int, wide: int = 2) -> tuple[str, bool]:
+    """ERP 한도(limit · wide)에 맞게 자른다 — (넣을 글, 잘랐나). 한도 안의 마지막 문장 끝 · 항목 앞에서 자르되 너무 짧아지면(한도의 70% 아래) 한도에서."""
+    if not text or erp_len(text, wide) <= limit:
+        return text, False
+    used, cut = 0, 0
+    for i, c in enumerate(text):
+        used += 1 if ord(c) < 128 else wide
+        if used > limit:
+            break
+        cut = i + 1
+    head = text[:cut]
+    ends = [m.start() for m in CUT_RE.finditer(head)]
+    good = [e for e in ends if erp_len(head[:e], wide) >= limit * 0.7]
+    return (head[:good[-1]] if good else head).rstrip(" ,·/-"), True
+
+
+def limit_from(message: str) -> tuple[int, int] | None:
+    """ERP 알림 '한글 1000자(영문 2000자) 초과 입력할 수 없습니다' → (2000, 2). 다른 글이면 None."""
+    hit = LIMIT_RE.search(message or "")
+    if not hit:
+        return None
+    wide_chars, narrow = int(hit.group(1).replace(",", "")), int(hit.group(2).replace(",", ""))
+    if not wide_chars or not narrow:
+        return None
+    return narrow, max(1, round(narrow / wide_chars))
+
+
+def limit_note(key: str, full: str, put: str) -> str:
+    limit, wide = FIELD_LIMITS.get(key, (0, 2))
+    what = {"CFRC_CONT": "회의내용", "CFRC_PURS": "회의목적", "CFRC_PLCE": "회의장소"}.get(key, key)
+    return (f"{what}이 ERP 한도(한글 {limit // max(wide, 1):,}자 · 영문 {limit:,}자)를 넘어 앞부분 {len(put):,}자만 넣었습니다"
+            f"(전체 {len(full):,}자) — 나머지는 첨부한 회의록에 있습니다. 회의록등록에서 확인하세요")
+
+
 def meeting_plan(item: card.CardItem, members: list[part_mod.Member]) -> tuple[dict, list[part_mod.Attendee], list[str]]:
-    """회의록등록 창에 넣을 값 · 참석자 나누기 · 모자란 것. 값 키는 창의 칸 id."""
+    """회의록등록 창에 넣을 값 · 참석자 나누기 · 모자란 것. 값 키는 창의 칸 id. 한도(FIELD_LIMITS)가 있는 칸은 그 안으로 자른다(limit_note)."""
     m = item.meeting or card.Minutes()
     values = {"CFRC_ST_DTM": m.start, "CFRC_END_DTM": m.end, "CFRC_PLCE": m.place, "CFRC_PURS": m.agenda,
-              "CFRC_CONT": " ".join(p.strip() for p in m.content if p.strip())}
+              "CFRC_CONT": full_content(m)}
+    for key, (limit, wide) in FIELD_LIMITS.items():
+        if values.get(key):
+            values[key], _cut = fit_erp(values[key], limit, wide)
     missing = [label for key, label in (("CFRC_ST_DTM", "회의 시작 시각"), ("CFRC_END_DTM", "끝 시각"), ("CFRC_PLCE", "회의장소"),
                                         ("CFRC_PURS", "회의목적(안건)"), ("CFRC_CONT", "회의내용")) if not values[key]]
     if values["CFRC_CONT"] and len(values["CFRC_CONT"].replace(" ", "")) < MIN_CONTENT:
@@ -270,6 +324,17 @@ def meeting_plan(item: card.CardItem, members: list[part_mod.Member]) -> tuple[d
     if not people:
         missing.append("참석자 이름")
     return values, people, missing
+
+
+def full_content(m: card.Minutes) -> str:
+    return " ".join(p.strip() for p in m.content if p.strip())
+
+
+def cut_fields(item: card.CardItem, values: dict) -> list[tuple[str, str, str]]:
+    """한도로 자른 칸 — (칸 id, 원래 글, 넣을 글)."""
+    m = item.meeting or card.Minutes()
+    full = {"CFRC_PLCE": m.place, "CFRC_PURS": m.agenda, "CFRC_CONT": full_content(m)}
+    return [(key, full[key], values.get(key, "")) for key in full if full[key] and values.get(key, "") != full[key]]
 
 
 def _source(m: card.Minutes, key: str) -> str:
@@ -297,9 +362,14 @@ def _meeting_entries(item: card.CardItem, values: dict, people: list, need: int,
     out.append(Entry("목적(안건)", values["CFRC_PURS"] or "?", _source(m, "agenda"), _meeting_check(m, "agenda", not values["CFRC_PURS"])))
     content = values["CFRC_CONT"]
     short = bool(content) and len(content.replace(" ", "")) < MIN_CONTENT
+    full = full_content(m)
+    cut = bool(content) and content != full
+    limit, wide = FIELD_LIMITS.get("CFRC_CONT", (0, 2))
     out.append(Entry("내용", (content[:90] + "…" if len(content) > 90 else content) or "?", _source(m, "content")
-                     + (f" · {len(content)}자" if content else ""),
-                     f"{MIN_CONTENT}자보다 짧음 — ERP 가 저장을 막음" if short else _meeting_check(m, "content", not content)))
+                     + (f" · {len(content)}자" if content else "") + (f"(전체 {len(full):,}자)" if cut else ""),
+                     f"{MIN_CONTENT}자보다 짧음 — ERP 가 저장을 막음" if short else
+                     f"ERP 한도(한글 {limit // max(wide, 1):,}자)를 넘어 앞부분만 넣음 — 나머지는 첨부한 회의록" if cut else
+                     _meeting_check(m, "content", not content)))
     # 참여인력 명단 = 설정의 참여연구원 명단 파일 + 지난번 넣을 때 읽어 둔 ERP 참여인력 목록(participants.remembered). 둘 다 없으면 미리 보기는 참여인력을 못 가린다
     who_src = _source(m, "attendees") + (" → 참여인력 명단으로 나눔" if listed else
                                          " → 참여인력 명단이 아직 없음(설정의 참여연구원 명단 · 한 번 넣으면 앱이 그 과제의 ERP 참여인력 목록을 기억)")
@@ -399,6 +469,8 @@ def plan_item(item: card.CardItem, index: int, members: list[part_mod.Member] | 
     elif item.req_div == "17":
         values, people, missing = meeting_plan(item, members or [])
         entries.extend(_meeting_entries(item, values, people, need_heads(item.amount or 0, DEFAULT_LIMIT), listed=bool(members)))
+        for key, full, put in cut_fields(item, values):
+            result.review.append(limit_note(key, full, put))
         lines.append(f"회의록등록: {values['CFRC_ST_DTM'] or '?'}~{values['CFRC_END_DTM'] or '?'}"
                      + (" (끝 시각은 회의록에 없어 시작 + 1시간)" if item.meeting and item.meeting.end_guessed else "")
                      + f" · 장소 {values['CFRC_PLCE'] or '?'} · 목적 {values['CFRC_PURS'][:30] or '?'}")
@@ -538,13 +610,19 @@ def _ask_until(check: Callable[[], tuple[bool, str]], ask: Ask, message_for: Cal
 
 
 @contextmanager
-def _collect(where, messages: list[str], log: Callable[[str], None]):
-    """앱이 창을 다루는 동안의 ERP 알림 · 확인 창 — 글을 모으고 [확인]. 사람을 기다리기 전에 떼야 사람에게 창이 보인다(7절 10번)."""
+def _collect(where, messages: list[str], log: Callable[[str], None], decide: Callable[[str], bool] | None = None):
+    """앱이 창을 다루는 동안의 ERP 알림 · 확인 창 — 글을 모으고 [확인]. 사람을 기다리기 전에 떼야 사람에게 창이 보인다(7절 10번).
+    decide(글) 이 False 면 그 확인 창은 '취소'(출장중 확인 — TRIP_RE)."""
     def on_dialog(dialog) -> None:
-        messages.append(dialog.message.strip())
-        log("ERP 알림(회의록등록 창): %s" % dialog.message.strip()[:200])
+        text = dialog.message.strip()
+        messages.append(text)
+        accept = decide(text) if decide is not None else True
+        log("ERP 알림(회의록등록 창): %s%s" % (text[:200], "" if accept else " → 앱이 '취소'"))
         try:
-            dialog.accept()
+            if accept:
+                dialog.accept()
+            else:
+                dialog.dismiss()
         except Exception:  # noqa: BLE001
             pass
     try:
@@ -757,6 +835,11 @@ def _run(page, frame, job, sheet, summary, log, ask, wait, live, should_stop, on
         return report
     log("카드청구 — " + why)
 
+    # 앞에서 멈춘 회의록등록 창이 남아 있으면 닫는다 — 이어 넣을 때 바뀐 파일 · 고친 값으로 새로 연다(사람이 그 창에서 고친 것은 버린다)
+    left_popup = find_popup(page.context, MINUTES_PROBE_JS) if page is not None else None
+    if left_popup is not None:
+        log("앞에서 멈춘 회의록등록 창이 남아 있어 닫습니다 — 그 결제 건은 새로 엽니다")
+        close_stale(left_popup, lambda _m: None)
     ok, why = search(frame, job.start, job.end, log, wait)
     if not ok:
         report.blocked, report.stopped = why, True
@@ -794,6 +877,8 @@ def _run(page, frame, job, sheet, summary, log, ask, wait, live, should_stop, on
         if result.status == "saved":
             item.status = "saved"
             report.req_cnt = sheet.req_cnt
+        elif result.status == "stopped":
+            item.status = "stopped"             # 이어 넣을 때 이 결제 건 폴더만 다시 읽는다(card.reread_item — 화면이 본다). 기록에는 남기지 않는다
         report.results.append(result)
         notify(i, "review" if result.status == "saved" and result.review else result.status, note)
         if result.status == "stopped":
@@ -977,6 +1062,18 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
     rows_before = _sheet_rows(frame)
     messages.clear()
     saved = save_draft(frame, log, messages, wait=wait)
+    line = _state(frame, ["REQ_PTCL"])["REQ_PTCL"]
+    for again in range(1, SAVE_AGAIN + 1):
+        # ERP 가 Database 오류로 거절했으면 같은 화면에서 다시 — 청구내역 칸이 그대로일 때만(2026-12-14 실제: 결제 건 5 의 [저장] 이 거절됐다)
+        if saved.ok or not any(DB_ERROR.search(m) for m in saved.messages) or _state(frame, ["REQ_PTCL"])["REQ_PTCL"] != line:
+            break
+        pause = SAVE_AGAIN_WAIT * again
+        log(f"  [저장] 을 ERP 가 Database 오류로 거절해 {pause:.0f}초 뒤 같은 화면에서 다시 누릅니다({again}/{SAVE_AGAIN})")
+        wait(pause)
+        messages.clear()
+        saved = save_draft(frame, log, messages, wait=wait)
+        if saved.ok:
+            result.lines.append(f"[저장] 을 {again + 1}번째 눌러 저장됨 — 앞의 [저장] 은 ERP 가 Database 오류로 거절")
     if not saved.ok:
         return False, "임시저장 안 됨: " + (saved.note or " / ".join(saved.messages) or "화면이 바뀌지 않음")
     req_cnt = saved.after.get("REQ_CNT") or _state(frame, ["REQ_CNT"])["REQ_CNT"]
@@ -1135,10 +1232,49 @@ def _open_minutes(page, frame, log, wait):
     return None, {}, "회의록등록 창을 새로 열지 못했습니다"
 
 
+class _OnTrip(Exception):
+    """회의록등록 [저장] 때 ERP 가 '… 외 N명이 회의일자에 출장중' 을 물어 앱이 '취소' 했다 — 그 사람을 빼고 창을 새로 열어 다시."""
+
+    def __init__(self, name: str, more: int) -> None:
+        super().__init__(name)
+        self.name, self.more = name, more
+
+
 def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: list[str], result: ItemResult,
              members) -> tuple[bool, str]:
-    """(17) 회의비 — 증빙 [신규등록] → 회의록등록 창(실측 ②)에 회의록 값 · 외부참석자를 넣고 그 창의 [저장]."""
+    """(17) 회의비 — 증빙 [신규등록] → 회의록등록 창(실측 ②)에 회의록 값 · 외부참석자를 넣고 그 창의 [저장].
+    [저장] 때 ERP 가 회의일자에 출장중인 사람을 알리면 그 사람을 빼고 창을 새로 열어 다시 넣는다(빠진 자리는 참여인력 임의로 — 담당자 2026-12-14)."""
+    away: list[str] = []
+    stuck = False
+    for round_no in range(TRIP_ROUNDS + 1):
+        keep = len(result.lines), len(result.review)
+        try:
+            return _minutes_once(page, frame, item, log, ask, wait, messages, result, members, away=away,
+                                 swap=round_no < TRIP_ROUNDS and not stuck)
+        except _OnTrip as trip:
+            del result.lines[keep[0]:]
+            del result.review[keep[1]:]
+            if _squash(trip.name) in {_squash(n) for n in away}:
+                stuck = True                    # 뺐는데 또 나온다 — 다음에는 묻는 대로 [확인] 하고 저장
+                log("  출장중으로 나온 사람이 뺀 뒤에도 또 나와 — 다음에는 그대로 저장하고 확인할 것으로 남깁니다")
+            else:
+                away.append(trip.name)
+                log(f"  회의일자에 출장중인 사람{f' (외 {trip.more}명 더)' if trip.more else ''} — 빼고 참여인력을 임의로 넣어 회의록등록 창을 새로 엽니다"
+                    f"({len(away)}/{TRIP_ROUNDS})")
+    return False, "회의록등록: 출장중인 사람을 바꿔 가며 다시 해도 저장하지 못함"
+
+
+def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: list[str], result: ItemResult,
+                  members, away: list[str] | None = None, swap: bool = False) -> tuple[bool, str]:
+    """_minutes 의 한 번 — away 는 출장중이라 뺄 사람. swap 이면 [저장] 때 출장중 확인 창을 '취소' 하고 _OnTrip 을 던진다."""
     values, people, missing = meeting_plan(item, members)
+    away = list(away or [])
+    gone = {_squash(n) for n in away}
+    dropped = [p for p in people if _squash(p.name) in gone]
+    people = [p for p in people if _squash(p.name) not in gone]
+    for key, full, put in cut_fields(item, values):
+        result.review.append(limit_note(key, full, put))
+        log(f"  {key}: ERP 한도로 {len(full):,}자 → {len(put):,}자")
     popup, s, why = _open_minutes(page, frame, log, wait)
     if popup is None and why == "회의록등록 창이 아닙니다":
         return False, why
@@ -1163,7 +1299,18 @@ def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: li
         for key, value in values.items():
             if not value:
                 continue
+            heard = len(messages)
             done = _set(popup, "text", key, value)
+            # 한도 알림이 오면(이 칸의 한도를 몰랐거나 ERP 가 바꿨다) 그 글의 한도로 잘라 다시 넣는다
+            told = next((limit_from(t) for t in messages[heard:] if limit_from(t)), None)
+            if told and done.get("ok"):
+                FIELD_LIMITS[key] = told
+                shorter, cut = fit_erp(value, *told)
+                if cut:
+                    done = _set(popup, "text", key, shorter)
+                    result.review.append(limit_note(key, value, shorter))
+                    log(f"  {key}: ERP 알림의 한도(영문 {told[0]:,}자)로 {len(value):,}자 → {len(shorter):,}자 — 다시 넣음")
+                    value = shorter
             log("  %s %s: %s%s" % ("✓" if done.get("ok") else "✗", key, value[:40], "" if done.get("ok") else " — " + str(done.get("why", ""))))
             if not done.get("ok"):
                 missing.append(f"{key} 를 넣지 못함")
@@ -1214,20 +1361,22 @@ def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: li
         cost, limit = _meeting_cost(popup, item)
         need = need_heads(cost, limit)
         heads = before = _heads(popup)
-        target = max(need, heads + len(left), 1)           # 아무도 없으면 저장되지 않는다
+        # 출장중이라 뺀 사람(dropped)의 자리는 참여인력 임의로 채운다(담당자 2026-12-14 "가능한 참여인력 중 아무나 선택해서 넣고 검토필요로 표시하기")
+        target = max(need, heads + len(left) + len(dropped), 1)      # 아무도 없으면 저장되지 않는다
         arbitrary: list[str] = []
+        avoid = [p.name for p in left] + list(_external_names(popup)) + away
         no_part = not any(x.get("kind") == "part" for x in _inside_names(popup))
         if no_part:
             # ERP 는 참여인력이 한 명도 없으면 회의록을 저장하지 않는다(담당자 PC 2026-11-12 14:47 — '참여인력은 필수입력값 입니다. 추가해주시기 바랍니다.'
             # 뒤 창이 그대로 열려 멈췄다). 회의록의 사람 가운데 참여인력이 없으면 참여인력선택에서 한 명을 임의로 넣고 확인할 것으로(담당자 2026-11-11 규칙)
             one = attendees.fill_up(popup, 1, log, wait, lambda: [x["name"] for x in _inside_names(popup)],
-                                    avoid=[p.name for p in left] + list(_external_names(popup)), taken_nos=[x.get("no", "") for x in _inside_names(popup)], day=day)
+                                    avoid=avoid, taken_nos=[x.get("no", "") for x in _inside_names(popup)], day=day)
             arbitrary += one.added
             result.lines += one.lines
             heads = _heads(popup)
         if target > heads:
             filled = attendees.fill_up(popup, target - heads, log, wait, lambda: [x["name"] for x in _inside_names(popup)],
-                                       avoid=[p.name for p in left] + list(_external_names(popup)), taken_nos=[x.get("no", "") for x in _inside_names(popup)], day=day)
+                                       avoid=avoid, taken_nos=[x.get("no", "") for x in _inside_names(popup)], day=day)
             arbitrary += filled.added
             result.lines += filled.lines
             heads = _heads(popup)
@@ -1237,8 +1386,13 @@ def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: li
             why = ", ".join(p.label() + (f" ({reasons.get(p.name) or p.note})" if reasons.get(p.name) or p.note else "") for p in left)
             result.review.append(f"회의록에서 못 정한 사람(확인 필요): {why} — 회의록등록에서 실제 참석자로 고치세요")
             log(f"  회의록에서 못 정한 사람 {len(left)}명 — 확인 필요로 남김")
+        if away:
+            result.review.append(f"회의일자에 출장중인 사람(ERP 알림): {', '.join(away)} — 회의록등록에서 빼고 그 자리에 참여인력을 임의로 넣었습니다"
+                                 "(아래 '임의로 넣은 참여인력'). 출장 중에 회의에 참석했으면 출장 기록을 확인하고 회의록등록을 고치세요")
+            result.lines.append(f"출장중이라 뺀 사람 {len(away)}명 — 확인 필요")
         if arbitrary:
-            because = " · ".join(x for x in (f"회의록에서 못 정한 사람 {len(left)}명" if left else "",
+            because = " · ".join(x for x in (f"회의일자에 출장중이라 뺀 사람 {len(away)}명" if away else "",
+                                             f"회의록에서 못 정한 사람 {len(left)}명" if left else "",
                                              "회의록에 참석자가 없음" if not people else "",
                                              "ERP 는 참여인력이 한 명 이상이어야 저장되는데 회의록의 사람 가운데 참여인력이 없음" if no_part else "",
                                              f"1인 {limit:,}원 한도로 {need}명 이상 필요" if need > before else "") if x)
@@ -1298,13 +1452,50 @@ def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: li
             result.review.append(f"회의록에 없는 {kind}: {extra['name']} — 회의에 없었으면 회의록등록에서 빼세요")
     result.lines.append("참석자: " + ", ".join(f"{p.kind_name} {p.name}" for p in people) if people else "참석자: 회의록에 없음")
 
-    # 창의 [저장] — 확인 창은 앱이 [확인](담당자 허락). 창이 닫히면 작성 화면에 증빙이 붙는다
-    with _collect(popup, messages, log):
-        clicked = _click(popup, MINUTES_SAVE_ID)
-        if not clicked.get("ok"):
-            return False, "회의록등록 [저장] 을 누르지 못함: " + str(clicked.get("why", ""))
-        log("회의록등록 [저장] 누름")
-        closed = wait_closed(popup, wait, seconds=20)
+    # 창의 [저장] — 확인 창은 앱이 [확인](담당자 허락). 창이 닫히면 작성 화면에 증빙이 붙는다.
+    # 출장중 확인 창(TRIP_RE)은 swap 이면 '취소' 하고 그 사람을 빼 다시(_minutes), 아니면 [확인] 하고 확인할 것으로
+    trip: dict = {}
+
+    def decide(text: str) -> bool:
+        hit = TRIP_RE.search(text)
+        if not hit:
+            return True
+        if swap:
+            trip.setdefault("name", hit.group(1))
+            trip.setdefault("more", int(hit.group(2)))
+            return False
+        result.review.append(f"ERP 가 회의일자에 출장중이라고 알린 사람을 빼고 다시 해도 또 나와 그대로 저장했습니다({hit.group(1)} 외 {hit.group(2)}명) "
+                             "— 회의록등록의 참석자를 확인하세요")
+        return True
+
+    closed = False
+    with _collect(popup, messages, log, decide=decide):
+        for again in range(SAVE_AGAIN + 1):
+            if again and popup.is_closed():
+                closed = True                          # 거절 알림 뒤에 창이 닫혔다(저장됨)
+                break
+            heard = len(messages)
+            clicked = _click(popup, MINUTES_SAVE_ID)
+            if not clicked.get("ok"):
+                return False, "회의록등록 [저장] 을 누르지 못함: " + str(clicked.get("why", ""))
+            log("회의록등록 [저장] 누름" + (f" ({again + 1}번째)" if again else ""))
+            wait_until(lambda: popup.is_closed() or bool(trip) or any(DB_ERROR.search(t) for t in messages[heard:]), wait, tries=40, step=0.5)
+            closed = popup.is_closed()
+            if closed or trip:
+                break
+            # ERP 가 [저장] 을 Database 오류로 거절했으면 같은 창에서 다시 눌러 본다(첨부만 다시 올리기와 같은 일시 오류일 수 있다 — form.DB_ERROR)
+            if not any(DB_ERROR.search(t) for t in messages[heard:]) or again >= SAVE_AGAIN:
+                break
+            pause = SAVE_AGAIN_WAIT * (again + 1)
+            log(f"  회의록등록 [저장] 을 ERP 가 Database 오류로 거절해 {pause:.0f}초 뒤 같은 창에서 다시 누릅니다({again + 1}/{SAVE_AGAIN})")
+            wait(pause)
+    if trip and not closed:
+        close_stale(popup, lambda _m: None)
+        raise _OnTrip(trip["name"], trip.get("more", 0))
+    if trip and closed:
+        # '취소' 했는데도 ERP 가 저장했다 — 그 사람이 그대로 들어갔다
+        result.review.append(f"ERP 가 회의일자에 출장중이라고 알린 사람({trip['name']} 외 {trip.get('more', 0)}명)이 회의록등록에 그대로 들어갔습니다 "
+                             "— 회의록등록의 참석자를 확인하세요")
     if not closed:
         shown = " / ".join(messages[-3:]) or "알림 없음"
         ok, why = _ask_until(lambda: (popup.is_closed(), "창이 아직 열려 있음"), ask,

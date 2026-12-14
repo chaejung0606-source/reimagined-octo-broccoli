@@ -980,14 +980,16 @@ def _page_of(context, frame):
 
 
 def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str], None], wait: Callable[[float], None],
-                     states: tuple[str, ...] = ("임시저장", "보완"), seq: str = ""):
+                     states: tuple[str, ...] = ("임시저장", "보완"), seq: str = "", find=None):
     """결의서내역에서 대표적요가 summary 이고 진행구분이 states(임시저장 · 보완요청)인 청구서 하나를 골라 [상세조회/변경](#btnDetail)으로
     그 작성 화면을 띄운다 — (창, 작성 프레임, 그 줄, 까닭). 첨부만 다시 올리기(claims/reattach.py, 담당자 2026-10-23).
     seq(결의번호)를 주면 대표적요 대신 그 번호의 줄 — 첨부만 다시 올리기 카드(2026-12-11)에서 담당자가 결의번호를 적었을 때.
     이미 그 청구서(결의번호)의 작성 화면이 떠 있으면 누르지 않고 그것을 돌려준다. 같은 대표적요가 둘 이상이거나 없으면 띄우지 않고 까닭만 —
     없으면 그 과제의 임시저장 · 보완요청 청구서를 까닭에 적어 무엇을 적어야 하는지 알게 한다.
-    누르는 것: show_list 의 화면 이동 · 줄의 선택 칸(erp.select_row) · #btnDetail — 받기(erp.process_one)와 같다. 읽기는 가상 스크롤을 내리기만."""
+    누르는 것: show_list 의 화면 이동 · 줄의 선택 칸(erp.select_row) · #btnDetail — 받기(erp.process_one)와 같다. 읽기는 가상 스크롤을 내리기만.
+    find(context) → (창, 프레임) 은 작성 화면 찾기 — 기본은 일반청구(form.find_form), 카드청구는 card_erp.find_card_form(멈춘 청구서 이어 넣기)."""
     from .claims import form
+    find = find or form.find_form
     project_no = re.sub(r"\D", "", str(project_no or ""))
     frame, why = show_list(context, project_no, log, wait)
     if frame is None:
@@ -1027,7 +1029,7 @@ def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str]
     seen: dict = {}
 
     def opened(fresh_only: bool = False):
-        p, f = form.find_form(context)
+        p, f = find(context)
         if f is None:
             return None
         note: dict = {}
@@ -1048,7 +1050,7 @@ def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str]
         tell_hidden()
         log("작성 화면에 그 청구서(결의번호 %s · %s)가 이미 떠 있습니다" % (seq, row.get("state") or "?"))
         return got[0], got[1], row, ""
-    _p0, current = form.find_form(context)
+    _p0, current = find(context)
     before = _sheet_state(current) if current is not None else {}
     page = _page_of(context, frame)
     if page is None or not erp.select_row(page, frame, row):

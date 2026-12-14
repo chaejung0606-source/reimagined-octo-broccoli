@@ -1194,6 +1194,7 @@ class CardItem:
     snack_from: str = ""
     shop_address: str = ""         # 가맹점 주소(영수증 글자에서. 없으면 ERP 회의록등록 창의 #CARD_ADDR 로 — 넣을 때)
     ai_read: bool = False          # card_ai 가 이 폴더(지금 파일 그대로)를 읽은 결과를 썼다 — 다시 읽지 않는다
+    files_seen: str = ""           # 읽을 때 파일 모양(이름 · 크기 · 고친 때) — 이어 넣기 전 다시 읽을 때 바뀌었는지(files_changed)
     ai_found: str = ""             # AI 가 찾은 것 한 줄(값 없이 — 기록 · 자세히 칸)
     read_log: list[str] = field(default_factory=list)    # 폴더를 읽으며 남길 기록 줄(값 없이 — 회의록 PDF 를 어떻게 읽었나)
     receipts: list[str] = field(default_factory=list)
@@ -1420,6 +1421,7 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
     if parsed.used and period and not (period[0] <= parsed.used <= period[1]):
         item.notes.append(f"사용일 {parsed.used:%m-%d} 이 결제 기간 밖")
     item.files = _files_under(folder)
+    item.files_seen = files_mark(folder, item.files)
     pdfs = [p for p in item.files if p.lower().endswith(".pdf")]
     ai = ai_lookup(folder, item.files) if ai_lookup else None
     if ai is not None:
@@ -1704,6 +1706,40 @@ def _claim_sheet(folder: str, claim: ClaimName, period, job: CardJob, read_text,
         items.append(item)
     sheet.items = sorted(items, key=lambda i: (i.used or dt.date.max, i.name))
     return sheet
+
+
+def files_mark(folder: str, files: list[str]) -> str:
+    """파일 모양 — 이름 · 크기 · 고친 때(card_ai.signature 와 같은 것을 글로)."""
+    parts = []
+    for path in sorted(files):
+        try:
+            stat = os.stat(path)
+            parts.append(f"{os.path.relpath(path, folder)}|{stat.st_size}|{int(stat.st_mtime)}")
+        except OSError:
+            parts.append(f"{os.path.relpath(path, folder)}|?")
+    return "\n".join(parts)
+
+
+def files_changed(old: CardItem, new: CardItem) -> list[str]:
+    """두 번 읽은 사이 바뀐 파일 이름(더한 것 · 뺀 것 · 고친 것)."""
+    before = {line.rsplit("|", 2)[0]: line for line in old.files_seen.splitlines() if line}
+    after = {line.rsplit("|", 2)[0]: line for line in new.files_seen.splitlines() if line}
+    return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+
+
+def reread_item(sheet: CardSheet, index: int, read_text=pdf_text, ai_lookup=None) -> CardItem:
+    """청구서의 결제 건 하나만 폴더에서 다시 읽어 바꿔 넣는다 — 멈춘 카드청구를 이어 넣을 때 멈춘 결제 건의 바뀐 파일을 쓰게(담당자 2026-12-14
+    "이어서 시작할 때는 멈춘 폴더의 파일만 다시 읽고 변경된 파일을 사용하기"). 다른 결제 건 · 저장 표시는 그대로. 새 결제 건(저장 표시 없음)."""
+    old = sheet.items[index]
+    period = (sheet.start, sheet.end) if sheet.start and sheet.end else None
+    folder = getattr(sheet, "folder", "")
+    item = read_item(old.folder, period, code_hint=sheet.code or old.code, read_text=read_text, ai_lookup=ai_lookup,
+                     number_files=claim_number_files(folder) if folder else ())
+    if folder and sheet.code and item.code != sheet.code:
+        item.code = sheet.code                      # 청구서 폴더의 비목(_claim_sheet 와 같게)
+        item.notes = [n for n in item.notes if "비목으로 읽지 못함" not in n]
+    sheet.items[index] = item
+    return item
 
 
 def looks_like_card_folder(folder: str) -> bool:

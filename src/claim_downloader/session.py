@@ -1343,6 +1343,22 @@ class ErpSession:
         if frame is not None and navigate.frame_project(frame) in ("", project):
             own, why = card_erp.sheet_owner(frame, sheet, summary)
             continuing = own and why != "새 카드청구서"
+        if not continuing and sheet.req_cnt and not test_mode and any(i.status == "saved" for i in sheet.items):
+            # 앱이 넣다가 멈춘 이 청구서 — 결의서내역에서 앱이 띄워 남은 결제 건부터 이어 넣는다(담당자 2026-12-14 "그냥 이어서 안됐던 부분에서
+            # 이어서 시작할 수도 있음"). ERP 에서 지웠으면(결의서내역에 없음) 저장 기록을 지우고 처음부터 넣을지 묻는다
+            opened, gone = self._open_own_card_sheet(frame, sheet, summary, project)
+            if opened is not None:
+                page, frame = opened
+                continuing = True
+            elif gone:
+                done = sum(1 for i in sheet.items if i.status == "saved")
+                if not ask(f"앱 기록에는 결의번호 {sheet.req_cnt} 에 결제 {done}건을 임시저장했다고 남아 있지만 ERP 결의서내역에 그 청구서가 없습니다.\n"
+                           f"ERP 에서 지웠으면 [계속] — 저장 기록을 지우고 결제 {len(sheet.items)}건을 처음부터 새 카드청구서에 넣습니다. 아니면 [멈추기]."):
+                    report.blocked = f"결의번호 {sheet.req_cnt} 청구서가 결의서내역에 없어 멈춤 — 앱 기록과 ERP 가 다릅니다"
+                    self.log("카드청구 멈춤 — " + report.blocked)
+                    return report
+                count = card_erp.forget_sheet(job, sheet)
+                self.log(f"카드청구 저장 기록을 지웠습니다 — ERP 에 그 청구서가 없어 결제 {count}건까지 처음부터 넣습니다")
         if not continuing:
             stop = self._duplicate_check(summary, project, ask, test_mode, lambda: card_erp.record_warning(job, sheet),
                                          own_req_cnt=sheet.req_cnt, reattach=False)
@@ -1409,6 +1425,39 @@ class ErpSession:
             except Exception as error:  # noqa: BLE001 — 기록을 못 남겨도 넣은 것은 그대로
                 self.log("카드청구 기록을 남기지 못했습니다: %s" % (str(error).splitlines()[0] if str(error) else type(error).__name__))
         return report
+
+    def _open_own_card_sheet(self, frame, sheet, summary: str, project: str):
+        """멈춘 이 카드청구서를 결의서내역에서 골라 [상세조회/변경] 으로 띄운다 — ((창, 프레임) 또는 None, 결의서내역에 없음).
+        결의번호로 먼저, 없으면 대표적요로(숨은 결의번호가 목록의 결의번호와 다를 수 있다 — 26절). 저장하지 않은 입력이 있는 다른 화면은 바꾸지 않는다."""
+        from .claims import card_erp
+        if frame is not None:
+            state = navigate._sheet_state(frame)
+            if not (state.get("REQ_CNT") or state.get("APPR_DIV_CD") == "40") and navigate.typed_fields(state):
+                self.log("멈춘 카드청구서를 앱이 띄우지 않음 — 카드청구 화면에 저장하지 않은 입력이 있습니다")
+                return None, False
+        context = self.page.context
+        self.log(f"앱이 넣다가 멈춘 카드청구서(결의번호 {sheet.req_cnt})를 결의서내역에서 찾아 이어 넣습니다")
+        found = None
+        whys = []
+        for seq, what in ((sheet.req_cnt, ""), ("", summary)):
+            page, got, _row, why = navigate.open_saved_sheet(context, project, what or summary, self.log, self._wait,
+                                                             states=("임시저장", "보완"), seq=seq, find=card_erp.find_card_form)
+            if got is not None:
+                found = (page, got)
+                break
+            whys.append(why)
+            if "청구서가 없습니다" not in why:
+                break                                # 둘 이상 · 신청한 뒤 · 못 띄움 — 아래(결의서내역 확인)에서 사람에게 묻는다
+        if found is None:
+            gone = len(whys) == 2 and all("청구서가 없습니다" in w for w in whys)
+            self.log("멈춘 카드청구서를 앱이 띄우지 못함: " + " / ".join(w.splitlines()[0][:160] for w in whys))
+            return None, gone
+        hidden = navigate._sheet_state(found[1]).get("REQ_CNT", "")
+        if hidden and hidden != sheet.req_cnt:
+            # 숨은 결의번호가 다르면(보완요청 223 의 숨은 323 처럼) 이 청구서를 그 번호로 알아본다(sheet_owner) — 다음 기록에도 그 번호
+            self.log(f"띄운 카드청구서의 숨은 결의번호는 {hidden} — 이 청구서로 보고 이어 넣습니다(기록의 결의번호 {sheet.req_cnt})")
+            sheet.req_cnt = hidden
+        return found, False
 
     def _fresh_card_sheet(self, page, frame, project: str):
         """이 과제의 새 카드청구 화면을 결의서 목록의 [카드청구] 로 띄워 앞에 둔다. 못 띄우면 받은 그대로(사람이 띄운 화면을 쓴다 · 없으면 사람에게 묻는다)."""
