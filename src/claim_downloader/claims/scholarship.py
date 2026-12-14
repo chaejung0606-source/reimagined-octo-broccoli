@@ -237,6 +237,7 @@ class Job:
     common_files: list[str] = field(default_factory=list)
     person_files: dict[int, list[str]] = field(default_factory=dict)   # 명단 index → 그 학생의 개별 파일
     unmatched: list[str] = field(default_factory=list)                 # 어느 학생 것인지 못 정한 개별 파일
+    unmatched_why: dict = field(default_factory=dict)                  # 그중 교과목 줄이 여럿인 학생인데 어느 교과목인지 몰라 못 붙인 파일 → 까닭
     main_summary: str = ""
     pay_ym: str = ""                                                    # 지급예정년월 YYYY-MM
     tab: str = person.TAB_STUDENT
@@ -299,13 +300,22 @@ class Job:
         if self.pay_category not in CATEGORY_CODES.values():
             out.append(Note(f"비목 '{self.pay_category}' 은 ERP 보기에 없습니다", level=FIX, where="청구 종류의 비목",
                             todo="[로그 보내기] 로 알려 주세요(앱을 고쳐야 합니다)"))
-        if self.unmatched:
-            names = " · ".join(os.path.basename(f) for f in self.unmatched[:5]) + (" …" if len(self.unmatched) > 5 else "")
+        nobody = [f for f in self.unmatched if f not in self.unmatched_why]
+        courseless = [f for f in self.unmatched if f in self.unmatched_why]
+        if nobody:
+            names = " · ".join(os.path.basename(f) for f in nobody[:5]) + (" …" if len(nobody) > 5 else "")
             out.append(Note("어느 학생 것인지 모르는 개별증빙 %d개 — 붙이지 않습니다. 파일 이름에 학생 이름(또는 명단의 소학회명)이 있어야 합니다: %s"
-                            % (len(self.unmatched), " · ".join(os.path.basename(f) for f in self.unmatched[:5])),
-                            what=f"어느 학생 것인지 모르는 개별증빙 {len(self.unmatched)}개 — 어느 줄에도 붙이지 않습니다",
+                            % (len(nobody), " · ".join(os.path.basename(f) for f in nobody[:5])),
+                            what=f"어느 학생 것인지 모르는 개별증빙 {len(nobody)}개 — 어느 줄에도 붙이지 않습니다",
                             where="개별증빙 폴더의 파일: " + names,
                             todo="파일 이름(또는 하위 폴더 이름)에 학생 이름이나 명단의 소학회명을 넣고 [다시 읽기]"))
+        if courseless:
+            # TA 교과목 여럿인 학생 — 교과목 증빙인데 교과목 이름이 명단과 달라 어느 줄인지 모르면 아무 줄에도 붙이지 않는다(담당자 2026-12-14)
+            names = " · ".join(f"{os.path.basename(f)} ({self.unmatched_why[f]})" for f in courseless[:5]) + (" …" if len(courseless) > 5 else "")
+            out.append(Note("교과목 줄이 여럿인 학생의 개별증빙 %d개 — 어느 교과목인지 몰라 붙이지 않습니다: %s" % (len(courseless), names),
+                            what=f"교과목 줄이 여럿인 학생의 개별증빙 {len(courseless)}개 — 어느 교과목 줄의 것인지 몰라 붙이지 않습니다",
+                            where="개별증빙 폴더의 파일: " + names,
+                            todo="파일 이름의 교과목을 명단 엑셀의 강좌명과 같게 고치고 [다시 읽기]"))
         # ERP 청구내역 표에서는 줄을 적요로 구분한다 — 같은 적요가 둘이면 어느 줄이 누구 것인지 모른다
         summaries = [self.row_summary(i) for i in range(len(self.people))]
         same = sorted({t for t in summaries if t and summaries.count(t) > 1})
@@ -375,16 +385,21 @@ def _course_keys(course: str) -> set[str]:
 
 
 def _rows_of_student(key: str, indexes: list[int], people: list[roster_mod.Person]) -> list[int]:
-    """같은 이름 줄들 중 이 파일(경로 글자 key)의 줄. 담당자 규칙(2026-10-14): 학번이 다르면 다른 학생, 학번까지 같으면
+    """같은 이름 줄들 중 이 파일(경로 글자 key)의 줄 — _course_match 의 줄만."""
+    return _course_match(key, indexes, people)[0]
+
+
+def _course_match(key: str, indexes: list[int], people: list[roster_mod.Person]) -> tuple[list[int], bool]:
+    """(이 파일의 줄, 교과목 글자로 골랐는지). 담당자 규칙(2026-10-14): 학번이 다르면 다른 학생, 학번까지 같으면
     한 학생이 교과목 여럿을 맡은 것. 그래서 학번으로 학생을 정하고(동명이인이면 경로에 학번이 있어야 한다), 그 학생의 줄이
-    여럿이면 **경로에 교과목이 적힌 줄만** — 교과목이 하나도 없는 파일(개인 서류)만 그 학생의 모든 줄에 붙인다.
+    여럿이면 **경로에 교과목이 적힌 줄만** — 교과목이 하나도 없는 파일(개인 서류)만 그 학생의 모든 줄에 붙인다(그때 둘째 값이 False).
     담당자 주의(2026-10-22): 한 학생이 A · B · C 과목 TA 면 A 과목 줄에 B · C 과목 개별증빙이 붙어서는 안 된다. 그래서
     교과목은 띄어쓰기 · 괄호 · 대소문자를 무시하고 맞추고('자료구조(01분반)' ↔ '자료구조 근무일지'), '자료구조' 와 '자료구조실습' 처럼
     한 이름이 다른 이름에 들어 있으면 **더 긴 쪽이 맞는 줄**만 고른다. 두 교과목이 다 적힌 파일은 그 두 줄에만(셋째 줄 아님)."""
     if len({people[i].student_no for i in indexes}) > 1:
         indexes = [i for i in indexes if people[i].student_no and people[i].student_no in key]
         if len({people[i].student_no for i in indexes}) != 1:
-            return []
+            return [], False
     loose_key = _loose(key)
     matched: dict[int, str] = {}            # 줄 → 경로에 든 그 줄의 교과목 글자(가장 긴 것)
     for i in indexes:
@@ -392,10 +407,65 @@ def _rows_of_student(key: str, indexes: list[int], people: list[roster_mod.Perso
         if hits:
             matched[i] = max(hits, key=len)
     if not matched:
-        return indexes                       # 교과목이 없는 개인 서류 — 교과목마다 같은 서류를 붙인다
+        return indexes, False                # 교과목이 없는 개인 서류 — 교과목마다 같은 서류를 붙인다(_course_unknown 이 한 번 더 본다)
     # '자료구조' 줄은 '자료구조실습' 줄이 맞은 파일에서는 빠진다(그 글자가 더 긴 이름의 일부일 뿐). 서로 다른 두 과목이 다 적혔으면 둘 다 남는다
     return [i for i in indexes if i in matched
-            and not any(j != i and matched[i] != matched[j] and matched[i] in matched[j] for j in matched)]
+            and not any(j != i and matched[i] != matched[j] and matched[i] in matched[j] for j in matched)], True
+
+
+def _plain(text) -> str:
+    """교과목 자리 견주기용 — _loose 에서 숫자까지 뗀다(문서번호 '2026-133' · 학번이 파일마다 달라서)."""
+    return re.sub(r"\d+", "", _loose(text))
+
+
+def _without_name(rel: str, name: str) -> str:
+    stem = os.path.splitext(str(rel))[0]
+    text = _plain(stem)
+    me = _plain(name)
+    return text.replace(me, "") if len(me) >= 2 else text
+
+
+def _course_templates(picked: list[tuple[str, str, set]], people: list[roster_mod.Person], keys: set[str]) -> dict[tuple[str, str], set[str]]:
+    """폴더 파일 이름의 '교과목 자리' — 교과목이 적힌 파일에서 이름 · 숫자 · 교과목을 빼고 남은 앞 · 뒤 글자.
+    (나)형 TA 개별증빙은 '2026-133 [지원신청] 근로장학금 지출자료(교과목)_(이름_학번).pdf' 처럼 한 꼴이라, 그 꼴에서 교과목 자리에
+    서로 다른 교과목이 둘 이상 들어간 것만 자리로 본다(한 파일뿐인 꼴은 우연일 수 있다)."""
+    plain_keys = sorted({_plain(k) for k in keys if len(_plain(k)) >= 2}, key=len, reverse=True)
+    slots: dict[tuple[str, str], set[str]] = {}
+    for _path, rel, hits in picked:
+        if not hits:
+            continue
+        text = _without_name(rel, people[min(hits)].name)
+        key = next((k for k in plain_keys if k in text), "")
+        if not key:
+            continue
+        at = text.find(key)
+        pair = (text[:at], text[at + len(key):])
+        if len(pair[0]) + len(pair[1]) >= 2:
+            slots.setdefault(pair, set()).add(key)
+    return {pair: found for pair, found in slots.items() if len(found) >= 2}
+
+
+def _course_unknown(rel: str, rows: list[int], people: list[roster_mod.Person], templates: dict, keys: set[str]) -> str:
+    """교과목 줄이 여럿인 학생의 파일인데 그 학생의 교과목 글자가 없을 때 — 개인 서류(모든 교과목 줄에)인지, 교과목 증빙인데
+    교과목 이름이 ERP · 명단과 달라 못 알아본 것인지. 뒤의 것이면 까닭(붙이지 않는다 — 담당자 2026-12-14 "erp에서 교과목별로도 따로
+    입력하기 때문에 구분해서 증빙 업로드 해야 합니다": 전에는 모든 교과목 줄에 붙여 A 과목 줄에 B 과목 지출자료가 들어갈 수 있었다).
+    교과목 증빙으로 보는 것: 다른 교과목 이름이 들어 있음 · 폴더 파일 이름의 교과목 자리(_course_templates)에 다른 글자가 있음."""
+    me = people[rows[0]]
+    text = _without_name(rel, me.name)
+    own = {_plain(k) for i in rows for k in _course_keys(people[i].course)}
+    other = sorted({_plain(k) for k in keys} - own - {""}, key=len, reverse=True)
+    # 다른 교과목 이름 — 괄호 안 조각('01분반' → '분반')처럼 짧은 것은 서류 낱말과 헷갈려 세 글자부터
+    seen = next((k for k in other if len(k) >= 3 and k in text), "")
+    if not seen:
+        for (head, tail), _found in templates.items():
+            if text.startswith(head) and text.endswith(tail) and len(text) - len(head) - len(tail) >= 2:
+                seen = text[len(head):len(text) - len(tail)]
+                break
+    if not seen:
+        return ""
+    courses = [people[i].course for i in rows if people[i].course]
+    where = " · ".join(dict.fromkeys(courses)) if courses else "적요로 교과목을 가르지 못함"
+    return f"{me.name or me.student_no}: 교과목 줄 {len(rows)}개({where}) 중 어느 줄의 것인지 모름 — 파일 이름의 교과목을 ERP 적요의 교과목과 같게 고치세요"
 
 
 def course_rows_of(index: int, people: list[roster_mod.Person]) -> list[int]:
@@ -460,14 +530,19 @@ def lead_names(rel: str, names: list[str]) -> list[str]:
     return out
 
 
-def assign_person_files(files: list[str], base: str, people: list[roster_mod.Person]) -> tuple[dict[int, list[str]], list[str]]:
+def assign_person_files(files: list[str], base: str, people: list[roster_mod.Person], known_courses=(),
+                        why: dict | None = None) -> tuple[dict[int, list[str]], list[str]]:
     """개별증빙 파일을 학생에게 — 파일명이나 상위 폴더 이름에 이름이 들어 있으면 그 학생. 같은 이름이 둘이면 학번으로 가린다.
-    이름이 없으면 명단의 소학회명(동아리 · 팀)으로 찾는다(_rows_of_group)."""
+    이름이 없으면 명단의 소학회명(동아리 · 팀)으로 찾는다(_rows_of_group). 교과목 줄이 여럿인 학생은 교과목마다(_course_match) —
+    교과목 증빙인데 어느 교과목인지 모르는 파일은 붙이지 않는다(_course_unknown). known_courses 는 people 밖에서 아는 교과목(명단 엑셀),
+    why 를 주면 붙이지 않은 파일마다 까닭(교과목을 몰라서일 때)을 적는다."""
     by_name: dict[str, list[int]] = {}
     for i, p in enumerate(people):
         by_name.setdefault(_squash(p.name), []).append(i)
     assigned: dict[int, list[str]] = {}
     unmatched: list[str] = []
+    picked: list[tuple[str, str, set]] = []
+    loose_rows: set[str] = set()            # 교과목 줄이 여럿인 학생인데 교과목 글자가 없어 모든 줄에 걸린 파일
     for path in files:
         rel = os.path.relpath(path, base).replace("\\", "/")
         key = _squash(rel)
@@ -481,8 +556,11 @@ def assign_person_files(files: list[str], base: str, people: list[roster_mod.Per
             leads = lead_names(rel, found)
             if len(leads) == 1:
                 found = leads
+        loose = False
         for name in found:
-            hits.update(_rows_of_student(key, by_name[name], people))
+            rows, by_course = _course_match(key, by_name[name], people)
+            hits.update(rows)
+            loose = loose or (len(rows) > 1 and not by_course)
         if not hits:
             hits.update(_rows_of_group(key, people))
         if not hits:
@@ -492,14 +570,28 @@ def assign_person_files(files: list[str], base: str, people: list[roster_mod.Per
                        if len(no) >= 6 and re.search(rf"(?<!\d){no}(?!\d)", rel)}
             if len(numbers) == 1:
                 no = numbers.pop()
-                hits.update(_rows_of_student(key, [i for i, p in enumerate(people) if re.sub(r"\D", "", p.student_no or "") == no], people))
+                rows, by_course = _course_match(key, [i for i, p in enumerate(people) if re.sub(r"\D", "", p.student_no or "") == no], people)
+                hits.update(rows)
+                loose = len(rows) > 1 and not by_course
         # 한 학생의 줄만 맞았을 때만 붙인다 — 두 학생에 걸리면 사람이 정한다
         students = {(_squash(people[i].name), people[i].student_no) for i in hits}
-        if hits and len(students) == 1:
-            for i in sorted(hits):
-                assigned.setdefault(i, []).append(path)
-        else:
+        picked.append((path, rel, hits if hits and len(students) == 1 else set()))
+        if loose and len(students) == 1:
+            loose_rows.add(path)
+    keys = {k for p in people for k in _course_keys(p.course)} | {k for c in known_courses for k in _course_keys(c)}
+    templates = _course_templates(picked, people, keys) if loose_rows else {}
+    for path, rel, hits in picked:
+        if not hits:
             unmatched.append(path)
+            continue
+        reason = _course_unknown(rel, sorted(hits), people, templates, keys) if path in loose_rows else ""
+        if reason:
+            unmatched.append(path)
+            if why is not None:
+                why[path] = reason
+            continue
+        for i in sorted(hits):
+            assigned.setdefault(i, []).append(path)
     return assigned, unmatched
 
 
@@ -531,7 +623,8 @@ def load_job(folder: str, excel: str | None = None, rules: dict[str, str] | None
     person_dirs = _subdirs_with(folder, PERSON_DIR_WORD)
     files = [f for d in person_dirs for f in _files_under(d)]
     if person_dirs:
-        job.person_files, job.unmatched = assign_person_files(files, person_dirs[0] if len(person_dirs) == 1 else folder, roster.people)
+        job.person_files, job.unmatched = assign_person_files(files, person_dirs[0] if len(person_dirs) == 1 else folder, roster.people,
+                                                              why=job.unmatched_why)
     if not job.common_files and not files:
         job.warnings.append(Note("공통증빙\\ · 개별증빙\\ 폴더가 비어 있거나 없습니다 — 첨부 없이 넣습니다",
                                  what="공통증빙 · 개별증빙 폴더가 비어 있거나 없어 첨부 없이 넣습니다",

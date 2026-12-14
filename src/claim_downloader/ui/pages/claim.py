@@ -1669,11 +1669,14 @@ class ClaimPage(QWidget):
             # (담당자 실제 시험 2026-10-19: 파일 이름이 소학회명이라 6명 모두 개별증빙 없이 저장)
             if job.unmatched and QMessageBox.warning(
                     self, "개별증빙이 붙지 않습니다",
-                    f"개별증빙 {len(job.unmatched)}개는 어느 학생 것인지 몰라 붙이지 않습니다.\n"
-                    + "\n".join("· " + os.path.basename(f) for f in job.unmatched[:6])
+                    f"개별증빙 {len(job.unmatched)}개는 어느 학생"
+                    + ("(TA 는 어느 교과목)" if job.unmatched_why else "") + " 것인지 몰라 붙이지 않습니다.\n"
+                    + "\n".join("· " + os.path.basename(f) + (f" — {job.unmatched_why[f]}" if f in job.unmatched_why else "")
+                                 for f in job.unmatched[:6])
                     + (f"\n· … 외 {len(job.unmatched) - 6}개" if len(job.unmatched) > 6 else "")
-                    + "\n\n파일 이름(또는 하위 폴더 이름)에 학생 이름이나 명단의 소학회명이 있어야 합니다. "
-                      "고친 뒤 [다시 읽기] 를 누르세요.\n\n그래도 이대로(그 파일 없이) 넣을까요?",
+                    + "\n\n파일 이름(또는 하위 폴더 이름)에 학생 이름이나 명단의 소학회명이 있어야 합니다"
+                    + (" · 교과목 줄이 여럿인 학생은 파일 이름의 교과목이 명단의 강좌명과 같아야 합니다" if job.unmatched_why else "")
+                    + ". 고친 뒤 [다시 읽기] 를 누르세요.\n\n그래도 이대로(그 파일 없이) 넣을까요?",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
             # 같은 청구서가 이미 있는지는 넣을 때 ERP 결의서내역에서 본다(session._duplicate_check, 담당자 요청 2026-10-19) —
@@ -1878,7 +1881,7 @@ class ClaimPage(QWidget):
                              if folder_mode else
                              f"청구내역 줄마다 첨부문서를 모두 지우고 다시 올려 [저장] 합니다 — {len(plan.rows)}줄 · [신청] 은 누르지 않습니다"),
                     summary=plan.summary_lines(), columns=REATTACH_COLUMNS,
-                    rows=reattach_rows(reattach_mod.run(None, None, plan, lambda _m: None, dry_run=True)), notes=plan.problems,
+                    rows=reattach_rows(reattach_mod.run(None, None, plan, lambda _m: None, dry_run=True)), notes=plan.problems + plan.notes,
                     footer=(f"앱이 그 과제의 결의서내역에서 {plan.target_text()} 의 임시저장 · 보완요청 청구서를 찾아 [상세조회/변경] 으로 열고, "
                             "청구내역 줄을 차례로 열어 소득자의 이름 · 학번 · 사번을 읽은 뒤 위 묶음을 그 사람의 줄에 나눕니다(개별증빙이 없는 사람의 줄은 공통증빙만). "
                             if folder_mode else
@@ -1922,7 +1925,8 @@ class ClaimPage(QWidget):
             show_report(self, title="첨부만 다시 올리기 — 미리 보기", tone="info",
                         heading=("ERP 에 넣지 않았습니다 — 공통증빙은 청구내역의 모든 줄에, 개별증빙은 아래 묶음을 ERP 청구내역에서 이름 · 학번 · 사번이 맞는 줄에"
                                  if folder_mode else f"ERP 에 넣지 않았습니다 — 이렇게 합니다 ({len(report.results)}줄)"),
-                        summary=summary, columns=REATTACH_COLUMNS, rows=reattach_rows(report), notes=plan.problems if plan else None,
+                        summary=summary, columns=REATTACH_COLUMNS, rows=reattach_rows(report),
+                        notes=(plan.problems + plan.notes) if plan else None,
                         footer="실제로 하려면 '미리 보기만' 체크를 풀고 [첨부만 다시 올리기] 를 누르세요.")
         elif report.blocked:
             if 0 <= row < len(self._status):

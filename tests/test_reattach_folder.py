@@ -260,12 +260,12 @@ def test_preview_groups_read_name_number_pairs_not_bracket_heads(tmp_path):
     assert not any("지원" in label for label in groups)
 
 
-def test_preview_groups_use_the_roster_and_match_the_real_split(tmp_path):
-    """폴더에 명단 엑셀이 있으면 그 이름 · 학번으로 묶는다 — 파일의 외국인 이름 표기가 달라도 학번으로, 한 학생의 두 과목은 한 묶음.
-    ERP 에서 같은 사람들(소득자 이름 · 학번 · 과목)을 읽었을 때의 실제 나눔과 묶음이 같다."""
-    folder = _folder(tmp_path, name="11월", person=TA_FILES)
-    wb_people = [("가나다", 202630307, "자료구조"), ("라마바", 202416354, "운영체제"), ("사아자", 202012245, "데이터보안개론"),
-                 ("사아자", 202012245, "첨단ICT 기술이해"), ("카타파하에브 거너더", 202516324, "데이터활용개론")]
+TA_PEOPLE = [("가나다", 202630307, "자료구조"), ("라마바", 202416354, "운영체제"), ("사아자", 202012245, "데이터보안개론"),
+             ("사아자", 202012245, "첨단ICT 기술이해"), ("카타파하에브 거너더", 202516324, "데이터활용개론")]
+
+
+def _ta_roster(folder, wb_people=TA_PEOPLE):
+    """(나)형 TA 명단 엑셀 — 연번 · 이름 · 학번 · 강좌명 · 은행 · 계좌 · 산출내역(가짜 값)."""
     import openpyxl
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -278,14 +278,97 @@ def test_preview_groups_use_the_roster_and_match_the_real_split(tmp_path):
             ws[f"{col}{5 + i}"] = value
     ws[f"B{5 + len(wb_people)}"], ws[f"J{5 + len(wb_people)}"] = "합   계", 300000 * len(wb_people)
     wb.save(folder / "2026학년도 (나)형 근로장학금 지급내역.xlsx")
+
+
+def test_preview_groups_use_the_roster_and_match_the_real_split(tmp_path):
+    """폴더에 명단 엑셀이 있으면 그 이름 · 학번으로 묶는다 — 파일의 외국인 이름 표기가 달라도 학번으로, 한 학생의 두 과목은 교과목마다
+    (담당자 2026-12-14 "ERP 에서 교과목별로도 따로 입력"). ERP 에서 같은 사람들(소득자 이름 · 학번 · 과목)을 읽었을 때의 실제 나눔과 묶음이 같다."""
+    folder = _folder(tmp_path, name="11월", person=TA_FILES)
+    wb_people = TA_PEOPLE
+    _ta_roster(folder)
     fs = reattach.load_folder(str(folder))
-    assert fs.target.startswith("02_2026년도 11월 (나)형 근로장학금") and len(fs.known) == 5
+    assert fs.target.startswith("02_2026년도 11월 (나)형 근로장학금") and len(fs.known) == 5 and not fs.notes()
     groups = {label: sorted(os.path.basename(f) for f in files) for label, files in fs.groups()}
-    assert groups == {"가나다": sorted([TA_FILES[0], TA_FILES[5]]), "라마바": [TA_FILES[1]], "사아자": sorted(TA_FILES[2:4]),
-                      "카타파하에브 거너더": [TA_FILES[4]]}
+    assert groups == {"가나다": sorted([TA_FILES[0], TA_FILES[5]]), "라마바": [TA_FILES[1]], "사아자 · 데이터보안개론": [TA_FILES[2]],
+                      "사아자 · 첨단ICT 기술이해": [TA_FILES[3]], "카타파하에브 거너더": [TA_FILES[4]]}
+    assert [label for label, _f in fs.groups()].index("사아자 · 데이터보안개론") + 1 == \
+        [label for label, _f in fs.groups()].index("사아자 · 첨단ICT 기술이해")          # 한 학생의 교과목 묶음은 붙여서
     people = [roster.Person(name, str(no), course=course) for name, no, course in wb_people]
     assigned, unmatched = scholarship.assign_person_files(fs.person, fs.person_base, people)
     assert unmatched == [] and [os.path.basename(f) for f in assigned[2]] == [TA_FILES[2]] and [os.path.basename(f) for f in assigned[3]] == [TA_FILES[3]]
+
+
+# 같은 TA 꼴인데 교과목 이름이 명단 · ERP 적요와 다른 파일('첨단ICT 기술이해' ↔ 'ICT 기술이해')과 교과목 없는 개인 서류
+TA_ODD = "2026-139 [지원신청] 근로장학금 지출자료(ICT 기술이해)_(사아자_202012245).pdf"
+TA_OWN = "사아자_통장사본.pdf"
+HEAD11 = "02_2026년도 11월 (나)형 근로장학금"
+TA_ERP = [(f"{HEAD11}(가나다_자료구조)", "가나다", "202630307", "300,000"),
+          (f"{HEAD11}(사아자_데이터보안개론)", "사아자", "202012245", "300,000"),
+          (f"{HEAD11}(사아자_첨단ICT 기술이해)", "사아자", "202012245", "300,000"),
+          (f"{HEAD11}(라마바_운영체제)", "라마바", "202416354", "300,000")]
+
+
+def test_ta_course_file_with_an_unknown_course_is_not_put_on_every_course_row(tmp_path):
+    """담당자 2026-12-14: "ta 근로장학금은 한사람이 여러개의 교과목을 맡는 경우도 있습니다 … erp에서 교과목별로도 따로 입력하기 때문에
+    구분해서 증빙 업로드". 교과목 줄이 여럿인 학생의 교과목 증빙인데 교과목 이름이 다르면(폴더 파일 이름의 교과목 자리에 다른 글자) 아무 줄에도
+    붙이지 않고 까닭을 남긴다 — 전에는 그 학생의 모든 교과목 줄에 붙었다. 교과목 없는 개인 서류는 전처럼 모든 교과목 줄에."""
+    people = [roster.Person(name, str(no), course=course) for name, no, course in TA_PEOPLE]
+    files = [str(tmp_path / f) for f in (*TA_FILES[:4], TA_ODD, TA_OWN)]
+    why: dict = {}
+    assigned, unmatched = scholarship.assign_person_files(files, str(tmp_path), people, why=why)
+    assert unmatched == [files[4]] and "사아자" in why[files[4]] and "데이터보안개론 · 첨단ICT 기술이해" in why[files[4]]
+    assert assigned[2] == [files[2], files[5]] and assigned[3] == [files[3], files[5]]
+    # 다른 학생의 교과목 이름이 든 파일도 그 학생의 교과목 증빙이 아니다
+    other = str(tmp_path / "사아자_운영체제 근무일지.pdf")
+    _a, left = scholarship.assign_person_files([other], str(tmp_path), people)
+    assert left == [other]
+    # 꼴이 한 파일뿐이면(교과목 자리가 정해지지 않으면) 개인 서류로 본다 — 전과 같다
+    alone = [str(tmp_path / "사아자_데이터보안개론 근무일지.pdf"), str(tmp_path / "사아자_추가 근무일지.pdf")]
+    got, left = scholarship.assign_person_files(alone, str(tmp_path), people)
+    assert left == [] and got[3] == [alone[1]]
+
+
+def test_preview_and_real_run_split_ta_files_per_course(tmp_path, monkeypatch):
+    """미리 보기는 명단의 강좌명으로 교과목마다 묶고, 교과목을 모르는 증빙은 따로(확인할 것). 실제로는 ERP 청구내역 줄마다 적요의 교과목으로 —
+    교과목을 모르는 파일은 지우기 전에 까닭과 함께 묻고, 이어 가면 그 파일 없이 교과목마다 제 증빙 + 개인 서류."""
+    folder = _folder(tmp_path, name="11월", person=(*TA_FILES[:4], TA_ODD, TA_OWN))
+    _ta_roster(folder)
+    fs = reattach.load_folder(str(folder), target="223")
+    groups = {label: sorted(os.path.basename(f) for f in files) for label, files in fs.groups()}
+    assert groups["사아자 · 데이터보안개론"] == [TA_FILES[2]] and groups["사아자 · 첨단ICT 기술이해"] == [TA_FILES[3]]
+    assert groups["사아자 · 모든 교과목 줄"] == [TA_OWN] and groups["사아자 · 어느 교과목인지 모름"] == [TA_ODD]
+    assert len(fs.notes()) == 1 and "교과목" in fs.notes()[0]
+    plan = reattach.plan_for_folder(fs)
+    assert not plan.problems and plan.notes == fs.notes() and plan.known_courses == [c for _n, _no, c in TA_PEOPLE]
+    assert any(r.note and r.label == "사아자 · 어느 교과목인지 모름" for r in plan.rows)
+    frame = PeopleSheet(people=TA_ERP)
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    logs: list[str] = []
+    asked: list[str] = []
+    report = reattach.run(object(), frame, plan, logs.append, ask=lambda m: asked.append(m) or True, wait=lambda s: None,
+                          dry_run=False)
+    assert len(asked) == 1 and TA_ODD in asked[0] and "데이터보안개론 · 첨단ICT 기술이해" in asked[0]
+    assert report.saved == 4
+    assert sorted(frame.files[1]) == sorted(["공문.pdf", TA_FILES[2], TA_OWN])
+    assert sorted(frame.files[2]) == sorted(["공문.pdf", TA_FILES[3], TA_OWN])
+    assert sorted(frame.files[0]) == sorted(["공문.pdf", TA_FILES[0]]) and sorted(frame.files[3]) == sorted(["공문.pdf", TA_FILES[1]])
+    assert not any(TA_ODD in f for files in frame.files.values() for f in files)
+    assert any("교과목" in note for note in report.notes)
+    assert not any("2026-139" in line or "통장사본" in line for line in logs)    # 파일 이름(사람 이름이 든)은 노란 띠 · 결과 창에만
+
+
+def test_scholarship_job_does_not_put_an_unknown_course_file_on_every_row(tmp_path):
+    """장학금 넣기(명단 청구)도 같은 규칙 — 교과목을 모르는 증빙은 '확인할 것' 에 까닭과 함께, 어느 줄에도 붙이지 않는다."""
+    folder = _folder(tmp_path, name="11월", person=(*TA_FILES[:4], TA_ODD, TA_OWN))
+    _ta_roster(folder)
+    job = scholarship.load_job(str(folder))
+    assert [os.path.basename(f) for f in job.unmatched] == [TA_ODD] and job.unmatched_why
+    assert any("교과목" in str(p) and "강좌명" in checks_todo(p) for p in job.problems())
+    assert [os.path.basename(f) for f in job.files_for(2)] == ["공문.pdf", TA_FILES[2], TA_OWN]
+
+
+def checks_todo(note) -> str:
+    return getattr(note, "todo", "") or ""
 
 
 def test_folder_run_puts_the_front_name_file_on_that_row_without_asking(tmp_path, monkeypatch):

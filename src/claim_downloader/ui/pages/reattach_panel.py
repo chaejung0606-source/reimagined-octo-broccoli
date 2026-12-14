@@ -124,9 +124,12 @@ class ReattachPanel(QWidget):
                 if c == 2:
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(r, c, item)
+        courses = any(" · " in label for label, _files in groups)
         self.files_note.setText(f"공통증빙 {len(folder_set.common)}개 · 개별증빙 {len(folder_set.person)}개"
-                                + (f"(묶음 {len(groups)}개 — " + ("명단 엑셀의 이름 · 학번과 " if folder_set.known else "")
-                                   + "파일 이름의 '이름_학번' · 맨 앞의 이름으로 묶은 미리 보기. 실제로는 ERP 청구내역의 소득자로 나누고, 어느 줄의 것인지 "
+                                + (f"(묶음 {len(groups)}개 — " + ("명단 엑셀의 이름 · 학번" + (" · 강좌명" if courses else "") + "과 "
+                                                                 if folder_set.known else "")
+                                   + "파일 이름의 '이름_학번' · 맨 앞의 이름으로 묶은 미리 보기. 실제로는 ERP 청구내역의 소득자"
+                                   + ("와 적요의 교과목" if courses else "") + "으로 나누고, 어느 줄의 것인지 "
                                    "모르는 파일은 붙이기 전에 묻습니다)" if folder_set.person else ""))
 
     def needed_height(self) -> int:
@@ -147,8 +150,11 @@ class ReattachPanel(QWidget):
         return sum(max(p, 0) for p in parts) + layout.spacing() * (len(parts) - 1) + margins.top() + margins.bottom()
 
     def show_problems(self, problems: list[str]) -> None:
-        self.problems.setText("\n".join("· " + p for p in problems))
-        self.problems.setVisible(bool(problems))
+        """넣기를 막는 것(problems)과 막지 않고 붙이기 전에 묻는 것(FolderSet.notes — 교과목을 모르는 TA 증빙)을 함께."""
+        notes = self.folder_set.notes() if self.folder_set is not None else []
+        lines = ["· " + p for p in problems] + ["· 확인: " + n for n in notes]
+        self.problems.setText("\n".join(lines))
+        self.problems.setVisible(bool(lines))
 
     def set_locked(self, locked: bool) -> None:
         self.target.setReadOnly(locked)

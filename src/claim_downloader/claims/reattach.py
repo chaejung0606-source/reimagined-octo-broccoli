@@ -141,6 +141,9 @@ class Plan:
     person: list[str] = field(default_factory=list)        # FOLDER: 개별증빙(이름 · 학번 · 사번으로 그 사람의 줄에)
     person_base: str = ""      # FOLDER: 개별증빙 파일 경로를 견줄 때 뗄 앞부분(개별증빙 폴더)
     unmatched: list[str] = field(default_factory=list)     # FOLDER: ERP 를 읽은 뒤 어느 줄에도 붙지 않는 개별증빙(folder_rows)
+    unmatched_why: dict = field(default_factory=dict)      # FOLDER: 그중 교과목을 몰라 붙이지 않은 파일 → 까닭(노란 띠 · 결과 창에만 — 이름이 든다)
+    known_courses: list[str] = field(default_factory=list) # FOLDER: 폴더의 명단 엑셀에 적힌 교과목 — 교과목 증빙인지 가리는 데
+    notes: list[str] = field(default_factory=list)         # 넣기를 막지 않는 확인할 것(미리 보기 · 확인 창)
 
     @property
     def name(self) -> str:
@@ -233,40 +236,80 @@ class FolderSet:
         return os.path.basename(os.path.normpath(self.folder))
 
     def groups(self) -> list[tuple[str, list[str]]]:
-        """개별증빙을 미리 보기용으로 사람마다 묶는다. 실제로 어느 줄에 붙는지는 ERP 청구내역을 읽은 뒤 정하는데(folder_rows →
-        scholarship.assign_person_files), 미리 보기가 그와 어긋나지 않게 같은 함수로 나눈다(담당자 2026-12-11 "미리보기랑 실제 첨부된 파일이 다릅니다").
-        사람은 ERP 를 읽기 전이라 ① 폴더의 명단 엑셀(이름 · 학번 — known) ② 명단에 없으면 파일 이름에서 짐작한다(_file_people — '이름_학번' 짝 ·
+        """개별증빙을 미리 보기용으로 사람마다(TA 처럼 교과목 줄이 여럿인 학생은 교과목마다) 묶는다 — (이름표, 파일)."""
+        return [(label, files) for label, files, _note in self._split()]
+
+    def notes(self) -> list[str]:
+        """넣기를 막지 않는 확인할 것 — 교과목 줄이 여럿인 학생의 개별증빙인데 어느 교과목인지 모르는 파일(붙이기 전에 묻는다)."""
+        return [note for _label, _files, note in self._split() if note]
+
+    def _split(self) -> list[tuple[str, list[str], str]]:
+        """실제로 어느 줄에 붙는지는 ERP 청구내역을 읽은 뒤 정하는데(folder_rows → scholarship.assign_person_files), 미리 보기가 그와 어긋나지
+        않게 같은 함수로 나눈다(담당자 2026-12-11 "미리보기랑 실제 첨부된 파일이 다릅니다").
+        사람은 ERP 를 읽기 전이라 ① 폴더의 명단 엑셀(이름 · 학번 · 강좌 — known) ② 명단에 없으면 파일 이름에서 짐작한다(_file_people — '이름_학번' 짝 ·
         맨 앞의 이름 · 맨 앞의 번호, '[지원신청]' 같은 대괄호 머리말은 이름이 아님 — 담당자 2026-12-14 그림: '2026-133 [지원신청] 근로장학금
-        지출자료(과목)_(이름_학번).pdf' 51개가 '지원신청]' · '지원금' 두 묶음으로만 보였다). 누구 것인지 못 정한 파일은 맨 끝 한 묶음."""
+        지출자료(과목)_(이름_학번).pdf' 51개가 '지원신청]' · '지원금' 두 묶음으로만 보였다).
+        명단에서 교과목 줄이 여럿인 학생은 교과목마다 — 교과목이 없는 서류는 '모든 교과목 줄', 교과목을 모르는 증빙은 따로(담당자 2026-12-14
+        "ta 근로장학금은 한사람이 여러개의 교과목을 맡는 경우도 있습니다 … erp에서 교과목별로도 따로 입력하기 때문에 구분해서 증빙 업로드").
+        누구 것인지 못 정한 파일은 맨 끝 한 묶음. (이름표, 파일, 확인할 것)."""
         from . import scholarship
         base = self.person_base or self.folder
         known = list(self.known)
-        assigned, left = scholarship.assign_person_files(self.person, base, known) if known else ({}, list(self.person))
-        owner: dict[str, tuple[str, str]] = {}          # 파일 → (이름, 번호)
+        why: dict[str, str] = {}
+        assigned, left = scholarship.assign_person_files(self.person, base, known, why=why) if known else ({}, list(self.person))
+        rows_of: dict[str, set[int]] = {}
         for i, files in assigned.items():
             for path in files:
-                owner.setdefault(path, (known[i].name, known[i].student_no))
-        if left:
-            guessed = _file_people(left, base)
-            more, left = scholarship.assign_person_files(left, base, guessed) if guessed else ({}, left)
+                rows_of.setdefault(path, set()).add(i)
+        owner: dict[str, tuple] = {}          # 파일 → (이름, 번호, 교과목 이름표, 차례)
+        for path, rows in rows_of.items():
+            me = known[min(rows)]
+            mine = scholarship.course_rows_of(min(rows), known)
+            course, rank = "", 0
+            if len(mine) > 1:
+                if set(mine) <= rows:
+                    course, rank = "모든 교과목 줄", len(known)
+                else:
+                    course, rank = " · ".join(known[i].course or f"{i + 1}번째 줄" for i in sorted(rows)), min(rows)
+            owner[path] = (me.name, me.student_no, course, rank)
+        for path in why:                       # 교과목 증빙인데 어느 교과목인지 모름 — 붙이기 전에 묻는다
+            rel = _squash(os.path.relpath(path, base))
+            hits = [p for p in known if _squash(p.name) and _squash(p.name) in rel]
+            hits = [p for p in hits if p.student_no and p.student_no in rel] or hits
+            if hits:
+                me = max(hits, key=lambda p: len(_squash(p.name)))
+                owner[path] = (me.name, me.student_no, "어느 교과목인지 모름", len(known) + 1)
+        guess = [p for p in left if p not in owner]
+        if guess:
+            guessed = _file_people(guess, base)
+            more, _left = scholarship.assign_person_files(guess, base, guessed) if guessed else ({}, guess)
             for i, files in more.items():
                 for path in files:
-                    owner.setdefault(path, (guessed[i].name, guessed[i].student_no))
-        out: dict[tuple[str, str], list[str]] = {}
-        for path in self.person:                         # 폴더 차례 그대로 — 한 사람의 여러 교과목 줄에 걸린 파일도 한 번만
-            if path in owner:
-                name, no = owner[path]
-                out.setdefault((_squash(name), no), []).append(path)
-        names = [name for name, _no in out]
+                    owner.setdefault(path, (guessed[i].name, guessed[i].student_no, "", 0))
+        first: dict[tuple, int] = {}
+        out: dict[tuple, list[str]] = {}
+        for n, path in enumerate(self.person):            # 폴더 차례 그대로 — 한 사람의 묶음은 붙여서, 한 파일은 한 번만
+            if path not in owner:
+                continue
+            name, no, course, rank = owner[path]
+            who = (_squash(name), no)
+            first.setdefault(who, n)
+            out.setdefault((who, rank, course), []).append(path)
+        names = [who[0] for who in first]
         groups = []
-        for (name, no), files in out.items():
-            label = owner[files[0]][0] or no
-            if name and no and names.count(name) > 1:   # 같은 이름이 둘이면 번호로 가른다
+        for (who, _rank, course), files in sorted(out.items(), key=lambda kv: (first[kv[0][0]], kv[0][1])):
+            name, no = owner[files[0]][0], owner[files[0]][1]
+            label = name or no
+            if name and no and names.count(who[0]) > 1:   # 같은 이름이 둘이면 번호로 가른다
                 label = f"{label} ({no})"
-            groups.append((label, files))
+            note = ""
+            if course == "어느 교과목인지 모름":
+                note = (f"{label} 의 개별증빙 {len(files)}개는 교과목 이름이 명단 · ERP 적요의 교과목과 달라 어느 교과목 줄의 것인지 모릅니다 — "
+                        "붙이기 전에 묻습니다(파일 이름의 교과목을 명단의 강좌명과 같게 고치고 [다시 읽기])")
+            groups.append((f"{label} · {course}" if course else label, files, note))
         unknown = [p for p in self.person if p not in owner]
         if unknown:
-            groups.append((UNKNOWN_GROUP, unknown))
+            groups.append((UNKNOWN_GROUP, unknown, ""))
         return groups
 
 
@@ -397,14 +440,17 @@ def load_folder(folder: str, target: str | None = None) -> FolderSet:
 def plan_for_folder(fs: FolderSet, project_no: str = "") -> Plan:
     """폴더 계획 — 줄은 아직 모른다(ERP 청구내역을 읽은 뒤 folder_rows). 미리 보기 줄은 개별증빙 묶음마다(없으면 '모든 줄' 하나)."""
     seq, summary = split_target(fs.target)
-    rows = [RowPlan(i, label, "", list(fs.common) + files) for i, (label, files) in enumerate(fs.groups())]
+    split = fs._split()
+    rows = [RowPlan(i, label, "", list(fs.common) + files, note) for i, (label, files, note) in enumerate(split)]
     if not rows and fs.common:
         rows = [RowPlan(0, "청구내역의 모든 줄", "", list(fs.common))]
     problems = list(fs.problems)
     if not seq and not summary:
         problems.append("ERP 의 그 청구서를 적으세요 — 결의번호(예: 223)나 대표적요(결의서내역의 내용 그대로)")
     return Plan(fs.folder, kinds.REATTACH, summary, project_no, rows, problems, mode=FOLDER, seq=seq,
-                common=list(fs.common), person=list(fs.person), person_base=fs.person_base or fs.folder)
+                common=list(fs.common), person=list(fs.person), person_base=fs.person_base or fs.folder,
+                known_courses=[p.course for p in fs.known if getattr(p, "course", "")],
+                notes=[note for _label, _files, note in split if note])
 
 
 INFO_IDS = ("REQ_PTCL", "REQ_AMT", "RCV_NM", "RCV_CD", "OWNR")
@@ -514,7 +560,9 @@ def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
             courses[k] = part
     people = [roster_mod.Person(name=(i.name or i.owner) if i.ok else "", student_no=i.number if i.ok else "", course=courses[k])
               for k, i in enumerate(infos)]
-    assigned, unmatched = scholarship.assign_person_files(plan.person, plan.person_base or plan.folder, people) if plan.person else ({}, [])
+    why: dict[str, str] = {}
+    assigned, unmatched = (scholarship.assign_person_files(plan.person, plan.person_base or plan.folder, people, plan.known_courses, why=why)
+                           if plan.person else ({}, []))
     texts = [i.ptcl for i in infos]
     labels = [(p.name or f"{k + 1}번째 줄") + (f" ({courses[k]})" if courses[k] else "") for k, p in enumerate(people)]
     labels = [label + (f" · {k + 1}번째 줄" if labels.count(label) > 1 and "번째 줄" not in label else "") for k, label in enumerate(labels)]
@@ -534,10 +582,17 @@ def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
         note = "개별증빙에 이 줄(이름 · 학번 · 사번)의 서류가 없어 공통증빙만 다시 올림" if plan.person and not mine else ""
         rows.append(RowPlan(k, label, info.ptcl, files, note, others))
     notes = []
-    if unmatched:
-        base = plan.person_base or plan.folder
-        names = ", ".join(os.path.relpath(f, base) for f in unmatched[:8]) + (" …" if len(unmatched) > 8 else "")
-        notes.append(f"어느 줄의 것인지 모르는 개별증빙 {len(unmatched)}개는 붙이지 않았습니다(파일 이름에 그 사람의 이름이나 학번 · 사번을 넣으세요)"
+    base = plan.person_base or plan.folder
+    courseless = [f for f in unmatched if f in why]
+    nobody = [f for f in unmatched if f not in why]
+    if courseless:
+        # 교과목 줄이 여럿인 사람(TA)의 교과목 증빙인데 어느 교과목인지 모름 — 아무 줄에나 붙이면 다른 과목 줄에 들어간다(담당자 2026-12-14)
+        names = ", ".join(f"{os.path.relpath(f, base)} ({why[f]})" for f in courseless[:8]) + (" …" if len(courseless) > 8 else "")
+        notes.append(f"교과목 줄이 여럿인 사람의 개별증빙 {len(courseless)}개는 어느 교과목 줄의 것인지 몰라 붙이지 않았습니다"
+                     "(파일 이름의 교과목을 ERP 적요의 교과목과 같게 고치세요)" + FILES_MARK + names)
+    if nobody:
+        names = ", ".join(os.path.relpath(f, base) for f in nobody[:8]) + (" …" if len(nobody) > 8 else "")
+        notes.append(f"어느 줄의 것인지 모르는 개별증빙 {len(nobody)}개는 붙이지 않았습니다(파일 이름에 그 사람의 이름이나 학번 · 사번을 넣으세요)"
                      + FILES_MARK + names)
     common_only = [r for r in rows if r.files and r.note.startswith("개별증빙에")]
     if common_only:
@@ -546,7 +601,7 @@ def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
     left = [r for r in rows if not r.files and r.note.startswith("공통증빙도")]
     if left:
         notes.append(f"공통증빙도 개별증빙도 없는 줄 {len(left)}개는 첨부를 지우지 않고 그대로 두었습니다")
-    return replace(plan, rows=rows, unmatched=list(unmatched)), notes
+    return replace(plan, rows=rows, unmatched=list(unmatched), unmatched_why=dict(why)), notes
 
 
 # ── 결과 ───────────────────────────────────────────────────────────────
@@ -781,12 +836,19 @@ def _go_without(plan: Plan, ask: Ask, log: Callable[[str], None]) -> bool:
     """어느 줄에도 붙지 않는 개별증빙이 있으면 지우기 전에 묻는다 — 이어 가면 그 사람 줄의 옛 첨부가 지워지고 이 파일 없이 올라간다
     (담당자 2026-12-11: 이름이 둘 든 출장신청서가 붙지 않은 채 옛 첨부가 지워졌다). 파일 이름(사람 이름이 든)은 노란 띠에만, 기록에는 수만."""
     base = plan.person_base or plan.folder
-    names = "\n".join("  · " + os.path.relpath(f, base) for f in plan.unmatched[:10]) + ("\n  …" if len(plan.unmatched) > 10 else "")
-    log(f"개별증빙 {len(plan.unmatched)}개가 어느 줄의 것인지 몰라 묻습니다 — 아직 ERP 에서 아무것도 바꾸지 않았습니다")
-    return bool(ask(f"개별증빙 {len(plan.unmatched)}개가 어느 청구내역 줄의 것인지 모릅니다 — 파일 이름에 청구내역 소득자의 이름 · 학번 · 사번이 없거나, "
-                    f"두 사람이 들어 있습니다:\n{names}\n\n아직 ERP 에서 아무것도 바꾸지 않았습니다. 이어 가면 줄마다 옛 첨부를 지우고 "
-                    "이 파일 없이 올립니다.\n[멈추기] 뒤 파일 이름 맨 앞에 그 사람의 이름(또는 학번 · 사번)을 두고 다시 하거나, "
-                    "이 파일 없이 올리려면 [계속]."))
+    why = plan.unmatched_why or {}
+    names = "\n".join("  · " + os.path.relpath(f, base) + (f" — {why[f]}" if f in why else "") for f in plan.unmatched[:10]) \
+        + ("\n  …" if len(plan.unmatched) > 10 else "")
+    courseless = sum(1 for f in plan.unmatched if f in why)
+    log(f"개별증빙 {len(plan.unmatched)}개가 어느 줄의 것인지 몰라 묻습니다(그중 교과목을 몰라서 {courseless}개) — 아직 ERP 에서 아무것도 바꾸지 않았습니다")
+    cause = ("파일 이름에 청구내역 소득자의 이름 · 학번 · 사번이 없거나, 두 사람이 들어 있거나, 교과목 줄이 여럿인 사람(TA)의 증빙인데 "
+             "파일의 교과목이 ERP 적요의 교과목과 다릅니다" if courseless else
+             "파일 이름에 청구내역 소득자의 이름 · 학번 · 사번이 없거나, 두 사람이 들어 있습니다")
+    fix = ("파일 이름 맨 앞에 그 사람의 이름(또는 학번 · 사번)을 두거나 교과목을 ERP 적요와 같게 고치고" if courseless else
+           "파일 이름 맨 앞에 그 사람의 이름(또는 학번 · 사번)을 두고")
+    return bool(ask(f"개별증빙 {len(plan.unmatched)}개가 어느 청구내역 줄의 것인지 모릅니다 — {cause}:\n{names}\n\n"
+                    "아직 ERP 에서 아무것도 바꾸지 않았습니다. 이어 가면 줄마다 옛 첨부를 지우고 이 파일 없이 올립니다.\n"
+                    f"[멈추기] 뒤 {fix} 다시 하거나, 이 파일 없이 올리려면 [계속]."))
 
 
 def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = None, wait: Callable[[float], None] = time.sleep,
@@ -831,7 +893,9 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
         if plan.unmatched and any(rp.files for rp in plan.rows) and not _go_without(plan, ask, log):
             report.stopped = True
             report.blocked = (f"멈춤 — 개별증빙 {len(plan.unmatched)}개가 어느 줄의 것인지 몰라 ERP 에서 아무것도 바꾸지 않았습니다. "
-                              "파일 이름 맨 앞에 그 사람의 이름(또는 학번 · 사번)을 두고 다시 하세요")
+                              "파일 이름 맨 앞에 그 사람의 이름(또는 학번 · 사번)을 두고"
+                              + (" · TA 교과목 증빙이면 파일의 교과목을 ERP 적요의 교과목과 같게 고치고" if plan.unmatched_why else "")
+                              + " 다시 하세요")
             for res in report.results:
                 if res.status == "planned":
                     res.status = "waiting"
