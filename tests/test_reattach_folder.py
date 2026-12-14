@@ -537,6 +537,28 @@ def test_claim_page_reattach_card(tmp_path, monkeypatch):
         page._on_reattach_done(done)
         assert not page._erp_running and not page.reattach_panel.target.isReadOnly()
         assert any("모르는 개별증빙" in str(n) for n in shown[-1]["notes"]) and page._status == ["saved"]
+        # 실패한 줄 · 이미 올린 줄(2026-12-14) — 결과 창 머리 · 상태 줄에 수, 다시 누르면 실패한 줄만이라는 안내.
+        # [올린 줄도 다시 올리기] 는 계획에 실리고, 한 번 하고 나면 저절로 꺼진다
+        assert not page.reattach_panel.redo_all()
+        page.reattach_panel.set_redo(True)
+        page._fill()
+        assert started[-1][0].redo is True and not page.reattach_panel.redo_box.isEnabled()
+        mixed = reattach.ReattachReport(dry_run=False, plan=started[-1][0], req_cnt="223")
+        mixed.results = [reattach.RowResult(0, "홍길동", status="done", note="이미 올림(12-14 15:00) — 폴더 파일이 그대로라 건너뜀"),
+                         reattach.RowResult(1, "김철수", status="failed", note="[저장]: Database 오류 (3번 해 봄)"),
+                         reattach.RowResult(2, "이은지", status="saved")]
+        page._on_reattach_done(mixed)
+        assert "이미 올림 1" in shown[-1]["heading"] and "실패 1" in shown[-1]["heading"] and "멈춤" not in shown[-1]["heading"]
+        assert reattach.RERUN_NOTE in shown[-1]["notes"] and page._status == ["problem"]
+        assert page.state_pill.text() == "일부 실패" and "실패한 줄만" in page._guide
+        assert [r.status for r in shown[-1]["rows"]][:2] == ["이미 올림", "실패"]
+        assert not page.reattach_panel.redo_all() and page.reattach_panel.redo_box.isEnabled()
+        # 모두 이미 올린 줄이면 '한 줄도 안 됨' 이 아니다
+        page._fill()
+        all_done = reattach.ReattachReport(dry_run=False, plan=started[-1][0])
+        all_done.results = [reattach.RowResult(0, "홍길동", status="done")]
+        page._on_reattach_done(all_done)
+        assert page.state_pill.text() == "첨부 다시 올림" and "이미 올린 1줄" in page._guide and page._status == ["saved"]
         # [다시 읽기] 는 적은 청구서를 그대로 둔다
         (folder / "개별증빙" / "이은지_신청서.pdf").write_bytes(b"%PDF")
         page._reload_reattach()

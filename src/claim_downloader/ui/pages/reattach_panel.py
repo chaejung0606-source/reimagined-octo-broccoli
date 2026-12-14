@@ -12,6 +12,7 @@ import os
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
@@ -89,6 +90,12 @@ class ReattachPanel(QWidget):
         foot.setSpacing(8)
         self.files_note = muted_label("")
         foot.addWidget(self.files_note, 1)
+        # 다시 누르면 이미 올린 줄(폴더 파일이 그대로)은 건너뛴다(reattach.load_done, 담당자 2026-12-14 "처음부터 다시해야하고") —
+        # 그래도 모두 다시 올려야 할 때만 켠다. 한 번 하고 나면 저절로 꺼진다(claim._on_reattach_done)
+        self.redo_box = QCheckBox("올린 줄도 다시 올리기")
+        self.redo_box.setToolTip("보통은 끄세요 — 다시 누르면 앞에서 올린 줄(폴더 파일이 그대로)은 건너뛰고 실패한 줄 · 남은 줄만 합니다.\n"
+                                 "켜면 모든 줄의 첨부를 처음부터 다시 지우고 올립니다(한 번 하고 나면 꺼집니다).")
+        foot.addWidget(self.redo_box, 0)
         self.reload_button = QPushButton("다시 읽기")
         self.reload_button.setToolTip("폴더의 공통증빙 · 개별증빙을 다시 읽습니다 — 적어 둔 ERP 청구서는 그대로")
         self.reload_button.clicked.connect(self.reload_requested.emit)
@@ -145,7 +152,7 @@ class ReattachPanel(QWidget):
         rows = min(max(self.table.rowCount(), 1), 4)
         parts.append(self.table.horizontalHeader().sizeHint().height() + rows * self.table.verticalHeader().defaultSectionSize()
                      + 2 * self.table.frameWidth())
-        parts.append(max(self.reload_button.sizeHint().height(), self.files_note.heightForWidth(width)))
+        parts.append(max(self.reload_button.sizeHint().height(), self.redo_box.sizeHint().height(), self.files_note.heightForWidth(width)))
         margins = layout.contentsMargins()
         return sum(max(p, 0) for p in parts) + layout.spacing() * (len(parts) - 1) + margins.top() + margins.bottom()
 
@@ -159,6 +166,13 @@ class ReattachPanel(QWidget):
     def set_locked(self, locked: bool) -> None:
         self.target.setReadOnly(locked)
         self.reload_button.setEnabled(not locked)
+        self.redo_box.setEnabled(not locked)
+
+    def redo_all(self) -> bool:
+        return self.redo_box.isChecked()
+
+    def set_redo(self, on: bool) -> None:
+        self.redo_box.setChecked(on)
 
     def _show_target_note(self) -> None:
         fs = self.folder_set

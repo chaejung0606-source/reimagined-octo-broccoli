@@ -9,8 +9,13 @@
 적요 · 청구액이 들어오면 ② 보이는 #fileList 의 보기를 모두 골라 그 옆 '삭제' → 목록이 빌 때까지 ③ attach.upload(폴더 파일) ④ [저장](form.save_draft)
 ⑤ 청구내역 줄 수 · 결의번호가 그대로인지(늘었으면 고친 것이 아니라 새 줄 — 멈추고 사람이 지운다).
 
-**① 줄 다시 열기와 ② '삭제' 는 실측 전이다**(2026-10-23 — 담당자에게 네 장면의 [화면 구조 저장] 을 부탁해 두었다). 그래서 둘 다 화면이 기대대로
-바뀌지 않으면 노란 띠로 사람에게 넘긴다(그 줄을 열거나 지운 뒤 [계속]) — 실측이 오면 JS 를 고친다. 값 넣기(form.fill) · 파일 넣기(set_input_files)는
+**한 줄이 안 되면 그 줄만 다시 해 보고, 그래도 안 되면 그 줄만 '실패' 로 두고 다음 줄로 간다**(담당자 2026-12-14: 26줄 중 셋째 줄에서 멈춰
+"간단한 파일 올리기 하는데 계속 멈췄다가 다시 했다가" · "사이트에서 오류가 뜰수도 있는거고" · "내가 잘못해서 오류가 뜬게 아니라면 다시 시도해보면되지" ·
+"처음부터 다시해야하고"). 줄마다 ROW_ATTEMPTS 번까지 — 다시 할 때는 줄을 새로 열어(ERP 가 저장된 값을 다시 넣는다) 처음부터, [저장] 이 Database 오류로
+거절되면 파일 이름을 더 줄여(attach.limits_for). 노란 띠로 묻고 기다리지 않는다(전에는 줄 다시 열기 · '삭제' · 첨부 · 청구액마다 물었다).
+멈추는 것은 멈추기 · 청구내역 줄 수나 결의번호가 바뀜(새 줄로 저장 — 다른 청구서) · 작성 화면이 사라짐 · FAIL_STREAK 줄이 잇달아 실패(ERP 쪽 문제)뿐.
+**저장한 줄은 기억한다**(_첨부다시올림기록.json — 결의번호 · 적요 · 이름과 파일 서명의 해시만, 사람 이름은 남기지 않는다): 다시 누르면 폴더 파일이
+그대로인 줄은 '이미 올림' 으로 건너뛰고 실패한 줄 · 남은 줄만 한다. 모두 다시 올리려면 패널의 [올린 줄도 다시 올리기](Plan.redo). 값 넣기(form.fill) · 파일 넣기(set_input_files)는
 여기 없다 — 첨부는 attach.py, [저장] 은 form.py 가 한다. 누르는 것: 청구내역 줄의 ○(OPEN_ROW_JS) · 첨부문서 목록 옆 '삭제'(CLICK_FILE_DELETE_JS —
 #fileList 와 같은 칸 안의 글자 '삭제' 하나, 청구내역 줄의 '[삭제]'(btn_del_N) · 결의서 목록의 [삭제](btnDelete) 가 아니다) · 그리고 attach 의 '첨부' ·
 [업로드], form 의 [저장]. [신청] · 줄 [삭제] · 전체 체크는 없다(tests/test_safety.py).
@@ -25,17 +30,20 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
+from .. import settings
 from . import attach, kinds
-from .form import PICK_EL_JS, PROBE_JS, read_state, save_draft
+from .form import DB_ERROR, PICK_EL_JS, PROBE_JS, read_state, save_draft
 from .payee import wait_until
 from ..share_log import _DOC_WORD as DOC_WORD
-from .scholarship import _LEAD_SKIP, MAX_ASKS, Ask, _read_sheet
+from .scholarship import _LEAD_SKIP, Ask, _read_sheet
 
 STATE_WORDS = ("임시저장", "보완")      # 결의서내역 진행구분 — 이 상태의 청구서만(담당자 2026-10-23: "임시저장이거나 보완요청이 온 상태")
 # 넣기 전 중복 확인 띠(session._duplicate_check)의 셋째 단추 글 — 물음에 이 글이 들어 있으면 일반청구 화면이 그 단추를 보인다(ui/pages/claim.py)
@@ -45,6 +53,12 @@ DELETE_TEXT = "삭제"                   # 첨부문서 목록(#fileList) 옆의
 FILE_LIST_ID = "fileList"
 PREFIX_MIN = 20                        # 입력 칸의 적요가 청구내역 줄 글자(잘렸을 수 있음)와 같은지 볼 앞 글자 수 — sheet_check.PREFIX_MIN 과 같다
 ROW_TRIES = 32                         # 줄을 열고 입력 칸이 채워지기까지 기다리는 횟수(0.25초씩 — 8초)
+ROW_ATTEMPTS = 3                       # 한 줄을 해 보는 횟수 — ERP 가 [저장] 을 거절하거나 단계가 안 되면 줄을 새로 열어 다시
+RETRY_WAIT = 2.0                       # 다시 하기 전 쉬는 초(두 번째는 두 배) — ERP 쪽 일시 오류가 풀릴 틈
+FAIL_STREAK = 4                        # 이만큼 줄이 잇달아(줄마다 ROW_ATTEMPTS 번 해 보고도) 안 되면 멈춘다 — 로그인 풀림 · 서버 오류처럼 줄 탓이 아닌 것
+STOP_NOTE = "멈춤 요청"
+DONE_NAME = "_첨부다시올림기록.json"    # 저장한 줄의 기억 — 다시 누르면 그 줄은 건너뛴다(해시만, 사람 이름 없음)
+DONE_KEEP = 4000                       # 기억하는 줄 수(오래된 것부터 버림)
 
 # 청구내역의 저장된 줄(글자가 있는 줄 — SHEET_ROWS_JS 와 같은 규칙) 중 n 번째의 ○ 를 누른다. 읽기만 하는 SHEET_ROWS_JS 와 줄 번호가 맞아야 한다.
 OPEN_ROW_JS = """(n) => {
@@ -144,6 +158,7 @@ class Plan:
     unmatched_why: dict = field(default_factory=dict)      # FOLDER: 그중 교과목을 몰라 붙이지 않은 파일 → 까닭(노란 띠 · 결과 창에만 — 이름이 든다)
     known_courses: list[str] = field(default_factory=list) # FOLDER: 폴더의 명단 엑셀에 적힌 교과목 — 교과목 증빙인지 가리는 데
     notes: list[str] = field(default_factory=list)         # 넣기를 막지 않는 확인할 것(미리 보기 · 확인 창)
+    redo: bool = False         # 이미 올린 줄(같은 파일)도 다시 올린다 — 보통은 건너뛴다(load_done)
 
     @property
     def name(self) -> str:
@@ -609,7 +624,7 @@ def folder_rows(plan: Plan, infos: list[RowInfo]) -> tuple[Plan, list[str]]:
 class RowResult:
     index: int
     label: str
-    status: str = "planned"            # planned · saved · skipped · failed · stopped · waiting
+    status: str = "planned"            # planned · saved · done(이미 올림) · skipped · failed · stopped · waiting
     note: str = ""
     sheet_row: int = -1                # 청구내역 줄 번호(0부터)
     removed: int = 0
@@ -620,7 +635,7 @@ class RowResult:
 
     @property
     def label_text(self) -> str:
-        return {"planned": "할 것", "saved": "저장", "skipped": "건너뜀", "failed": "실패", "stopped": "멈춤",
+        return {"planned": "할 것", "saved": "저장", "done": "이미 올림", "skipped": "건너뜀", "failed": "실패", "stopped": "멈춤",
                 "waiting": "대기", "erp": "넣는 중"}.get(self.status, self.status)
 
 
@@ -640,6 +655,15 @@ class ReattachReport:
     def saved(self) -> int:
         return sum(1 for r in self.results if r.status == "saved")
 
+    @property
+    def already(self) -> int:
+        """전에 올려 이번에는 건너뛴 줄(폴더 파일이 그대로)."""
+        return sum(1 for r in self.results if r.status == "done")
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for r in self.results if r.status == "failed")
+
     def review_items(self) -> list[str]:
         return [f"{r.label}: {item}" for r in self.results for item in r.review]
 
@@ -649,6 +673,7 @@ class ReattachReport:
             out = [f"첨부만 다시 올리기 — 미리 보기 (ERP 에 넣지 않음): {name}"]
         else:
             out = [f"첨부만 다시 올리기 결과: {name} — 저장 {self.saved}/{len(self.results)}줄"
+                   + (f" · 이미 올림 {self.already}줄" if self.already else "") + (f" · 실패 {self.failed}줄" if self.failed else "")
                    + (f" · 결의번호 {self.req_cnt}" if self.req_cnt else "") + (f" ({self.state})" if self.state else "")
                    + (" · 멈춤" if self.stopped else "")]
         if self.blocked:
@@ -663,9 +688,80 @@ class ReattachReport:
             out.extend("  · " + item for item in review)
         for note in self.notes:
             out.append("확인: " + note)
+        if not self.dry_run and (self.failed or self.stopped):
+            out.append(RERUN_NOTE)
         if not self.dry_run:
             out.append("ERP 에서 청구내역의 첨부를 검토하고 [신청] 은 직접 누르세요 — 앱은 누르지 않습니다")
         return out
+
+
+RERUN_NOTE = ("[첨부만 다시 올리기] 를 다시 누르면 이미 올린 줄(폴더 파일이 그대로)은 건너뛰고 실패한 줄 · 남은 줄만 합니다 — "
+              "처음부터 다시 할 것 없습니다")
+
+
+# ── 저장한 줄의 기억 — 다시 누르면 건너뛴다 ────────────────────────────
+def _digest(*parts) -> str:
+    return hashlib.sha1("\x1f".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _done_path():
+    return settings.data_dir() / DONE_NAME
+
+
+def _done_all() -> dict:
+    try:
+        data = json.loads(_done_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _folder_key(folder) -> str:
+    return _digest(os.path.normcase(os.path.abspath(str(folder or ""))))
+
+
+def row_key(req_cnt: str, rp: RowPlan) -> str:
+    """청구서(결의번호) · 줄(적요 · 이름)마다 하나 — 적요 · 이름에 사람 이름이 들어 해시로만 둔다."""
+    return _digest(_squash(req_cnt), _squash(rp.summary), _squash(rp.label))
+
+
+def files_sig(files) -> str:
+    """올릴 파일들(차례 · 이름 · 크기 · 고친 때) — 폴더 파일을 바꾸면 달라져 그 줄을 다시 올린다."""
+    parts = []
+    for path in files:
+        try:
+            st = os.stat(path)
+            parts.append(f"{os.path.basename(path)}|{st.st_size}|{int(st.st_mtime)}")
+        except OSError:
+            parts.append(f"{os.path.basename(path)}|?")
+    return _digest(*parts)
+
+
+def load_done(folder) -> dict:
+    """이 폴더에서 저장한 줄 {row_key: {sig, when}}."""
+    entry = _done_all().get(_folder_key(folder))
+    return entry if isinstance(entry, dict) else {}
+
+
+def remember_done(folder, key: str, sig: str) -> None:
+    data = _done_all()
+    entry = data.get(_folder_key(folder))
+    entry = entry if isinstance(entry, dict) else {}
+    entry[key] = {"sig": sig, "when": time.strftime("%m-%d %H:%M")}
+    data[_folder_key(folder)] = entry
+    # 오래된 것부터 버린다 — 폴더마다 몇십 줄이라 작다
+    total = sum(len(v) for v in data.values() if isinstance(v, dict))
+    while total > DONE_KEEP and len(data) > 1:
+        oldest = next(k for k in data if k != _folder_key(folder))
+        total -= len(data.pop(oldest) or {})
+    path = _done_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, path)
+    except OSError:
+        pass              # 기억을 못 남겨도 올리기는 된 것 — 다음에 그 줄을 한 번 더 올릴 뿐
 
 
 # ── 실행 ───────────────────────────────────────────────────────────────
@@ -751,80 +847,40 @@ def clear_files(frame, wait: Callable[[float], None], log: Callable[[str], None]
     return False, removed, "첨부문서 목록이 다 비지 않음"
 
 
-def _ask_until(check: Callable[[], tuple[bool, str]], ask: Ask, message_for: Callable[[str], str],
-               wait: Callable[[float], None]) -> tuple[bool, str]:
-    ok, why = check()
-    asks = 0
-    while not ok and asks < MAX_ASKS:
-        asks += 1
-        if not ask(message_for(why)):
-            return False, why + " — 멈춤"
-        wait(0.5)
-        ok, why = check()
-    return ok, why
-
-
-def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sheet_text: str, log, ask: Ask, wait,
-                  messages: list[str]) -> tuple[bool, str]:
+def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sheet_text: str, log, wait,
+                  messages: list[str], squeeze: int = 0) -> tuple[bool, str]:
+    """한 줄을 한 번 — ① 줄 다시 열기 ② 첨부문서 지우기 ③ 올리기 ④ [저장]. 안 되면 (False, 까닭) — 다시 할지는 부르는 쪽(_try_row)이 정한다.
+    사람에게 묻지 않는다(담당자 2026-12-14 "그걸또 멈췄다가"). 청구내역 값은 넣지 않는다."""
     res.sheet_row = sheet_index
-    # ① 줄 다시 열기 — 실측 전: 안 되면 사람이 열고 [계속]
+    res.removed = res.uploaded = 0
+    # ① 줄 다시 열기 — ERP 가 저장된 그 줄의 값 · 첨부를 입력 칸에 넣는다(다시 할 때도 이것으로 앞 시도의 저장 안 된 입력을 버린다)
     ok, why = open_row(frame, sheet_index, rp.summary, sheet_text, wait, log, rp.others)
     if not ok:
-        log("줄 다시 열기 — " + why)
-        ok, why = _ask_until(
-            lambda: row_loaded(frame, rp.summary, sheet_text, rp.others), ask,
-            lambda w: (f"청구내역 {sheet_index + 1}번째 줄({rp.label})을 다시 열지 못했습니다 — {w}. ERP 작성 화면에서 그 줄의 ○ 를 눌러"
-                       "(ERP 의 방법으로) 입력 칸에 그 줄의 적요 · 청구액이 보이게 한 뒤 [계속]. 앱이 하게 고치려면 그 상태에서 "
-                       "[화면 구조 저장] 을 보내 주세요."), wait)
-        if not ok:
-            return False, "줄 다시 열기: " + why
-        res.review.append("줄 다시 열기는 사람이 했음 — [화면 구조 저장] 을 보내 주시면 앱이 합니다")
+        return False, "줄 다시 열기: " + why
     res.detail.append("✓ 청구내역 %d번째 줄 다시 열림" % (sheet_index + 1))
     loaded_amt = _state(frame, ["REQ_AMT"]).get("REQ_AMT", "")
-    # ② 첨부문서 비우기 — 실측 전: 안 되면 사람이 지우고 [계속]
-    before = attach.file_count(frame)
-    if before:
+    # ② 첨부문서 비우기
+    if attach.file_count(frame):
         ok, removed, why = clear_files(frame, wait, log)
         res.removed = removed
         if not ok:
-            log("첨부문서 지우기 — " + why)
-            ok, why = _ask_until(
-                lambda: (attach.file_count(frame) == 0, f"첨부문서가 아직 {attach.file_count(frame)}개"), ask,
-                lambda w: (f"첨부문서를 지우지 못했습니다({why}) — ERP 작성 화면의 첨부문서 목록에서 모두 고르고 '삭제' 를 누른 뒤 [계속]. "
-                           f"({w})"), wait)
-            if not ok:
-                return False, "첨부문서 지우기: " + why
-            res.removed = before
-            res.review.append("첨부문서 지우기는 사람이 했음")
+            return False, "첨부문서 지우기: " + why
         res.detail.append("✓ 첨부문서 %d개 지움" % res.removed)
     else:
         res.detail.append("첨부문서 없음 — 지울 것 없음")
-    # ③ 올리기 — attach.py(한 개씩 넣고 [업로드])
-    up = attach.upload(page, frame, rp.files, log, wait, messages)
+    # ③ 올리기 — attach.py(한 개씩 넣고 [업로드]). 다시 할 때 [저장] 이 Database 오류였으면 이름을 더 줄인다
+    up = attach.upload(page, frame, rp.files, log, wait, messages, **({"squeeze": squeeze} if squeeze else {}))
     res.detail.extend(up.lines())
     if up.renamed:
         res.review.append(up.review())
     if not up.ok:
-        ok, why = _ask_until(
-            lambda: (attach.file_count(frame) >= len(rp.files), f"첨부문서 {attach.file_count(frame)}개(기대 {len(rp.files)}개)"), ask,
-            lambda w: (f"첨부를 올리지 못했습니다({up.note}) — ERP 의 '첨부' 로 이 줄의 파일 {len(rp.files)}개를 직접 올린 뒤 [계속]. ({w})"),
-            wait)
-        if not ok:
-            return False, "첨부 올리기: " + why
-        res.review.append("첨부 올리기는 사람이 했음 — 올린 파일이 맞는지 확인")
-    res.uploaded = up.uploaded if up.ok else attach.file_count(frame)
+        return False, "첨부 올리기: " + (up.note or "올리지 못함")
+    res.uploaded = up.uploaded
     # 담당자 그림(2026-10-23): 첨부문서를 '삭제' 한 뒤 청구액 칸이 비어 보였다. 이 기능은 청구내역 값을 넣지 않으므로(담당자 "청구내역은 입력하지 않고
-    # 첨부문서만") 앱이 채우지 않고, 비어 있으면 사람이 줄의 청구액을 확인해 넣은 뒤 [계속] — 사람이 했으면 '신청 전 확인할 것' 에 남긴다.
-    def amount_back():
-        now = _state(frame, ["REQ_AMT"]).get("REQ_AMT", "")
-        return bool(now.strip("0, ")), "청구액 칸이 비어 있음"
-    if loaded_amt.strip("0, ") and not amount_back()[0]:
-        log("첨부를 다시 올린 뒤 청구액 칸이 비어 있습니다(줄을 열 때는 %s) — 사람에게 묻습니다" % loaded_amt)
-        ok, why = _ask_until(amount_back, ask,
-                             lambda w: (f"첨부를 지우고 다시 올린 뒤 청구액 칸이 비었습니다(줄을 열 때는 {loaded_amt}). ERP 작성 화면의 청구액에 그 값을 넣은 뒤 [계속]. ({w})"), wait)
-        if not ok:
-            return False, "청구액: " + why
-        res.review.append(f"첨부를 지운 뒤 청구액 칸이 비어 사람이 다시 넣었음(줄을 열 때 {loaded_amt}) — 청구액 확인")
+    # 첨부문서만") 앱이 채우지 않는다 — 비었으면 이 시도는 안 된 것으로 보고 줄을 새로 열어 다시 한다
+    now_amt = _state(frame, ["REQ_AMT"]).get("REQ_AMT", "")
+    if loaded_amt.strip("0, ") and not now_amt.strip("0, "):
+        return False, f"첨부를 다시 올린 뒤 청구액 칸이 비어 있음(줄을 열 때는 {loaded_amt})"
     # ④ [저장] — 수정 저장. 앞 줄의 알림이 남아 있으면 이 줄 저장이 끝난 것으로 보이므로 비운다(scholarship 과 같다)
     messages.clear()
     save = save_draft(frame, log, messages, wait)
@@ -832,6 +888,59 @@ def _reattach_row(page, frame, rp: RowPlan, res: RowResult, sheet_index: int, sh
     if not save.ok:
         return False, "[저장]: " + (save.note or " / ".join(save.messages) or "화면이 바뀌지 않음")
     return True, ""
+
+
+def _sheet_changed(frame, count_before: int, first_cnt: str) -> tuple[str, list[str]]:
+    """청구내역 줄 수 · 결의번호가 그대로인지 — 늘었으면 고친 것이 아니라 새 줄로 저장된 것(사람이 지운다, 앱은 줄의 [삭제] 를 누르지 않는다).
+    (바뀐 까닭 — 그대로면 빈 글, 지금 줄들)."""
+    now_cnt, rows_now, _a = _read_sheet(frame)
+    if len(rows_now) != count_before:
+        return ("청구내역 줄이 %d → %d 로 바뀌었습니다 — 고친 것이 아니라 새 줄로 저장된 듯합니다. ERP 에서 늘어난 줄을 지우세요"
+                "(앱은 줄의 [삭제] 를 누르지 않습니다)" % (count_before, len(rows_now))), rows_now
+    if first_cnt and now_cnt and now_cnt != first_cnt:
+        return f"결의번호가 {first_cnt} → {now_cnt} 로 바뀌었습니다 — 다른 청구서에 저장된 듯합니다", rows_now
+    return "", rows_now
+
+
+def _try_row(page, frame, rp: RowPlan, res: RowResult, target: int, sheet_rows: list[str], count_before: int, first_cnt: str,
+             log, wait, messages: list[str], should_stop) -> tuple[bool, str, bool, list[str]]:
+    """한 줄을 ROW_ATTEMPTS 번까지 — (됐는지, 까닭, 여기서 멈춰야 하는지, 지금 청구내역 줄).
+    다시 할 때는 남은 파일등록 창을 닫고 잠시 쉰 뒤 줄을 새로 연다. [저장] 이 Database 오류면 파일 이름을 한 단계 더 줄인다(attach.limits_for).
+    멈춰야 하는 것: 멈추기 · 작성 화면이 사라짐 · 줄 수 · 결의번호가 바뀜 — 계속하면 다른 줄 · 다른 청구서를 건드릴 수 있다."""
+    why, first_why, squeeze = "", "", 0
+    base_review = list(res.review)
+    for attempt in range(1, ROW_ATTEMPTS + 1):
+        if attempt > 1:
+            if should_stop():
+                return False, STOP_NOTE, True, sheet_rows
+            res.review[:] = base_review          # 앞 시도의 확인할 것(줄인 이름 등)은 버리고 이번 시도의 것만
+            res.detail.append(f"— 다시 해 봄 ({attempt}/{ROW_ATTEMPTS}번째)")
+            attach.close_popup(page, log)
+            wait(RETRY_WAIT * (attempt - 1))
+        if not wait_until(lambda: frame.evaluate(PROBE_JS) is True, wait, tries=40):
+            return False, "작성 화면이 다시 뜨지 않음 — ERP 화면이 바뀐 듯합니다(로그인 풀림 등)", True, sheet_rows
+        if attempt > 1:
+            # 앞 시도의 [저장] 이 거절됐어도 새 줄이 생겼거나 다른 청구서가 됐으면 다시 하지 않는다
+            changed, rows_now = _sheet_changed(frame, count_before, first_cnt)
+            if changed:
+                return False, changed, True, sheet_rows
+            sheet_rows = rows_now
+        ok, why = _reattach_row(page, frame, rp, res, target, sheet_rows[target], log, wait, messages, squeeze)
+        if ok:
+            wait_until(lambda: frame.evaluate(PROBE_JS) is True, wait, tries=40)
+            changed, rows_now = _sheet_changed(frame, count_before, first_cnt)
+            if changed:
+                return False, changed, True, sheet_rows
+            if attempt > 1:
+                res.review.append(f"{attempt}번째 시도에서 저장됨 — 앞 시도: {first_why}")
+            return True, "", False, rows_now
+        if attempt == 1:
+            first_why = why
+        last = attempt == ROW_ATTEMPTS
+        log("  %s — %d번째 시도 안 됨: %s%s" % (rp.label, attempt, why, "" if last else " — 줄을 새로 열어 다시 합니다"))
+        if DB_ERROR.search(why):
+            squeeze += 1
+    return False, f"{why} ({ROW_ATTEMPTS}번 해 봄)", False, sheet_rows
 
 
 def _go_without(plan: Plan, ask: Ask, log: Callable[[str], None]) -> bool:
@@ -857,7 +966,8 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
         messages: list[str] | None = None, should_stop: Callable[[], bool] = lambda: False, on_row=None,
         dry_run: bool = True, req_cnt: str = "", state: str = "") -> ReattachReport:
     """계획의 줄마다 첨부를 지우고 다시 올려 [저장]. page · frame 은 그 청구서의 작성 화면(navigate.open_saved_sheet). dry_run 이면 계획만.
-    on_row(index, status, note) 는 줄마다 화면에. 사람에게 묻는 단계는 ask — False 면 [멈추기](남은 줄은 손대지 않는다)."""
+    on_row(index, status, note) 는 줄마다 화면에. 한 줄이 안 되면 다시 해 보고(_try_row) 그래도 안 되면 그 줄만 '실패' 로 두고 다음 줄로.
+    ask 는 시작 전 한 번 — 어느 줄에도 붙지 않는 개별증빙이 있을 때(_go_without, 아직 아무것도 바꾸지 않았을 때). False 면 [멈추기]."""
     ask = ask or (lambda _m: False)
     on_row = on_row or (lambda _i, _s, _n: None)
     messages = messages if messages is not None else []
@@ -908,9 +1018,12 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
         hits = match_rows(plan, sheet_rows)
     log("청구내역 %d줄 — 계획 %d줄 중 맞춘 것 %d줄" % (len(sheet_rows), len(plan.rows), sum(1 for k in hits if hits[k])))
     count_before = len(sheet_rows)
+    cnt = req_cnt or first_cnt
+    done = {} if plan.redo else load_done(plan.folder)
+    streak = 0
     for k, (rp, res) in enumerate(zip(plan.rows, report.results)):
         if should_stop():
-            res.status, res.note = "stopped", "멈춤 요청"
+            res.status, res.note = "stopped", STOP_NOTE
             report.stopped = True
             on_row(rp.index, "stopped", res.note)
             break
@@ -925,40 +1038,47 @@ def run(page, frame, plan: Plan, log: Callable[[str], None], ask: Ask | None = N
             on_row(rp.index, "skipped", res.note)
             log("%s — %s" % (rp.label, res.note))
             continue
+        key, sig = row_key(cnt, rp), files_sig(rp.files)
+        before = done.get(key) if isinstance(done.get(key), dict) else None
+        if before and before.get("sig") == sig:
+            # 앞에서 이 줄을 이 파일들로 저장했다 — 다시 누를 때 처음부터 하지 않게(담당자 2026-12-14 "처음부터 다시해야하고")
+            res.status, res.note = "done", f"이미 올림({before.get('when', '')}) — 폴더 파일이 그대로라 건너뜀"
+            res.sheet_row = targets[0]
+            on_row(rp.index, "done", res.note)
+            log("%s — 이미 올린 줄이라 건너뜁니다(%s · 폴더 파일 그대로)" % (rp.label, before.get("when", "")))
+            continue
         if len(targets) > 1:
             res.note = "청구내역에 같은 적요 줄이 %d개 — 모두에 붙임" % len(targets)
         on_row(rp.index, "erp", "")
         log("── %s (청구내역 %s번째 줄 · 파일 %d개)" % (rp.label, " · ".join(str(t + 1) for t in targets), len(rp.files)))
-        ok, why = True, ""
+        ok, why, halt = True, "", False
         for target in targets:
-            if not wait_until(lambda: frame.evaluate(PROBE_JS) is True, wait, tries=40):
-                ok, why = False, "작성 화면이 다시 뜨지 않음"
-                break
-            ok, why = _reattach_row(page, frame, rp, res, target, sheet_rows[target], log, ask, wait, messages)
+            ok, why, halt, sheet_rows = _try_row(page, frame, rp, res, target, sheet_rows, count_before, first_cnt, log, wait, messages,
+                                                 should_stop)
             if not ok:
                 break
-            # ⑤ 줄 수 · 결의번호가 그대로인지 — 늘었으면 고친 것이 아니라 새 줄로 저장된 것(사람이 지운다, 앱은 줄의 [삭제] 를 누르지 않는다)
-            wait_until(lambda: frame.evaluate(PROBE_JS) is True, wait, tries=40)
-            now_cnt, rows_after, _a = _read_sheet(frame)
-            if len(rows_after) != count_before or (first_cnt and now_cnt and now_cnt != first_cnt):
-                ok = False
-                why = ("청구내역 줄이 %d → %d 로 바뀌었습니다 — 고친 것이 아니라 새 줄로 저장된 듯합니다. ERP 에서 늘어난 줄을 지우세요"
-                       "(앱은 줄의 [삭제] 를 누르지 않습니다)" % (count_before, len(rows_after)) if len(rows_after) != count_before else
-                       f"결의번호가 {first_cnt} → {now_cnt} 로 바뀌었습니다 — 다른 청구서에 저장된 듯합니다")
-                res.status, res.note = "failed", why
-                break
-            sheet_rows = rows_after
         if ok:
             res.status = "saved"
+            streak = 0
+            remember_done(plan.folder, key, sig)
             on_row(rp.index, "saved", res.note)
             log("✓ %s — 지움 %d · 올림 %d · [저장]" % (rp.label, res.removed, res.uploaded))
             continue
-        res.status = "stopped" if why.endswith("멈춤") else "failed"
+        res.status = "stopped" if why == STOP_NOTE else "failed"
         res.note = why
         on_row(rp.index, res.status, why)
         log("✗ %s — %s" % (rp.label, why))
-        report.stopped = True
-        break
+        if halt:
+            report.stopped = True
+            break
+        streak += 1
+        if streak >= FAIL_STREAK:
+            report.stopped = True
+            report.notes.append(f"줄 {streak}개가 잇달아 안 돼 멈췄습니다 — 줄 탓이 아니라 ERP 쪽 문제(로그인 풀림 · 서버 오류)로 보입니다. "
+                                "ERP 화면을 확인하고 잠시 뒤 다시 누르면 올린 줄은 건너뛰고 남은 줄만 합니다")
+            log("줄 %d개가 잇달아 안 돼 멈춥니다 — ERP 쪽 문제로 보입니다" % streak)
+            break
+        log("  이 줄은 '실패' 로 두고 다음 줄로 갑니다 — 다시 누르면 이 줄만 다시 합니다")
     for res in report.results:                       # 멈춘 뒤의 줄 — 손대지 않았다
         if res.status == "planned":
             res.status = "waiting"

@@ -30,6 +30,7 @@ _공무확인증관리대장.json
 _구글시트연동.json
 _공무확인증잔량기록.json
 _증빙현황.json
+_첨부다시올림기록.json
 config.json
 
 __pycache__/

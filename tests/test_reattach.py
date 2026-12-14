@@ -2,7 +2,8 @@
 
 실제 ERP 없이 돈다. 작성 화면은 evaluate 가 JS 상수를 알아보고 반응하는 가짜 프레임 — 청구내역 줄(○)을 누르면 입력 칸에 그 줄의 값과 첨부
 목록이 들어오고, 보기를 모두 골라 '삭제' 하면 목록이 비고, [저장] 은 줄을 고친다(adds_row 면 ERP 가 새 줄로 저장하는 경우).
-줄 다시 열기 · '삭제' 는 실측 전이라 안 되는 경우마다 사람에게 묻는 길도 본다.
+한 줄이 안 되면 묻지 않고 그 줄을 다시 해 보고(ROW_ATTEMPTS), 그래도 안 되면 그 줄만 '실패' 로 두고 다음 줄로 가는 것(담당자 2026-12-14),
+다시 누르면 이미 올린 줄은 건너뛰는 것도 본다.
 """
 from __future__ import annotations
 
@@ -18,12 +19,17 @@ from test_scholarship import make_ga  # noqa: F401 — 가짜 명단
 class FakeSheet:
     """임시저장된 청구서의 작성 화면 — 청구내역 줄 둘(실측 ⑤ 모양), 줄마다 첨부 목록."""
 
-    def __init__(self, rows=None, files=None, opens=True, deletes=True, saves=True, adds_row=False, multiple=True, req_cnt="336"):
+    def __init__(self, rows=None, files=None, opens=True, deletes=True, saves=True, adds_row=False, multiple=True, req_cnt="336",
+                 open_fails=0, bad_rows=(), save_errors=0, messages=None):
         self.rows = list(rows if rows is not None else ["1 장학금 02_2026년도 7월 (가)형 근로장학금_가나다 300,000",
                                                        "2 장학금 02_2026년도 7월 (가)형 근로장학금_라마바 240,000"])
         self.amounts = ["300,000", "240,000"]
         self.files = {i: list(f) for i, f in enumerate(files if files is not None else [["옛공문.pdf", "옛명단.pdf"], ["옛공문.pdf"]])}
         self.opens, self.deletes, self.saves, self.adds_row, self.multiple = opens, deletes, saves, adds_row, multiple
+        self.open_fails = open_fails            # 처음 N 번은 ○ 를 눌러도 입력 칸이 안 채워짐(ERP 가 늦거나 일시 오류)
+        self.bad_rows = set(bad_rows)           # 이 줄은 몇 번을 눌러도 안 열림
+        self.save_errors = save_errors          # 처음 N 번의 [저장] 은 ERP 가 Database 오류로 거절(2026-12-14 실제 알림)
+        self.messages = messages if messages is not None else []
         self.v = {"REQ_CNT": req_cnt, "APPR_DIV_CD": "40", "REQ_SEQ_NO": "TMP_REQ_1", "MOD_YN": "N",
                   "REQ_PTCL": "", "REQ_AMT": "", "RCV_NM": "", "PROC_TYP_CD": "P10"}
         self.current = -1
@@ -49,7 +55,9 @@ class FakeSheet:
             self.clicks.append(f"○{arg}")
             if arg >= len(self.rows):
                 return {"ok": False, "why": "줄이 %d개뿐" % len(self.rows)}
-            if self.opens:
+            if self.open_fails > 0:
+                self.open_fails -= 1
+            elif self.opens and arg not in self.bad_rows:
                 self.load(arg)
             return {"ok": True, "text": self.rows[arg]}
         if js is reattach.SELECT_ALL_FILES_JS:
@@ -66,7 +74,10 @@ class FakeSheet:
             return {"ok": True}
         if js is form.CLICK_SAVE_JS:
             self.clicks.append("저장:" + arg)
-            if self.saves:
+            if self.save_errors > 0:
+                self.save_errors -= 1
+                self.messages.append("Database 를 처리하던중 정의되지 않은 오류가 발생하였습니다.")
+            elif self.saves:
                 self.saved.append((self.current, list(self.list)))
                 if self.adds_row:
                     self.rows.append("%d 장학금 %s %s" % (len(self.rows) + 1, self.v["REQ_PTCL"], self.v["REQ_AMT"]))
@@ -100,9 +111,11 @@ def job(tmp_path):
     return j
 
 
-def _upload_fake(frame, calls):
-    def upload(page, fr, files, log, wait=None, messages=None):
+def _upload_fake(frame, calls, squeezes=None):
+    def upload(page, fr, files, log, wait=None, messages=None, squeeze=0):
         calls.append([os.path.basename(f) for f in files])
+        if squeezes is not None:
+            squeezes.append(squeeze)
         fr.list = fr.list + [os.path.basename(f) for f in files]
         return attach.AttachReport(ok=True, files=list(files), uploaded=len(files))
     return upload
@@ -168,52 +181,139 @@ def test_single_select_list_is_emptied_one_by_one(job, monkeypatch):
     assert report.saved == 2 and frame.clicks.count("삭제") == 3 and report.results[0].removed == 2
 
 
-def test_row_open_failure_asks_person_then_continues(job, monkeypatch):
-    """줄 다시 열기는 실측 전 — ○ 를 눌러도 입력 칸이 안 채워지면 사람에게 묻고, 사람이 열면 이어 간다. [멈추기] 면 남은 줄은 그대로."""
-    frame = FakeSheet(opens=False)
+def _no_ask(message):
+    raise AssertionError("넣는 중에는 묻지 않는다: " + message[:60])
+
+
+def test_row_that_opens_late_is_retried_and_saved(job, monkeypatch):
+    """○ 를 눌러도 입력 칸이 안 채워지면(ERP 가 늦음) 묻지 않고 줄을 새로 열어 다시 — 두 번째에 열리면 저장하고 다음 줄로."""
+    frame = FakeSheet(open_fails=1)
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
-    asked: list[str] = []
-
-    def ask(message):
-        asked.append(message)
-        frame.load(len(asked) - 1)          # 사람이 그 줄을 연다
-        return True
-    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=ask, wait=lambda s: None, dry_run=False)
-    assert report.saved == 2 and len(asked) == 2 and "다시 열지 못했습니다" in asked[0] and "화면 구조 저장" in asked[0]
-    assert all("줄 다시 열기는 사람이 했음" in item for item in report.review_items()) and len(report.review_items()) == 2
-
-    frame = FakeSheet(opens=False)
-    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=lambda m: False, wait=lambda s: None, dry_run=False)
-    assert [r.status for r in report.results] == ["stopped", "waiting"] and report.stopped and "줄 다시 열기" in report.results[0].note
-    assert "삭제" not in frame.clicks and not frame.saved
+    logs: list[str] = []
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), logs.append, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in report.results] == ["saved", "saved"] and not report.stopped and report.failed == 0
+    assert frame.clicks[:2] == ["○0", "○0"] and frame.clicks.count("저장:저장") == 2
+    assert any("2번째 시도에서 저장됨" in item for item in report.results[0].review)
+    assert any("1번째 시도 안 됨" in line and "다시 합니다" in line for line in logs)
 
 
-def test_delete_failure_asks_person(job, monkeypatch):
+def test_row_that_keeps_failing_is_failed_and_the_next_rows_go_on(job, monkeypatch):
+    """한 줄이 ROW_ATTEMPTS 번 해 봐도 안 되면 그 줄만 '실패' — 멈추지 않고 다음 줄을 한다(담당자 2026-12-14 "그걸또 멈췄다가 처음부터 다시해야하고")."""
+    frame = FakeSheet(bad_rows={0})
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in report.results] == ["failed", "saved"] and not report.stopped
+    assert frame.clicks.count("○0") == reattach.ROW_ATTEMPTS and "삭제" in frame.clicks and len(frame.saved) == 1
+    assert "줄 다시 열기" in report.results[0].note and f"{reattach.ROW_ATTEMPTS}번 해 봄" in report.results[0].note
+    assert frame.files[0] == ["옛공문.pdf", "옛명단.pdf"]          # 못 연 줄은 건드리지 않았다
+    lines = report.lines()
+    assert "실패 1줄" in lines[0] and reattach.RERUN_NOTE in lines and report.failed == 1
+    # 다시 해 보는 사이에 [멈추기] 를 누르면 거기서 멈춘다
+    frame = FakeSheet(bad_rows={0})
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    presses = iter([False, True])
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False,
+                          should_stop=lambda: next(presses, True))
+    assert [r.status for r in report.results] == ["stopped", "waiting"] and report.stopped and frame.clicks.count("○0") == 1
+
+
+def test_database_error_on_save_is_retried_with_shorter_names(job, monkeypatch):
+    """[저장] 을 ERP 가 Database 오류로 거절하면 줄을 새로 열어 다시 — 파일 이름은 한 단계 더 줄여 올린다(attach.limits_for)."""
+    messages: list[str] = []
+    frame = FakeSheet(save_errors=1, messages=messages)
+    squeezes: list[int] = []
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, [], squeezes))
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False,
+                          messages=messages)
+    assert [r.status for r in report.results] == ["saved", "saved"] and squeezes == [0, 1, 0]
+    assert frame.files[0] == ["공문.pdf", "명단.pdf", "가나다.pdf"]      # 옛 파일 · 앞 시도의 파일이 섞이지 않았다
+    assert any("Database" in item for item in report.results[0].review)
+
+
+def test_limits_for_squeezes_the_accepted_length():
+    assert attach.limits_for(0) == attach.NAME_LIMITS
+    tighter = dict(attach.limits_for(1))
+    assert all(tighter[codec] < limit for codec, limit in attach.NAME_LIMITS)
+    name = "2026-447 [지원금 신청]근로장학금_2026학년도 2학기 TA근로 (2026년 11월분)(자료구조기초및활용)_(홍길동_202412345).pdf"
+    short = attach.erp_name(name, limits=attach.limits_for(1))
+    assert attach.name_fits(short, attach.limits_for(1)) and short.startswith("2026-447") and short.endswith("(홍길동_202412345).pdf")
+
+
+def test_delete_or_upload_failure_fails_the_row_without_asking(job, monkeypatch):
     frame = FakeSheet(deletes=False)
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
-    asked: list[str] = []
-
-    def ask(message):
-        asked.append(message)
-        frame.list = []                     # 사람이 지운다
-        return True
-    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=ask, wait=lambda s: None, dry_run=False)
-    assert report.saved == 2 and len(asked) == 2 and "지우지 못했습니다" in asked[0] and "'삭제'" in asked[0]
-    assert report.results[0].removed == 2 and "첨부문서 지우기는 사람이 했음" in report.review_items()[0]
-
-
-def test_upload_failure_asks_person(job, monkeypatch):
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in report.results] == ["failed", "failed"] and not report.stopped and not frame.saved
+    assert "첨부문서 지우기" in report.results[0].note
     frame = FakeSheet()
-    monkeypatch.setattr(attach, "upload", lambda page, fr, files, log, wait=None, messages=None:
-                        attach.AttachReport(ok=False, files=list(files), note="팝업이 열리지 않았습니다"))
-    asked: list[str] = []
+    tries = {"n": 0}
 
-    def ask(message):
-        asked.append(message)
-        frame.list = ["a", "b", "c"]        # 사람이 올린다
-        return True
-    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=ask, wait=lambda s: None, dry_run=False)
-    assert report.saved == 2 and "직접 올린 뒤" in asked[0] and report.results[0].uploaded == 3
+    def flaky(page, fr, files, log, wait=None, messages=None, squeeze=0):
+        tries["n"] += 1
+        if tries["n"] == 1:
+            return attach.AttachReport(ok=False, files=list(files), note="팝업이 열리지 않았습니다")
+        fr.list = fr.list + [os.path.basename(f) for f in files]
+        return attach.AttachReport(ok=True, files=list(files), uploaded=len(files))
+    monkeypatch.setattr(attach, "upload", flaky)
+    report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert report.saved == 2 and tries["n"] == 3 and frame.files[0] == ["공문.pdf", "명단.pdf", "가나다.pdf"]
+
+
+def test_rows_failing_one_after_another_stop_the_run(tmp_path, monkeypatch):
+    """줄마다 다시 해 봐도 FAIL_STREAK 줄이 잇달아 안 되면 줄 탓이 아니다(로그인 풀림 · 서버 오류) — 멈추고 남은 줄은 그대로."""
+    folder = tmp_path / "많은줄"
+    (folder / "공통증빙").mkdir(parents=True)
+    (folder / "공통증빙" / "공문.pdf").write_bytes(b"%PDF")
+    plan = reattach.Plan(folder=str(folder), kind=kinds.SCHOLARSHIP, summary="02_x", mode=reattach.FOLDER,
+                         common=[str(folder / "공통증빙" / "공문.pdf")])
+    n = reattach.FAIL_STREAK + 2
+    frame = FakeSheet(rows=[f"{i + 1} 장학금 02_x_사람{i} 100" for i in range(n)], files=[["옛.pdf"]] * n, opens=False)
+    frame.amounts = ["100"] * n
+    monkeypatch.setattr(reattach, "read_rows", lambda fr, rows, wait, log, stop: [
+        reattach.RowInfo(index=i, text=rows[i], ok=True, ptcl=f"02_x_사람{i}", amount="100", name=f"사람{i}") for i in range(len(rows))])
+    report = reattach.run(object(), frame, plan, lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    statuses = [r.status for r in report.results]
+    assert statuses == ["failed"] * reattach.FAIL_STREAK + ["waiting"] * 2 and report.stopped
+    assert any("잇달아" in note for note in report.notes)
+
+
+def test_rerun_skips_rows_already_saved_unless_files_change_or_redo(job, monkeypatch):
+    """다시 누르면 이미 올린 줄(폴더 파일이 그대로)은 건너뛰고 실패한 줄만 — 파일을 바꾸거나 [올린 줄도 다시 올리기] 면 다시 올린다."""
+    frame = FakeSheet(bad_rows={1})
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    first = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in first.results] == ["saved", "failed"]
+    stored = (reattach._done_path()).read_text(encoding="utf-8")
+    assert "가나다" not in stored and "근로장학금" not in stored      # 해시만 — 이름 · 적요가 남지 않는다
+
+    frame = FakeSheet()
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    seen: list[tuple[int, str]] = []
+    again = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False,
+                         on_row=lambda i, st, n: seen.append((i, st)))
+    assert [r.status for r in again.results] == ["done", "saved"] and again.already == 1 and again.saved == 1
+    assert "○0" not in frame.clicks and frame.clicks[0] == "○1" and (0, "done") in seen
+    assert "이미 올림 1줄" in again.lines()[0] and again.results[0].label_text == "이미 올림"
+
+    # 공통증빙 파일을 고치면 모든 줄을 다시
+    (job.folder and open(os.path.join(job.folder, "공통증빙", "공문.pdf"), "ab")).write(b"x")
+    frame = FakeSheet()
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    changed = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in changed.results] == ["saved", "saved"]
+
+    # [올린 줄도 다시 올리기]
+    frame = FakeSheet()
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    plan = reattach.plan_for_job(job)
+    plan.redo = True
+    redo = reattach.run(object(), frame, plan, lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in redo.results] == ["saved", "saved"] and "○0" in frame.clicks
+    # 다른 청구서(결의번호)면 기억은 쓰지 않는다
+    frame = FakeSheet(req_cnt="999")
+    monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
+    other = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert [r.status for r in other.results] == ["saved", "saved"]
 
 
 def test_save_that_adds_a_row_stops_run(job, monkeypatch):
@@ -229,7 +329,7 @@ def test_save_failure_and_missing_rows_are_reported(job, monkeypatch):
     frame = FakeSheet(saves=False)
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
     report = reattach.run(object(), frame, reattach.plan_for_job(job), lambda m: None, wait=lambda s: None, dry_run=False)
-    assert report.results[0].status == "failed" and "[저장]" in report.results[0].note and report.stopped
+    assert [r.status for r in report.results] == ["failed", "failed"] and "[저장]" in report.results[0].note and not report.stopped
     # 청구내역에 없는 사람은 건너뛰고 다음 사람으로
     frame = FakeSheet(rows=["1 장학금 02_2026년도 7월 (가)형 근로장학금_라마바 240,000"], files=[["x.pdf"]])
     frame.amounts = ["240,000"]
@@ -465,34 +565,33 @@ def test_open_saved_sheet_accepts_the_visible_request_info_cell(monkeypatch):
     assert frame is None and "결의번호 224 의 것" in why
 
 
-def test_reattach_asks_when_file_delete_empties_the_amount(monkeypatch, job):
-    """담당자 그림 2026-10-23: 첨부문서를 '삭제' 한 뒤 청구액 칸이 비어 보였다 — 앱은 값을 넣지 않고(청구내역은 사람 몫) 사람에게 묻는다."""
+def test_reattach_retries_when_file_delete_empties_the_amount(monkeypatch, job):
+    """담당자 그림 2026-10-23: 첨부문서를 '삭제' 한 뒤 청구액 칸이 비어 보였다 — 앱은 값을 넣지 않고(청구내역은 사람 몫) 줄을 새로 열어 다시 한다."""
     job.selected[1] = False
     plan = reattach.plan_for_job(job)
     frame = FakeSheet(files=[["옛.pdf"], []])
     orig_clear = reattach.clear_files
+    empties = {"n": 1}
 
     def clearing(fr, wait, log):
         ok = orig_clear(fr, wait, log)
-        fr.v["REQ_AMT"] = ""            # ERP 가 삭제 뒤 청구액을 비운 듯
+        if empties["n"] > 0:
+            empties["n"] -= 1
+            fr.v["REQ_AMT"] = ""        # ERP 가 삭제 뒤 청구액을 비운 듯(처음 한 번)
         return ok
     monkeypatch.setattr(reattach, "clear_files", clearing)
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
-    asked: list[str] = []
-
-    def person(msg):
-        asked.append(msg)
-        frame.v["REQ_AMT"] = "300,000"  # 사람이 넣고 [계속]
-        return True
-    report = reattach.run(object(), frame, plan, lambda m: None, ask=person, wait=lambda s: None, dry_run=False)
-    assert report.saved == 1 and len(asked) == 1 and "300,000" in asked[0]
-    assert any("청구액 확인" in r for r in report.results[0].review)
+    report = reattach.run(object(), frame, plan, lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert report.saved == 1 and frame.clicks.count("○0") == 2
+    assert any("청구액 칸이 비어 있음" in r for r in report.results[0].review)
     assert not any(c.startswith("넣기:") for c in frame.clicks)
-    # [멈추기] 면 그 줄은 실패
+    # 늘 비면 그 줄은 실패(앞에서 저장한 줄이라 [올린 줄도 다시 올리기] 로)
+    empties["n"] = 99
+    plan.redo = True
     frame = FakeSheet(files=[["옛.pdf"], []])
     monkeypatch.setattr(attach, "upload", _upload_fake(frame, []))
-    report = reattach.run(object(), frame, plan, lambda m: None, ask=lambda m: False, wait=lambda s: None, dry_run=False)
-    assert report.saved == 0 and "청구액" in (report.results[0].note or "")
+    report = reattach.run(object(), frame, plan, lambda m: None, ask=_no_ask, wait=lambda s: None, dry_run=False)
+    assert report.saved == 0 and "청구액" in (report.results[0].note or "") and not frame.saved
 
 
 def test_open_saved_sheet_accepts_a_fresh_sheet_whose_hidden_number_differs(monkeypatch):

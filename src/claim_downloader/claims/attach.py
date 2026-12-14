@@ -64,28 +64,35 @@ def _size(name: str, codec: str) -> int:
     return total
 
 
-def name_fits(name: str) -> bool:
+def name_fits(name: str, limits=NAME_LIMITS) -> bool:
     """ERP 가 받아 준 길이 안의 파일 이름인지."""
-    return all(_size(name, codec) <= limit for codec, limit in NAME_LIMITS)
+    return all(_size(name, codec) <= limit for codec, limit in limits)
 
 
-def erp_name(name: str, used: set[str] | frozenset = frozenset()) -> str:
+def limits_for(squeeze: int = 0) -> tuple:
+    """다시 할 때의 길이 — ERP 가 [저장] 을 Database 오류로 거절하면(첨부만 다시 올리기의 다시 하기) 한 번마다 받아 준 길이의 2할씩 더 줄여 본다.
+    받아 준 한도를 정확히 모르니(2026-12-14 — 115 · 147바이트는 거절, 106 · 136바이트는 받음) 숫자를 박지 않고 그 한도에서 덜어 낸다."""
+    factor = max(0.4, 1.0 - 0.2 * max(0, squeeze))
+    return tuple((codec, int(limit * factor)) for codec, limit in NAME_LIMITS)
+
+
+def erp_name(name: str, used: set[str] | frozenset = frozenset(), limits=NAME_LIMITS) -> str:
     """ERP 에 올릴 파일 이름 — 받아 준 길이 안이면 그대로. 넘으면 맨 앞 낱말(문서번호 '2026-447' 같은 것)과 뒤쪽(교과목 · 이름 · 학번 —
     누구 것인지 알아보는 곳)을 두고 그 사이 낱말을 앞에서부터 덜어 낸다. 줄인 이름이 used(같은 줄에 먼저 올린 이름)와 겹치면 뒤에 _2 …
     줄일 필요가 없는 이름은 겹쳐도 그대로 둔다(전처럼)."""
-    if name_fits(name):
+    if name_fits(name, limits):
         return name
     stem, ext = os.path.splitext(name)
     out = name
     for n in range(1, 50):
         tail = "" if n == 1 else "_%d" % n
-        out = _shorten(stem, ext, tail)
+        out = _shorten(stem, ext, tail, limits)
         if out.lower() not in used:
             return out
     return out
 
 
-def _shorten(stem: str, ext: str, tail: str) -> str:
+def _shorten(stem: str, ext: str, tail: str, limits=NAME_LIMITS) -> str:
     head_match = re.match(r"\S{1,15}(?=\s)", stem)
     head = head_match.group(0) if head_match else ""
     tokens = _TOKEN.findall(stem[len(head):])
@@ -93,14 +100,14 @@ def _shorten(stem: str, ext: str, tail: str) -> str:
     while tokens:
         body = "".join(tokens).strip(" _")
         out = (head + joint + body if head and body else head or body) + tail + ext
-        if name_fits(out):
+        if name_fits(out, limits):
             return out
         tokens.pop(0)
         while tokens and not tokens[0].strip(" _"):
             tokens.pop(0)
     # 낱말로 안 되면 맨 앞 낱말 · 확장자만 두고 뒤에서부터 글자를 자른다
     rest = head or stem
-    while rest and not name_fits(rest + tail + ext):
+    while rest and not name_fits(rest + tail + ext, limits):
         rest = rest[:-1]
     return (rest or "첨부") + tail + ext
 
@@ -203,9 +210,22 @@ def _closed(popup) -> bool:
         return True
 
 
+def close_popup(page, log: Callable[[str], None]) -> None:
+    """앞 시도에서 열린 채 남은 파일등록 창을 닫는다 — 창을 닫을 뿐 ERP 단추는 누르지 않는다. 다시 할 때(첨부만 다시 올리기) 올리지 않은 파일이
+    남은 창이면 open_popup 이 그 창을 쓰지 않고 멈추므로 먼저 치운다."""
+    try:
+        popup = find_popup(page.context, POPUP_PROBE_JS)
+    except Exception:  # noqa: BLE001 — 브라우저가 없거나 닫힘
+        return
+    if popup is not None:
+        close_stale(popup, log, "파일등록 창")
+
+
 def upload(page, frame, paths: list[str], log: Callable[[str], None],
-           wait: Callable[[float], None] = time.sleep, messages: list[str] | None = None) -> AttachReport:
-    """파일들을 파일등록 팝업으로 올린다. 한 개씩 넣고 행이 생기는 것을 확인한 뒤 [업로드]."""
+           wait: Callable[[float], None] = time.sleep, messages: list[str] | None = None, squeeze: int = 0) -> AttachReport:
+    """파일들을 파일등록 팝업으로 올린다. 한 개씩 넣고 행이 생기는 것을 확인한 뒤 [업로드].
+    squeeze 는 다시 할 때 파일 이름을 더 짧게(limits_for) — 0 이면 ERP 가 받아 준 길이까지."""
+    limits = limits_for(squeeze)
     messages = messages if messages is not None else []
     files = attachable(list(paths))
     report = AttachReport(ok=False, files=files, messages=messages)
@@ -238,7 +258,7 @@ def upload(page, frame, paths: list[str], log: Callable[[str], None],
             return report
         for index, path in enumerate(files):
             rows_before = int(popup.evaluate(ROW_COUNT_JS))
-            name = erp_name(os.path.basename(path), used)
+            name = erp_name(os.path.basename(path), used, limits)
             used.add(name.lower())
             source = path
             try:

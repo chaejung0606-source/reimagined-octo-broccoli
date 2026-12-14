@@ -113,7 +113,8 @@ SCH_STRETCH = 5
 REATTACH_COLUMNS = [("상태", 96), ("줄", 44), ("이름 · 폴더", 150), ("적요", 280), ("파일", 48), ("지움", 48), ("올림", 48), ("확인할 것", None)]
 # 첨부만 다시 올리기는 ① 의 넷째 카드다(담당자 2026-12-11 "장학금, 카드 등 처럼 따로 카드를") — 전에는 ② 오른쪽 칸 위 '할 일' 칸
 # (2026-10-23)으로 폴더마다 골랐다. 넣기 전 중복 확인 띠의 [첨부만 다시 올리기](명단 폴더)는 그대로다.
-REATTACH_STATUS = {"planned": ("할 것", "neutral"), "saved": ("저장", "success"), "skipped": ("건너뜀", "warning"), "failed": ("실패", "danger"),
+REATTACH_STATUS = {"planned": ("할 것", "neutral"), "saved": ("저장", "success"), "done": ("이미 올림", "success"),
+                   "skipped": ("건너뜀", "warning"), "failed": ("실패", "danger"),
                    "stopped": ("멈춤", "warning"), "waiting": ("대기", "neutral"), "erp": ("넣는 중", "info")}
 SCH_STATUS = {"planned": ("넣을 것", "neutral"), "saved": ("임시저장", "success"), "review": ("저장·확인", "warning"),
               "present": ("이미 있음", "neutral"), "stopped": ("멈춤", "warning"),
@@ -1886,23 +1887,27 @@ class ClaimPage(QWidget):
                             "청구내역 줄을 차례로 열어 소득자의 이름 · 학번 · 사번을 읽은 뒤 위 묶음을 그 사람의 줄에 나눕니다(개별증빙이 없는 사람의 줄은 공통증빙만). "
                             if folder_mode else
                             "앱이 그 과제의 결의서내역에서 대표적요가 같은 임시저장 · 보완요청 청구서를 찾아 [상세조회/변경] 으로 엽니다. ")
-                           + "줄 다시 열기 · '삭제' 가 기대대로 안 되면 멈추고 위의 노란 띠로 묻습니다. 지운 첨부는 되돌리지 못합니다.",
+                           + "한 줄이 안 되면(ERP 오류 등) 앱이 그 줄을 다시 해 보고, 그래도 안 되면 그 줄만 '실패' 로 두고 다음 줄로 갑니다 — "
+                             "다시 누르면 실패한 줄 · 남은 줄만 합니다(이미 올린 줄은 건너뜀). 지운 첨부는 되돌리지 못합니다.",
                     accept_text="첨부만 다시 올리기" if folder_mode else f"첨부만 다시 올리기 ({len(plan.rows)}줄)"):
                 return
+        if folder_mode:
+            plan.redo = self.reattach_panel.redo_all()     # 보통은 끔 — 이미 올린 줄(폴더 파일 그대로)은 건너뛴다
         self._erp_row = row
         if not dry:
             self._erp_running = True
             self.scholarship_panel.set_locked(True)
             self.reattach_panel.set_locked(True)
+            self._set_state("첨부 다시 올리는 중", "info", "브라우저를 건드리지 말고 기다리세요. 한 줄이 안 되면 앱이 다시 해 보고, 그래도 안 되면 그 줄만 "
+                                                       "'실패' 로 두고 다음 줄로 갑니다.")
             self._set_status(row, "erp")
             self.busy_changed.emit(True)
-            self._set_state("첨부 다시 올리는 중", "info", "브라우저를 건드리지 말고 기다리세요. 앱이 물으면 위의 노란 띠를 따르세요.")
         self.browser.reattach_files(plan, dry_run=dry)
         self._sync_buttons()
 
     def _on_reattach_row(self, index: int, status: str, note: str) -> None:
         if self._current == self._erp_row and 0 <= self._erp_row < len(self._jobs) and self._jobs[self._erp_row] is not None:
-            shown = {"saved": "saved", "failed": "failed", "stopped": "stopped", "erp": "running"}.get(status, "waiting")
+            shown = {"saved": "saved", "done": "saved", "failed": "failed", "stopped": "stopped", "erp": "running"}.get(status, "waiting")
             self.scholarship_panel.set_person_status(index, shown, note)
 
     def _on_reattach_done(self, report) -> None:
@@ -1936,24 +1941,34 @@ class ClaimPage(QWidget):
             if 0 <= row < len(self._folder_sets) and self._folder_sets[row] is not None:
                 self._reattach_status(row)
         else:
-            saved = report.saved
+            saved, already, failed = report.saved, report.already, report.failed
             review = report.review_items()
+            good = (saved or already) and not failed and not report.stopped
+            self.reattach_panel.set_redo(False)          # [올린 줄도 다시 올리기] 는 한 번만 — 켜 둔 채 두면 다시 누를 때마다 처음부터 한다
             if 0 <= row < len(self._status):
-                self._set_status(row, "saved" if saved and not report.stopped else "problem" if report.stopped else "read")
-            if saved and not report.stopped:
-                self._set_state("첨부 다시 올림", "success", f"{saved}줄의 첨부를 다시 올려 [저장] 했습니다. ERP 에서 확인하고 [신청] 은 직접 누르세요."
+                self._set_status(row, "saved" if good else "problem" if (failed or report.stopped) else "read")
+            done_text = f" 이미 올린 {already}줄은 건너뛰었습니다." if already else ""
+            if good:
+                self._set_state("첨부 다시 올림", "success",
+                                (f"{saved}줄의 첨부를 다시 올려 [저장] 했습니다." if saved else "모든 줄이 이미 올린 것이라 건너뛰었습니다.") + done_text
+                                + " ERP 에서 확인하고 [신청] 은 직접 누르세요."
                                 + (f" 신청 전 확인할 것 {len(review)}건 — 결과 창([결과 다시 보기])에 있습니다." if review else ""))
             elif report.stopped:
-                self._set_state("멈춤", "warning", f"{saved}줄까지 저장하고 멈췄습니다 — 결과 창의 까닭을 보고 다시 누르면 남은 줄을 합니다.")
+                self._set_state("멈춤", "warning", f"{saved}줄을 저장하고 멈췄습니다 — 결과 창의 까닭을 보고 [첨부만 다시 올리기] 를 다시 누르면 "
+                                                 "올린 줄은 건너뛰고 남은 줄만 합니다.")
+            elif failed:
+                self._set_state("일부 실패", "warning", f"{saved}줄 저장 · {failed}줄 실패(앱이 다시 해 봐도 ERP 가 받지 않음).{done_text} "
+                                                     "[첨부만 다시 올리기] 를 다시 누르면 실패한 줄만 다시 합니다 — 결과 창에 줄마다 까닭이 있습니다.")
             else:
                 self._set_state("한 줄도 안 됨", "warning", "첨부를 다시 올린 줄이 없습니다 — 결과 창의 까닭을 보세요.")
-            self._show_result(row, title="첨부만 다시 올리기 — 결과", tone="success" if saved and not report.stopped else "warning",
+            self._show_result(row, title="첨부만 다시 올리기 — 결과", tone="success" if good else "warning",
                         heading=f"첨부를 다시 올려 저장한 줄 {saved}/{len(report.results)}"
+                                + (f" · 이미 올림 {already}" if already else "") + (f" · 실패 {failed}" if failed else "")
                                 + (f" · 결의번호 {report.req_cnt}" if report.req_cnt else "") + (f" ({report.state})" if report.state else "")
                                 + (" · 멈춤" if report.stopped else ""),
                         summary=summary, columns=REATTACH_COLUMNS, rows=reattach_rows(report),
-                        notes=(review + report.notes) or report.messages,
-                        notes_title="신청 전 확인할 것" if review or report.notes else "ERP 알림",
+                        notes=(review + report.notes + ([reattach_mod.RERUN_NOTE] if failed or report.stopped else [])) or report.messages,
+                        notes_title="신청 전 확인할 것" if review or report.notes or failed or report.stopped else "ERP 알림",
                         footer="ERP 에서 청구내역의 첨부를 검토하고 [신청] 을 직접 누르세요 — 앱은 누르지 않습니다.")
         self._sync_buttons()
 

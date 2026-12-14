@@ -1026,7 +1026,8 @@ class ErpSession:
         """이미 있는 청구서(임시저장 · 보완요청)의 청구내역 줄마다 첨부문서를 지우고 폴더 파일로 다시 붙여 [저장](claims/reattach.py,
         담당자 2026-10-23). 결의서내역에서 대표적요가 같은 그 청구서를 찾아 [상세조회/변경] 으로 띄운다(navigate.open_saved_sheet). [신청] 은 사람.
 
-        ask(문구) 는 실측 전 단계(줄 다시 열기 · '삭제')가 기대대로 안 될 때 사람에게 — True 면 [계속], False 면 [멈추기]."""
+        ask(문구) 는 시작 전 한 번 — 어느 줄에도 붙지 않는 개별증빙이 있을 때(아직 아무것도 바꾸지 않았을 때). True 면 [계속], False 면 [멈추기].
+        넣는 중에는 묻지 않는다 — 한 줄이 안 되면 claims/reattach 가 그 줄을 다시 해 보고 그래도 안 되면 그 줄만 '실패' 로 두고 다음 줄로 간다(2026-12-14)."""
         ask = ask or (lambda _m: False)
         if dry_run:
             return claim_reattach.run(None, None, plan, self.log, ask=ask, dry_run=True)
