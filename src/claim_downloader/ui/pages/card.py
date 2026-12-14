@@ -134,6 +134,10 @@ def item_html(item: card.CardItem, base: str = "", plan: card_erp.ItemResult | N
              f"승인번호 {item.approval}" if item.approval else ""]
     if any(found):
         facts.append("영수증 · 회의록에서: " + " · ".join(x for x in found if x))
+    if item.receipt_pages:
+        facts.append("영수증(다른 서류 안의 쪽에서 글자로 읽음): " + ", ".join(item.receipt_pages))
+    if item.picture_pages:
+        facts.append("영수증일 수 있는 그림이 든 쪽: " + ", ".join(item.picture_pages))
     if item.ai_found:
         facts.append("AI 가 읽은 것: " + item.ai_found)
     if item.minutes:

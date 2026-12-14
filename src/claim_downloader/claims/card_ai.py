@@ -43,7 +43,9 @@ MEDIA_SUFFIXES = (".pdf", ".jpg", ".jpeg", ".png", ".heic", ".gif", ".bmp", ".we
 MEETING_KEYS = ("start", "end", "place", "agenda", "content", "attendees")
 # 프롬프트 판 — 2: 회의록이 없으면 특강 · 행사 계획(안) · 결과보고 · 서명부로 meeting 을 채운다(담당자 2026-12-14). 그 전 판이 meeting 을 비워 둔
 # 결과는 한 번 다시 읽는다(lookup) — 회의 내용이 있는 결과는 그대로 쓴다(다시 읽는 동안 칸이 비어 보이지 않게, 2026-11-12)
-PROMPT_V = 2
+# 3: PDF 는 모든 쪽 — 영수증이 회의록 · 공문 · 결과보고 PDF 의 뒤쪽에 그림으로 붙어 있기도 하다(2026-12-14). 그 전 판이 영수증 금액을 못 읽은 결과는
+# 금액이 계획(공문 · 물품 표)뿐인 결제 건만 한 번 다시 읽는다(stale — card.read_item 이 정한다)
+PROMPT_V = 3
 
 
 def cache_path():
@@ -85,9 +87,12 @@ def lookup(folder: str, files: list[str]) -> dict | None:
     if not isinstance(entry, dict) or entry.get("sig") != signature(folder, files):
         return None
     data = entry.get("data")
-    if isinstance(data, dict) and data.get("meeting") is None and int(entry.get("pv") or 1) < PROMPT_V \
+    if isinstance(data, dict) and data.get("meeting") is None and int(entry.get("pv") or 1) < 2 \
             and card_mod.parse_item_name(os.path.basename(os.path.normpath(folder))).req_div == "17":
         return None                             # 회의비인데 행사 문서로 회의 내용을 채우기 전의 판 — 다시 읽는다(needs). 다른 청구구분은 그대로
+    if isinstance(data, dict) and int(entry.get("pv") or 1) < 3 \
+            and not any(isinstance(r, dict) and r.get("amount") for r in data.get("receipts") or []):
+        data = dict(data, stale=True)           # 영수증 금액을 못 읽은 옛 판 — 그대로 보이되 금액이 계획뿐이면 다시 읽는다(card.read_item)
     # 학번 칸(no)이 없던 판(2026-11-11 전)의 결과도 그대로 쓴다 — 한때 다시 읽게 했더니 다시 읽는 동안 회의 시각 · 장소 · 참석자가 모두 비어 보였다
     # (담당자 2026-11-12 "아직 못읽는 것 같습니다"). 학번은 회의록 PDF 글자 · 서명부 · 신청 엑셀에서 앱이 읽는다(card.pdf_minutes · attendee_numbers)
     return data if isinstance(data, dict) else None
@@ -129,9 +134,10 @@ def needs(item: card_mod.CardItem) -> list[str]:
     if item.status == "saved" or not media_files(item.files):
         return []
     out = []
-    # 금액을 공문 · 물품 표(계획 금액)에서만 읽었는데 글자로 못 읽은 영수증 그림이 있으면 그 영수증을 읽는다 — 계획 금액으로 결제 건을 찾다
-    # '그 금액인 결제 건이 없음' 으로 멈췄다(2026-11-16 검수)
-    planned = item.amount_from in ("물품 표", "공문") and any(str(n).startswith("글자를 못 읽는 영수증") for n in item.notes)
+    # 금액을 공문 · 물품 표(계획 금액)에서만 읽었으면 결제한 금액이 아닐 수 있다 — 영수증을 AI 로 본다. 처음(2026-11-16)에는 이름이 영수증인
+    # 그림이 있을 때만 맡겼는데, 학생이 낸 회의록 PDF 2쪽에 그림으로 붙은 영수증은 영수증 파일이 아니라 맡기지 않아 공문의 계획 금액 180,000원으로
+    # 넣으려 했다(2026-12-14 담당자 "이걸 못읽어?" · "너무 대충하는거같아")
+    planned = item.amount_from in card_mod.PLAN_SOURCES
     if item.amount is None or planned:
         out.append("금액")
     if item.req_div == "17" and meeting_gaps(item):
@@ -145,13 +151,27 @@ def pending(job: card_mod.CardJob) -> list[card_mod.CardItem]:
 
 
 # ── 읽기 ───────────────────────────────────────────────────────────────
-def build_prompt(folder: str, files: list[str], json_path: str) -> str:
-    names = "\n".join("- " + os.path.relpath(p, folder) for p in files)
+def picture_hints(files: list[str]) -> dict[str, list[int]]:
+    """PDF 마다 큰 그림이 든 쪽 — 프롬프트에 '이 쪽의 그림이 영수증일 수 있다' 고 알려 준다(card.pdf_pictures)."""
+    out = {}
+    for path in files:
+        pages = card_mod.pdf_pictures(path)
+        if pages:
+            out[path] = pages
+    return out
+
+
+def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str, list[int]] | None = None) -> str:
+    names = "\n".join("- " + os.path.relpath(p, folder)
+                      + (" (그림이 든 쪽: " + ", ".join(str(n) for n in (hints or {})[p][:12]) + ")" if p in (hints or {}) else "")
+                      for p in files)
     return (
         "당신은 대학 사업단의 법인카드 청구를 돕는 도구입니다.\n"
         "카드 사용 1건의 증빙 폴더 '" + folder + "' 에서 아래 파일만 읽으세요. 다른 파일과 '기타' 폴더는 보지 마세요.\n"
         + names + "\n"
         "PDF 와 이미지(영수증 · 카드전표 · 결제 화면 사진)는 직접 읽으세요.\n"
+        "PDF 는 첫 쪽만 보지 말고 모든 쪽을 보세요 — 카드 영수증 · 매출전표 · 결제 화면 캡처가 회의록 · 결과보고 · 공문 PDF 의 뒤쪽에 "
+        "그림으로 붙어 있기도 합니다('그림이 든 쪽' 을 꼭 보세요). 쪽이 많으면 pages 로 나눠 읽으세요.\n"
         ".hwpx · .docx 는 ZIP 압축 파일이므로 Bash 도구에서 실제로 동작하는 방법(python, powershell 등)으로 풀어 본문 글"
         "(.hwpx 는 Contents/section0.xml, .docx 는 word/document.xml)을 읽고, 안에 붙은 그림(.hwpx 는 BinData, .docx 는 word/media)에 "
         "영수증이 있으면 그 그림도 읽으세요. .hwp 는 읽지 못하면 notes 에 '한글(.hwp) 파일은 PDF로 저장해 다시 넣어주세요'라고 적으세요.\n"
@@ -168,7 +188,9 @@ def build_prompt(folder: str, files: list[str], json_path: str) -> str:
         "}\n"
         "[규칙]\n"
         "- receipts 는 이 결제의 카드 영수증 · 카드매출전표 · 결제 화면만 담으세요. 같은 결제를 찍은 증빙이 여럿이면 하나로 담으세요. "
-        "amount 는 실제로 결제된 합계 금액(원, 숫자만)입니다. 보이지 않는 값은 빈 문자열로 두세요. 영수증이 없으면 [] 입니다.\n"
+        "amount 는 실제로 결제된 합계 금액(원, 숫자만)입니다. 보이지 않는 값은 빈 문자열로 두세요. 영수증이 없으면 [] 입니다. "
+        "공문 · 계획(안) · 구매의뢰서에 적힌 예정 금액은 영수증이 아닙니다. "
+        "cardLast4 는 카드번호 맨 끝 4자리입니다 — 끝자리가 * 로 가려져 있으면 빈 문자열로 두세요(가운데 보이는 숫자를 적지 마세요).\n"
         "- meeting 은 회의록(회의 결과 보고 · 회의 기록)에 적힌 것만 옮기세요. 지어내지 마세요.\n"
         "  회의록이 따로 없으면 특강 · 행사에 든 회의비입니다 — 특강 · 행사의 결과보고(먼저) · 계획(안) · 서명부에서 옮기세요: "
         "date 는 행사한 날, start · end 는 행사 시각, place 는 행사 장소, agenda 는 행사명(또는 목적) 한 줄, "
@@ -236,7 +258,7 @@ def read(folder: str, files: list[str], model: str | None = None) -> dict:
     tmp = tempfile.mkdtemp(prefix="card_")
     json_path = os.path.join(tmp, "card.json")
     cli_args = [
-        "-p", build_prompt(folder, files, json_path),
+        "-p", build_prompt(folder, files, json_path, picture_hints(files)),
         "--output-format", "json",
         "--permission-mode", "acceptEdits",
         "--allowedTools", "Read,Glob,Grep,Write,Edit,Bash,PowerShell",

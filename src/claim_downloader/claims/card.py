@@ -398,6 +398,79 @@ def pdf_text(path: str, pages: int = 3) -> str:
         return ""
 
 
+# 영수증이 다른 서류의 한 쪽에 붙어 있을 때 — 학생이 낸 회의록 PDF · 공문 · 결과보고의 뒤쪽(2026-12-14 실제 — 회의록 PDF 2쪽의 카드 영수증을
+# 못 보고 공문의 계획 금액을 썼다, 담당자 "이걸 못읽어?"). 쪽 하나에 이 낱말이 둘 이상이면 그 쪽은 영수증으로 읽는다
+RECEIPT_PAGE_WORDS = ("승인번호", "승인일시", "승인일자", "카드번호", "카드사", "카드종류", "가맹점", "결제금액", "승인금액", "매출전표",
+                      "할부", "거래일시", "결제일시")
+RECEIPT_PAGES = 12              # 쪽마다 볼 쪽 수(PDF 하나에)
+RECEIPT_PAGE_FILES = 8          # 쪽마다 볼 PDF 수(결제 건 폴더 하나에)
+# 그림이 든 쪽 — 로고 같은 작은 그림은 빼고 영수증 · 결제 화면 캡처 · 사진만(픽셀)
+PICTURE_MIN_SIDE = 150
+PICTURE_MIN_AREA = 120_000
+# 결제 금액이 아니라 계획 금액일 수 있는 출처 — 이 금액이면 영수증을 AI 로 한 번 더 본다(card_ai.needs)
+PLAN_SOURCES = ("공문", "물품 표")
+
+
+def pdf_pages(path: str, pages: int = RECEIPT_PAGES) -> list[str]:
+    """PDF 쪽마다 글자(pypdf). 못 읽으면 []."""
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(str(path))
+        return [(page.extract_text() or "") for page in reader.pages[:pages]]
+    except Exception:  # noqa: BLE001 — 못 읽는 PDF 는 빈 목록
+        return []
+
+
+def _page_texts(read_text, path: str, pages: int = RECEIPT_PAGES) -> list[str]:
+    """쪽마다 글자 — 시험의 가짜 읽기는 쪽을 '\f' 로 나눠 준다."""
+    if read_text is pdf_text:
+        return pdf_pages(path, pages)
+    return _read_pages(read_text, path, pages).split("\f")
+
+
+def _has_picture(resources, depth: int = 0) -> bool:
+    try:
+        resources = resources.get_object() if resources is not None else None
+        xobjects = resources.get("/XObject") if resources else None
+        xobjects = xobjects.get_object() if xobjects is not None else None
+    except Exception:  # noqa: BLE001
+        return False
+    if not xobjects:
+        return False
+    for name in list(xobjects.keys()):
+        try:
+            obj = xobjects[name].get_object()
+            kind = obj.get("/Subtype")
+            if kind == "/Image":
+                width, height = int(obj.get("/Width") or 0), int(obj.get("/Height") or 0)
+                if min(width, height) >= PICTURE_MIN_SIDE and width * height >= PICTURE_MIN_AREA:
+                    return True
+            elif kind == "/Form" and depth < 3 and _has_picture(obj.get("/Resources"), depth + 1):
+                return True
+        except Exception:  # noqa: BLE001 — 깨진 그림 사전은 건너뛴다
+            continue
+    return False
+
+
+def pdf_pictures(path: str, pages: int = RECEIPT_PAGES) -> list[int]:
+    """큰 그림이 든 쪽(1부터) — 글자로 못 읽는 영수증 · 결제 화면 캡처가 회의록 · 공문 PDF 에 그림으로 붙은 자리를 AI · 사람에게 알려 준다.
+    그림을 풀지 않고 쪽의 그림 사전(/XObject — 그 안의 Form 도 세 단계까지)에 적힌 가로 · 세로만 본다. 못 읽으면 []."""
+    if not str(path).lower().endswith(".pdf"):
+        return []
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(str(path))
+        return [number for number, page in enumerate(reader.pages[:pages], 1) if _has_picture(page.get("/Resources"))]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def receipt_page(text: str) -> bool:
+    """쪽 하나의 글자가 카드 영수증 · 매출전표 같은지 — 영수증 낱말이 둘 이상."""
+    flat = re.sub(r"\s+", "", text or "")
+    return sum(1 for w in RECEIPT_PAGE_WORDS if w in flat) >= 2
+
+
 @dataclass
 class Receipt:
     path: str = ""
@@ -407,6 +480,7 @@ class Receipt:
     merchant: str = ""
     used: dt.date | None = None
     address: str = ""           # 가맹점 주소 — 회의비는 회의 장소와 같은 도 · 시여야 한다(region_conflict)
+    page: int = 0               # 다른 서류(회의록 · 공문 PDF)의 몇째 쪽에서 읽었나 — 0 이면 영수증 파일 자체
 
 
 def _money_in(line: str) -> list[int]:
@@ -703,6 +777,18 @@ def _read_pages(read_text, path: str, pages: int) -> str:
         return read_text(path)
 
 
+def _without_receipt_pages(read_text, path: str, pages: int) -> str:
+    """PDF 글자 — 첫 쪽 뒤의 영수증만 있는 쪽은 뺀다(회의록 · 결과보고 PDF 뒤에 붙은 영수증 글이 회의 내용으로 이어지지 않게, 2026-12-14)."""
+    return "\n".join(page for number, page in enumerate(_page_texts(read_text, path, pages))
+                     if not (number and receipt_page(page) and not _minutes_page(page)))
+
+
+def _minutes_page(text: str) -> bool:
+    """회의록 칸(일시 · 장소 · 참석자 · 회의내용 …)이 든 쪽인지 — 영수증 쪽이어도 회의록 글이 함께 있으면 버리지 않는다."""
+    flat = _squash(text)
+    return sum(1 for w in ("회의일시", "회의장소", "참석자", "회의내용", "회의주제", "안건", "논의내용") if w in flat) >= 2
+
+
 def pdf_minutes(pdfs: list[str], read_text=pdf_text) -> tuple[Minutes | None, list[str]]:
     """학생이 낸 회의록 PDF(한글에서 PDF 로 저장한 표 양식 — 글자가 있다)에서 회의일시 · 장소 · 주제 · 안건 · 내용 · 참석자(학번)를 앱이 읽는다
     (minutes_pdf — 담당자 2026-11-12 "아직 못읽는 것 같습니다" · 회의록 그림). 이름에 '회의록' 이 든 PDF 먼저, 그다음 글자가 회의록 같은 PDF.
@@ -713,7 +799,8 @@ def pdf_minutes(pdfs: list[str], read_text=pdf_text) -> tuple[Minutes | None, li
     log: list[str] = []
     for path in (named + others)[:MINUTES_PDF_FILES]:
         name = os.path.basename(path)
-        text = _read_pages(read_text, path, MINUTES_PDF_PAGES)
+        # 회의록 뒤쪽에 붙은 영수증 쪽(글자가 있으면)은 회의 내용이 아니다 — 회의 내용 칸이 영수증 글로 이어졌다(2026-12-14). 회의록 칸도 있는 쪽은 그대로
+        text = _without_receipt_pages(read_text, path, MINUTES_PDF_PAGES)
         if not text.strip():
             if path in named:
                 log.append(f"회의록 PDF 에 글자가 없음(스캔한 그림) — AI 로 읽습니다: {name}")
@@ -762,7 +849,7 @@ def _doc_rank(path: str, text_head: str = "") -> int | None:
 def _doc_text(path: str, read_text, pages: int = EVENT_DOC_PAGES) -> str:
     lower = path.lower()
     if lower.endswith(".pdf"):
-        return _read_pages(read_text, path, pages)
+        return _without_receipt_pages(read_text, path, pages)
     return "\n".join(t for t in minutes_texts(path) if t)
 
 
@@ -1198,6 +1285,8 @@ class CardItem:
     ai_found: str = ""             # AI 가 찾은 것 한 줄(값 없이 — 기록 · 자세히 칸)
     read_log: list[str] = field(default_factory=list)    # 폴더를 읽으며 남길 기록 줄(값 없이 — 회의록 PDF 를 어떻게 읽었나)
     receipts: list[str] = field(default_factory=list)
+    receipt_pages: list[str] = field(default_factory=list)   # 다른 서류의 쪽에서 영수증 글자를 읽은 자리('회의록.pdf 2쪽')
+    picture_pages: list[str] = field(default_factory=list)   # 영수증일 수 있는 그림이 든 자리('회의록.pdf 2쪽') — 금액을 글자로 못 읽었을 때
     files: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)       # 확인할 것
     status: str = ""               # 'saved' — ERP 에 임시저장함(card_erp, 이어 넣을 때 건너뛴다)
@@ -1451,9 +1540,30 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
             if got.amount or got.card_last or got.approval:
                 receipts.append(got)
                 item.receipts.append(path)
+    if not any(r.amount for r in receipts):
+        # 영수증 파일이 따로 없으면 다른 서류(학생이 낸 회의록 PDF · 공문 · 결과보고)의 쪽마다 — 영수증이 그 뒤쪽에 붙어 있기도 하다
+        # (2026-12-14 실제: 회의록 PDF 2쪽의 영수증을 못 보고 공문의 계획 금액을 썼다). 회의록 · 행사 문서로 읽는 것은 그대로 둔다(item.receipts 에 넣지 않음)
+        for path in [p for p in pdfs if p not in item.receipts][:RECEIPT_PAGE_FILES]:
+            for number, page in enumerate(_page_texts(read_text, path), 1):
+                if not receipt_page(page):
+                    continue
+                got = read_receipt(page, path)
+                if got.amount or got.approval:
+                    got.page = number
+                    receipts.append(got)
+                    item.receipt_pages.append(f"{os.path.basename(path)} {number}쪽")
+            if any(r.amount for r in receipts):
+                break
     scanned = [os.path.basename(p) for p in named if p not in item.receipts]
     pictures = [os.path.basename(p) for p in item.files if p.lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
                 and any(w in os.path.basename(p).lower() for w in RECEIPT_NAME_WORDS)]
+    if not any(r.amount for r in receipts) and not any(r.amount for r in ai_receipts):
+        # 글자로 금액을 못 읽었으면 그림이 든 쪽을 찾아 둔다 — 그 쪽이 영수증일 수 있다(AI 에 알려 주고 · 못 읽으면 사람에게 어디를 볼지)
+        for path in [p for p in pdfs if p not in item.receipts][:RECEIPT_PAGE_FILES]:
+            pages = pdf_pictures(path)
+            if pages:
+                item.picture_pages.append(f"{os.path.basename(path)} " + ", ".join(str(n) for n in pages[:6])
+                                          + ("…" if len(pages) > 6 else "") + "쪽")
     if (scanned or pictures) and not any(r.amount for r in ai_receipts):
         item.notes.append("글자를 못 읽는 영수증: " + ", ".join(scanned + pictures)
                           + (" — AI 로도 금액을 못 읽음" if item.ai_found else ""))
@@ -1524,7 +1634,8 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
     if len(receipt_amounts) > 1:
         item.notes.append(("AI 가 읽은 " if from_ai else "") + "영수증 금액이 여럿: " + ", ".join(f"{a:,}" for a in receipt_amounts))
     sources = [("폴더 이름", parsed.amount),
-               ("영수증(AI 로 읽음)" if from_ai else "영수증", receipt_amounts[0] if len(receipt_amounts) == 1 else None),
+               ("영수증(AI 로 읽음)" if from_ai else f"영수증({item.receipt_pages[0]})" if item.receipt_pages else "영수증",
+                receipt_amounts[0] if len(receipt_amounts) == 1 else None),
                ("회의록", minutes.amount if minutes else None), ("물품 표", item.goods.total if item.goods else None)]
     known = [(where, value) for where, value in sources if value]
     if known:
@@ -1538,7 +1649,13 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
             item.notes.append("금액이 서로 다름: " + " · ".join(f"{w} {v:,}" for w, v in known))
     elif notice is not None and notice.amount:
         item.amount, item.amount_from = notice.amount, "공문"
-        item.notes.append("금액을 공문에서 읽음(계획 금액일 수 있음) — 영수증 금액과 같은지 확인")
+        item.notes.append("금액을 공문에서 읽음(계획 금액일 수 있음) — 영수증 금액과 같은지 확인" + _picture_hint(item, ai))
+    if item.amount_from == "물품 표" and item.picture_pages:
+        item.notes.append("금액을 물품 표 합계에서 읽음(구매 계획일 수 있음) — 영수증 금액과 같은지 확인" + _picture_hint(item, ai))
+    elif item.amount is None and item.picture_pages:
+        item.notes.append("영수증 금액을 글자로 못 읽음" + _picture_hint(item, ai))
+    if ai is not None and ai.get("stale") and (item.amount is None or item.amount_from in PLAN_SOURCES):
+        item.ai_read = False                    # 그 전 판은 회의록 · 공문 PDF 의 뒤쪽 그림까지 보라고 하지 않았다 — 한 번 다시 읽는다(card_ai.lookup)
 
     item.merchant = next((r.merchant for r in receipts if r.merchant), "") or (minutes.merchant if minutes else "")
     item.shop_address = next((r.address for r in receipts if r.address), "")
@@ -1592,6 +1709,20 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
     from . import card_edits
     card_edits.apply(item)
     return item
+
+
+def _picture_hint(item: CardItem, ai: dict | None) -> str:
+    """금액을 계획(공문 · 물품 표)에서 읽었거나 모를 때 — 영수증일 수 있는 그림이 어디 있는지, AI 가 어떻게 됐는지."""
+    if not item.picture_pages:
+        return ""
+    where = " · 영수증일 수 있는 그림: " + ", ".join(item.picture_pages)
+    if ai is not None and ai.get("reading"):
+        return where + " — AI 가 읽는 중"
+    if ai is not None and ai.get("failed"):
+        return where + " — AI 로 읽지 못함, 그 쪽의 영수증을 보고 [이 결제 건 고치기] 로 금액을 고치세요"
+    if ai is not None and not ai.get("stale"):
+        return where + " — AI 도 그 그림에서 금액을 못 읽음, 그 쪽을 보고 [이 결제 건 고치기] 로 금액을 고치세요"
+    return where + " — AI 로 읽습니다(Claude Code 가 없으면 그 쪽을 보고 [이 결제 건 고치기] 로 고치세요)"
 
 
 def snack_of(folder_name: str, minutes: Minutes | None, merchant: str, ai_snack: bool | None = None) -> tuple[bool, str]:

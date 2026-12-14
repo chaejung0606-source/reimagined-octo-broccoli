@@ -1236,7 +1236,9 @@ class ClaimPage(QWidget):
         """card.read_item 이 결제 건마다 부른다 — 읽는 중 · 이번에 읽은 것 · 못 읽은 까닭 · 전에 읽어 둔 것(캐시) 차례로."""
         key = card_ai.folder_key(folder)
         if key in self._ai_reading:
-            return {"reading": True}
+            # 다시 읽는 동안에도 전에 읽어 둔 것(회의 내용 · 참석자)은 보이게 — 다시 맡기지 않게 stale 은 뺀다
+            held = {k: v for k, v in (card_ai.lookup(folder, files) or {}).items() if k != "stale"}
+            return dict(held, reading=True)
         held = self._ai_results.get(key)
         if held is not None and held[0] == card_ai.signature(folder, files):
             return held[1] if isinstance(held[1], dict) else {"failed": held[1]}
