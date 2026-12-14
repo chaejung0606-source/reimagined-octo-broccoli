@@ -215,8 +215,8 @@ def _session(monkeypatch, answers):
 
     calls = []
 
-    def fake_open(_context, project, summary, log, wait, states=(), seq="", find=None):
-        calls.append((seq, summary))
+    def fake_open(_context, project, summary, log, wait, states=(), seq="", find=None, also_summary=False):
+        calls.append((seq, summary, also_summary))
         return answers[len(calls) - 1]
 
     monkeypatch.setattr(navigate, "open_saved_sheet", fake_open)
@@ -232,22 +232,65 @@ def _session(monkeypatch, answers):
     return s, calls, logs
 
 
-def test_the_stopped_card_claim_is_opened_by_number_then_by_summary(monkeypatch):
+def test_the_stopped_card_claim_is_looked_up_by_number_or_summary_in_one_read(monkeypatch):
     from claim_downloader import navigate
     sheet = card.CardSheet("03", None, None, items=[card.CardItem(folder="a", name="가", status="saved")])
     sheet.req_cnt = "478"
     frame = object()
     monkeypatch.setattr(navigate, "_sheet_state", lambda f: {"REQ_CNT": "478"} if f is frame else {})
-    s, calls, logs = _session(monkeypatch, [(None, None, {}, "과제 1 의 결의서내역(9건)에 결의번호 478 청구서가 없습니다"),
-                                            ("page", frame, {}, "")])
+    s, calls, logs = _session(monkeypatch, [("page", frame, {}, "")])
     found, gone = s._open_own_card_sheet(None, sheet, "03_[가] 카드 결제 건", "1")
-    assert found == ("page", frame) and not gone and calls == [("478", "03_[가] 카드 결제 건"), ("", "03_[가] 카드 결제 건")]
-    # 둘 다 없으면 ERP 에서 지운 것 — 화면이 저장 기록을 지울지 묻는다
-    s, calls, logs = _session(monkeypatch, [(None, None, {}, "…에 결의번호 478 청구서가 없습니다"), (None, None, {}, "…에 대표적요 '…' 청구서가 없습니다")])
+    assert found == ("page", frame) and not gone and calls == [("478", "03_[가] 카드 결제 건", True)]
+    # 없으면 ERP 에서 지운 것 — 화면이 저장 기록을 지울지 묻는다
+    s, calls, logs = _session(monkeypatch, [(None, None, {}, "…에 결의번호 478 나 대표적요 '…' 청구서가 없습니다")])
     assert s._open_own_card_sheet(None, sheet, "03_[가] 카드 결제 건", "1") == (None, True)
     # 신청한 뒤(진행구분이 임시저장 아님) — 지운 것이 아니다
     s, calls, logs = _session(monkeypatch, [(None, None, {}, "결의번호 478 청구서가 있지만 진행구분이 임시저장 · 보완 이(가) 아닙니다")])
     assert s._open_own_card_sheet(None, sheet, "03_[가] 카드 결제 건", "1") == (None, False) and len(calls) == 1
+
+
+class _Grid:
+    """가상 스크롤 목록 흉내 — 한 번에 보이는 줄만 돌려주고, skip 에 든 번호는 첫 번 내릴 때 건너뛴다(빨리 내리면 그리지 못한 줄)."""
+    def __init__(self, rows, skip=(), window=25):
+        self.rows, self.skip, self.window, self.top, self.sweeps = rows, set(skip), window, 0, 0
+
+        class P:
+            def wait_for_timeout(_self, _ms):
+                pass
+        self.page = P()
+
+    def evaluate(self, js, arg=None):
+        from claim_downloader import erp
+        if js == erp._SCROLL_TOP_JS:
+            self.top = 0
+            self.sweeps += 1
+            return None
+        if js == erp._SCROLL_INFO_JS:
+            return {"top": self.top, "h": self.window, "sh": len(self.rows)}
+        if js == erp._SCROLL_BY_JS:
+            self.top = min(len(self.rows), self.top + max(1, int((self.window - 2) * arg)))
+            return None
+        if js == erp._PARSE_ROWS_JS:
+            shown = self.rows[self.top:self.top + self.window]
+            return [r for r in shown if not (self.sweeps == 1 and int(r["no"]) in self.skip)]
+        raise AssertionError(js[:40])
+
+
+def _rows(n):
+    return [{"r": str(i), "no": str(i + 1), "seq": str(500 - i), "gubun": "카드청구", "cont": f"청구 {i}", "amt": "1", "state": "임시저장",
+             "docNo": ""} for i in range(n)]
+
+
+def test_collect_all_reads_again_slowly_when_row_numbers_have_gaps():
+    from claim_downloader import erp
+    grid = _Grid(_rows(80), skip={32, 33, 60})
+    rows = erp.collect_all(grid)
+    assert len(rows) == 80 and erp.missing_numbers(rows) == [] and grid.sweeps == 2
+    assert erp.collect_all(_Grid(_rows(80))) and erp.missing_numbers(_rows(80)) == []
+    # 같은 결의서구분 · 결의번호인 임시저장 두 줄도 둘로 센다
+    twins = _rows(2)
+    twins[1]["seq"] = twins[0]["seq"]
+    assert len(erp.collect_all(_Grid(twins))) == 2
 
 
 # ── 화면 — [ERP 에 넣기] 를 다시 누르면 멈춘 결제 건 폴더만 다시 읽고, 바뀐 파일은 AI 로 읽은 뒤 이어서 ───────────────────
@@ -304,3 +347,19 @@ def test_claim_page_rereads_only_the_stopped_folder_then_asks_to_continue(tmp_pa
     assert "멈춘 결제 건 폴더만 다시 읽음: 261012_(17)_가나다 — 바뀐 파일 1개: 회의록_고침.pdf" in log, log[-800:]
     assert "이어서 넣습니다" in log
     page.shutdown()
+
+
+def test_hidden_number_clashing_with_another_row_is_still_this_claim_when_the_summary_matches(monkeypatch):
+    from claim_downloader import navigate
+    monkeypatch.setattr(navigate, "_sheet_state", lambda f: {"REQ_CNT": "478", "REQ_SEQ_NO": "new"})
+    monkeypatch.setattr(navigate, "_shown_req_cnt", lambda f: "")
+    monkeypatch.setattr(navigate, "_appl_cont", lambda f: "03_[가] 카드 결제 건")
+    before = {"REQ_SEQ_NO": "old"}
+    note: dict = {}
+    # 목록의 결의번호 478 은 다른 청구서 — 이 화면의 대표적요가 같으므로 이 청구서(목록 32)
+    assert navigate.sheet_mismatch(object(), "32", "03_[가] 카드 결제 건", before, others={"478": "09_[나] 다른 청구서"}, note=note) == ""
+    assert note == {"hidden": "478", "by": "대표적요"}
+    # 그 줄의 대표적요도 같으면(정말 같은 청구서가 둘) 아니다
+    assert "다른 줄" in navigate.sheet_mismatch(object(), "32", "03_[가] 카드 결제 건", before, others={"478": "03_[가] 카드 결제 건"})
+    # 옛 꼴(set) 도 그대로
+    assert "다른 줄" in navigate.sheet_mismatch(object(), "32", "03_[가] 카드 결제 건", before, others={"478"})

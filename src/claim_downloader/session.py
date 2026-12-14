@@ -1437,20 +1437,14 @@ class ErpSession:
                 return None, False
         context = self.page.context
         self.log(f"앱이 넣다가 멈춘 카드청구서(결의번호 {sheet.req_cnt})를 결의서내역에서 찾아 이어 넣습니다")
-        found = None
-        whys = []
-        for seq, what in ((sheet.req_cnt, ""), ("", summary)):
-            page, got, _row, why = navigate.open_saved_sheet(context, project, what or summary, self.log, self._wait,
-                                                             states=("임시저장", "보완"), seq=seq, find=card_erp.find_card_form)
-            if got is not None:
-                found = (page, got)
-                break
-            whys.append(why)
-            if "청구서가 없습니다" not in why:
-                break                                # 둘 이상 · 신청한 뒤 · 못 띄움 — 아래(결의서내역 확인)에서 사람에게 묻는다
+        # 결의번호 · 대표적요를 한 번 읽은 목록에서 함께 찾는다 — 숨은 결의번호(앱이 기억한 것)는 목록의 결의번호와 다를 수 있고(478 · 32),
+        # 전에는 번호로 한 번 · 대표적요로 한 번 읽다가 둘째 읽기에서 그 줄이 빠져 '없음' 이 됐다(2026-12-14 실제)
+        page, got, _row, why = navigate.open_saved_sheet(context, project, summary, self.log, self._wait, states=("임시저장", "보완"),
+                                                         seq=sheet.req_cnt, find=card_erp.find_card_form, also_summary=True)
+        found = (page, got) if got is not None else None
         if found is None:
-            gone = len(whys) == 2 and all("청구서가 없습니다" in w for w in whys)
-            self.log("멈춘 카드청구서를 앱이 띄우지 못함: " + " / ".join(w.splitlines()[0][:160] for w in whys))
+            gone = "청구서가 없습니다" in why            # 둘 이상 · 신청한 뒤 · 못 띄움 — 아래(결의서내역 확인)에서 사람에게 묻는다
+            self.log("멈춘 카드청구서를 앱이 띄우지 못함: " + why.splitlines()[0][:300])
             return None, gone
         hidden = navigate._sheet_state(found[1]).get("REQ_CNT", "")
         if hidden and hidden != sheet.req_cnt:

@@ -672,9 +672,15 @@ def test_open_saved_sheet_accepts_a_fresh_sheet_whose_hidden_number_differs(monk
     monkeypatch.setattr(navigate, "_appl_cont", lambda f: "02_다른 청구서")
     page, frame, row, why = navigate.open_saved_sheet(object(), "202408470003", "02_2026년도 9월 (나)형 근로장학금", lambda m: None, lambda s: None)
     assert frame is None and "결의번호 323 의 것" in why and "결의서내역에 없는 번호" in why and "02_다른 청구서" in why
-    # 숨은 번호가 목록의 다른 줄(224)이면 대표적요가 같아도 다른 청구서다
+    # 숨은 번호가 목록의 다른 줄(224)과 겹쳐도 그 줄의 대표적요가 다르고 이 화면의 대표적요가 같으면 이 청구서다 — 숨은 번호는 목록의 결의번호와
+    # 다른 차례라 겹칠 수 있다(2026-12-14 카드청구서 478 · 목록 32)
     calls, form_frame = _patch_list(monkeypatch, rows, seq="224")
     monkeypatch.setattr(navigate, "_appl_cont", lambda f: "02_2026년도 9월 (나)형 근로장학금")
+    page, frame, row, why = navigate.open_saved_sheet(object(), "202408470003", "02_2026년도 9월 (나)형 근로장학금", lambda m: None, lambda s: None)
+    assert frame is form_frame and why == ""
+    # 그 다른 줄도 대표적요가 같으면(같은 대표적요의 승인된 청구서) 어느 것인지 몰라 멈춘다
+    same_rows = [rows[0], dict(rows[1], cont="02_2026년도 9월 (나)형 근로장학금")]
+    calls, form_frame = _patch_list(monkeypatch, same_rows, seq="224")
     page, frame, row, why = navigate.open_saved_sheet(object(), "202408470003", "02_2026년도 9월 (나)형 근로장학금", lambda m: None, lambda s: None)
     assert frame is None and "결의번호 224 의 것" in why and "결의서내역의 다른 줄" in why
     # 이미 떠 있던 화면(누르기 전)은 대표적요만으로는 그 청구서로 보지 않는다 — 신청정보나 번호로만

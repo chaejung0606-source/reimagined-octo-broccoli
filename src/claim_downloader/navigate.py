@@ -980,14 +980,16 @@ def _page_of(context, frame):
 
 
 def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str], None], wait: Callable[[float], None],
-                     states: tuple[str, ...] = ("임시저장", "보완"), seq: str = "", find=None):
+                     states: tuple[str, ...] = ("임시저장", "보완"), seq: str = "", find=None, also_summary: bool = False):
     """결의서내역에서 대표적요가 summary 이고 진행구분이 states(임시저장 · 보완요청)인 청구서 하나를 골라 [상세조회/변경](#btnDetail)으로
     그 작성 화면을 띄운다 — (창, 작성 프레임, 그 줄, 까닭). 첨부만 다시 올리기(claims/reattach.py, 담당자 2026-10-23).
     seq(결의번호)를 주면 대표적요 대신 그 번호의 줄 — 첨부만 다시 올리기 카드(2026-12-11)에서 담당자가 결의번호를 적었을 때.
     이미 그 청구서(결의번호)의 작성 화면이 떠 있으면 누르지 않고 그것을 돌려준다. 같은 대표적요가 둘 이상이거나 없으면 띄우지 않고 까닭만 —
     없으면 그 과제의 임시저장 · 보완요청 청구서를 까닭에 적어 무엇을 적어야 하는지 알게 한다.
     누르는 것: show_list 의 화면 이동 · 줄의 선택 칸(erp.select_row) · #btnDetail — 받기(erp.process_one)와 같다. 읽기는 가상 스크롤을 내리기만.
-    find(context) → (창, 프레임) 은 작성 화면 찾기 — 기본은 일반청구(form.find_form), 카드청구는 card_erp.find_card_form(멈춘 청구서 이어 넣기)."""
+    find(context) → (창, 프레임) 은 작성 화면 찾기 — 기본은 일반청구(form.find_form), 카드청구는 card_erp.find_card_form(멈춘 청구서 이어 넣기).
+    also_summary 면 결의번호 seq 나 대표적요 summary 가 같은 줄을 한 번 읽은 목록에서 함께 찾는다 — 앱이 기억한 숨은 결의번호가 목록의 결의번호와
+    다를 수 있어서(2026-12-14 실제: 카드청구서의 숨은 번호 478 · 목록 32), 두 번 읽다가 둘째 읽기에서 그 줄이 빠지지 않게."""
     from .claims import form
     find = find or form.find_form
     project_no = re.sub(r"\D", "", str(project_no or ""))
@@ -997,7 +999,11 @@ def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str]
     _wait(lambda: (_evaluate(frame, erp.GRID_ROWS_JS) or 0) > 0, wait, tries=10)
     rows = erp.collect_all(frame)
     want_seq = re.sub(r"\D", "", str(seq or ""))
-    if want_seq:
+    if want_seq and also_summary and summary:
+        want = _squash(summary)
+        same = [r for r in rows if str(r.get("seq") or "") == want_seq or (want and _squash(r.get("cont", "")) == want)]
+        what = f"결의번호 {want_seq} 나 대표적요 '{summary}'"
+    elif want_seq:
         same = [r for r in rows if str(r.get("seq") or "") == want_seq]
         what = f"결의번호 {want_seq}"
     else:
@@ -1020,11 +1026,11 @@ def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str]
         return None, None, {}, f"진행구분이 {label} 인 {what} 청구서가 {len(cands)}개입니다 — {found}. ERP 에서 하나만 남기세요"
     row = cands[0]
     seq = str(row.get("seq") or "")
-    if want_seq:
+    if want_seq and not (also_summary and summary):
         summary = str(row.get("cont") or summary)       # 작성 화면이 그 청구서인지 볼 때(sheet_mismatch) 쓰는 대표적요
     # 목록의 다른 줄 결의번호 — 작성 화면의 숨은 번호가 이 가운데 하나면 정말 다른 청구서가 뜬 것이고, 아니면(보완요청 223 의 숨은 #REQ_CNT 323 처럼)
     # 같은 청구서의 다른 번호일 수 있다(담당자 실제 2026-10-23 16:16 · 16:42)
-    others = {str(r.get("seq") or "") for r in rows if str(r.get("seq") or "") and str(r.get("seq") or "") != seq}
+    others = {str(r.get("seq") or ""): str(r.get("cont") or "") for r in rows if str(r.get("seq") or "") and str(r.get("seq") or "") != seq}
 
     seen: dict = {}
 
@@ -1071,7 +1077,7 @@ def open_saved_sheet(context, project_no: str, summary: str, log: Callable[[str]
 
 
 def sheet_mismatch(frame, seq: str, summary: str, before: dict | None = None,
-                   others: set[str] | frozenset[str] | None = None, note: dict | None = None) -> str:
+                   others: set[str] | frozenset[str] | dict | None = None, note: dict | None = None) -> str:
     """작성 프레임이 결의번호 seq 의 청구서가 아니면 그 까닭(빈 글이면 맞다). 담당자 실제 2026-10-23: 보완요청 결의번호 223 을 [상세조회/변경] 으로
     열자 작성 프레임(rexpe_0084_01.act)은 떴는데 숨은 #REQ_CNT 가 그 번호가 아니라 '뜨지 않았습니다' 로 멈췄다 — #REQ_CNT 는 임시저장(실측 ⑤)에서만
     확인된 칸이라 이것만 믿지 않는다. ① #REQ_CNT == seq ② 프레임 주소의 REQ_CNT=seq(실측 ⑤ 주소 꼴) ②-2 화면 위 '신청정보' 칸의 첫 숫자
@@ -1079,6 +1085,7 @@ def sheet_mismatch(frame, seq: str, summary: str, before: dict | None = None,
     ④ 다른 번호가 있어도(같은 날 16:16 · 16:42 — 보완요청 223 의 숨은 #REQ_CNT · 주소가 323) 그 번호가 결의서내역의 다른 줄(others)이 아니고, 눌러서 새로 뜬 화면이며,
     대표적요가 summary 와 같으면 같은 청구서의 다른 번호로 본다 — note 에 hidden(그 번호) · by(무엇으로 알아봤는지)를 남겨 기록에 적는다. 다른 줄의 번호면 여전히 아니다."""
     note = note if note is not None else {}
+    conts = dict(others) if isinstance(others, dict) else {}
     others = set(others or ())
     state = _sheet_state(frame)
     cnt = state.get("REQ_CNT", "")
@@ -1099,7 +1106,10 @@ def sheet_mismatch(frame, seq: str, summary: str, before: dict | None = None,
     found = hidden or shown
     if found:
         listed = found in others
-        if fresh and not listed:
+        # 숨은 번호가 목록의 다른 줄 결의번호와 겹쳐도 그 줄의 대표적요가 다르고 이 화면의 대표적요가 같으면 같은 청구서다 — 숨은 번호는
+        # 목록의 결의번호와 다른 차례라 겹칠 수 있다(카드청구서 478 · 목록 32, 2026-12-14)
+        clash = listed and found in conts and _squash(conts[found]) != _squash(summary)
+        if fresh and (not listed or clash):
             appl = _appl_cont(frame)
             if appl and _squash(appl) == _squash(summary):
                 note.update(hidden=found, by="대표적요")

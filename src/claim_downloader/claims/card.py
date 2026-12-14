@@ -533,7 +533,7 @@ class Minutes:
 MEETING_LABELS = {"used": "회의일자", "start": "시작 시각", "end": "끝 시각", "place": "장소", "agenda": "목적(안건)",
                   "content": "내용", "attendees": "참석자"}
 SOURCE_TEXT = {"hwpx": "회의록(.hwpx)", "pdf": "회의록 PDF 글자", "ai": "AI 가 회의록에서 읽음", "guess": "시작 + 1시간(끝 시각이 회의록에 없음)",
-               "event": "특강 · 행사 문서(결과보고 · 계획 · 서명부) 글자"}
+               "event": "특강 · 행사 문서(결과보고 · 계획 · 서명부) 글자", "edit": "미리 보기에서 고침"}
 
 
 def _squash(text) -> str:
@@ -1588,6 +1588,9 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
         item.notes.append("소모성물품인데 물품 표(품명 · 수량 · 단가 · 금액 엑셀)가 없음")
     if not item.title:
         item.notes.append("건명이 없음 — 폴더 이름에 사용일 뒤로 적어 주세요")
+    # 미리 보기에서 사람이 고친 값이 폴더 · 영수증 · 회의록 · AI 보다 먼저(card_edits, 담당자 2026-12-14)
+    from . import card_edits
+    card_edits.apply(item)
     return item
 
 
@@ -1839,8 +1842,21 @@ def pick(item: CardItem, payments: list[Payment], taken=()) -> tuple[int | None,
     if item.amount is not None:
         cands = [p for p in day if item.amount in (p.balance, p.amount)]
         if not cands:
-            return None, (f"{item.used:%m-%d} 에 {item.amount:,}원인 결제 건이 없음 — 그날: "
-                          + ", ".join(p.label() for p in day[:5]))
+            # 그날 그 금액이 없어도 가맹점이 맞는 줄이 하나면 그 줄 — 읽은 금액(공문 · 회의록 · AI)이 틀린 때가 있다(2026-12-14 실제:
+            # 폴더 셋이 모두 30,000원으로 읽혀 그날의 150,000원 결제 건을 못 고르고 사람에게 물었다). 금액은 확인할 것으로 남긴다
+            shops = [p for p in day if item.merchant and shop_match(item.merchant, p.shop)]
+            if item.card_last:
+                shops = [p for p in shops if not p.card_last or p.card_last == item.card_last]
+            if mine:
+                shops = [p for p in shops if not _approval_key(p.approval) or _approval_key(p.approval) == mine]
+            if len(shops) == 1:
+                found = shops[0]
+                return found.index, (f"사용일 · 가맹점이 맞는 줄 하나 — 금액은 폴더 {item.amount:,}원"
+                                     + (f"({item.amount_from})" if item.amount_from else "")
+                                     + f" · 목록 {(found.balance or found.amount or 0):,}원으로 다름(확인)")
+            return None, (f"{item.used:%m-%d} 에 {item.amount:,}원"
+                          + (f"({item.amount_from}에서 읽음)" if item.amount_from else "")
+                          + "인 결제 건이 없음 — 그날: " + ", ".join(p.label() for p in day[:5]))
     if len(cands) > 1 and item.card_last:
         narrowed = [p for p in cands if p.card_last == item.card_last]
         cands = narrowed or cands

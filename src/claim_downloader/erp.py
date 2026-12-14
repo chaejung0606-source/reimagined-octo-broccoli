@@ -219,6 +219,9 @@ _SCROLL_INFO_JS = """() => { const v=document.querySelector('.jgrid-viewport');
     return v ? {top:v.scrollTop, h:v.clientHeight, sh:v.scrollHeight} : null; }"""
 _SCROLL_NEXT_JS = """() => { const v=document.querySelector('.jgrid-viewport');
     if(v) v.scrollTop = Math.min(v.scrollHeight, v.scrollTop + v.clientHeight - 60); }"""
+# 보이는 높이의 몇 배만큼 내림 — 1 이면 _SCROLL_NEXT_JS 와 같다(천천히 다시 읽을 때 반만)
+_SCROLL_BY_JS = """(part) => { const v=document.querySelector('.jgrid-viewport');
+    if(v) v.scrollTop = Math.min(v.scrollHeight, v.scrollTop + Math.max(20, (v.clientHeight - 60) * part)); }"""
 
 
 def parse_rows(fr) -> list[dict]:
@@ -228,37 +231,55 @@ def parse_rows(fr) -> list[dict]:
         return []
 
 
-def collect_all(fr) -> list[dict]:
-    """가상 스크롤 목록을 끝까지 내리며 전 행 수집(문서번호/결의번호 기준 중복 제거)."""
+def collect_all(fr, passes: int = 3) -> list[dict]:
+    """가상 스크롤 목록을 끝까지 내리며 전 행 수집(문서번호/결의번호 기준 중복 제거).
+    No 칸(1, 2, 3 …)에 빈 번호가 있으면 줄을 건너뛰고 읽은 것 — 천천히 한 번 더 내리며 채운다(2026-12-14 실제: 같은 목록을 잇달아 읽었는데
+    375건 · 364건으로 달라 이어 넣을 청구서 줄이 빠졌다)."""
     seen, out = set(), []
 
     def grab():
         for r in parse_rows(fr):
-            key = r["docNo"] or (r["gubun"] + "#" + r["seq"])
+            # 문서번호가 없는 줄(임시저장)은 목록 줄 번호(r)까지 — 같은 결의서구분 · 결의번호의 두 줄을 하나로 보지 않게
+            key = r["docNo"] or (str(r.get("r") or "") + "|" + r["gubun"] + "#" + r["seq"])
             if r["seq"] and key not in seen:
                 seen.add(key)
                 out.append(r)
 
-    try:
-        fr.evaluate(_SCROLL_TOP_JS)
-    except Exception:          # noqa: BLE001
-        pass
-    grab()
-    last = -1
-    for _ in range(400):
+    def sweep(step: float, pause: int) -> None:
         try:
-            info = fr.evaluate(_SCROLL_INFO_JS)
-        except Exception:      # noqa: BLE001
-            info = None
-        if not info:
-            break
-        if info["top"] + info["h"] >= info["sh"] - 5 and info["top"] == last:
-            break
-        last = info["top"]
-        fr.evaluate(_SCROLL_NEXT_JS)
-        fr.page.wait_for_timeout(250)
+            fr.evaluate(_SCROLL_TOP_JS)
+        except Exception:          # noqa: BLE001
+            pass
         grab()
+        last = -1
+        for _ in range(800):
+            try:
+                info = fr.evaluate(_SCROLL_INFO_JS)
+            except Exception:      # noqa: BLE001
+                info = None
+            if not info:
+                break
+            if info["top"] + info["h"] >= info["sh"] - 5 and info["top"] == last:
+                break
+            last = info["top"]
+            fr.evaluate(_SCROLL_BY_JS, step)
+            fr.page.wait_for_timeout(pause)
+            grab()
+
+    for n in range(max(1, passes)):
+        sweep((1.0, 0.5, 0.35)[min(n, 2)], (250, 500, 800)[min(n, 2)])
+        if not missing_numbers(out):
+            break
     return out
+
+
+def missing_numbers(rows: list[dict]) -> list[int]:
+    """No 칸 번호 가운데 빠진 것 — 번호를 못 읽은 목록이면 빈 목록."""
+    nos = sorted({int(r["no"]) for r in rows if str(r.get("no") or "").isdigit()})
+    if len(nos) < 2:
+        return []
+    have = set(nos)
+    return [n for n in range(nos[0], nos[-1] + 1) if n not in have]
 
 
 # ── 상세화면: 이체자(입금처>예금주) + 비목명 ─────────────────────────────

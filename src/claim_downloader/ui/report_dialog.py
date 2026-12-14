@@ -101,8 +101,10 @@ class ReportDialog(QDialog):
                  rows: list[ReportRow] | None = None, notes: list[str] | None = None, notes_title: str = "확인할 것",
                  footer: str = "", accept_text: str = "", close_text: str = "닫기",
                  side_detail: bool = False, stretch: int | None = None, detail_title: str = "자세히 — 표에서 줄을 고르세요",
-                 embedded: bool = False):
+                 embedded: bool = False, on_edit=None, edit_text: str = "고른 줄 고치기"):
         super().__init__(parent)
+        # on_edit(줄 번호) → 고친 뒤의 ReportRow(없으면 그대로) — 카드 미리 보기에서 틀린 값을 고친다(담당자 2026-12-14)
+        self._on_edit = on_edit
         self._embedded = embedded
         if embedded:
             self.setWindowFlags(Qt.Widget)          # 창이 아니라 탭 안의 위젯
@@ -192,15 +194,7 @@ class ReportDialog(QDialog):
                 if width:
                     self.table.setColumnWidth(col, width)
             for r, row in enumerate(self._rows):
-                badge = QTableWidgetItem(row.status)
-                badge.setData(PillDelegate.ROLE, row.tone)
-                self.table.setItem(r, 0, badge)
-                for c, value in enumerate(row.cells):
-                    item = QTableWidgetItem(value)
-                    item.setToolTip(row.tips.get(c, value))
-                    if c in row.right:
-                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                    self.table.setItem(r, c + 1, item)
+                self._set_row(r, row)
             has_detail = any(row.detail or row.html for row in self._rows)
             if side_detail and has_detail:
                 # 목록은 왼쪽에 좁게, 자세히는 오른쪽에 넓게 — 사이 경계는 끌어서 바꾼다
@@ -215,6 +209,17 @@ class ReportDialog(QDialog):
                 label.setObjectName("fieldLabel")
                 side.addWidget(label)
                 side.addWidget(self.detail, 1)
+                if on_edit is not None:
+                    line = QHBoxLayout()
+                    hint = WrapLabel("값이 틀렸으면 고치세요 — 줄을 두 번 눌러도 됩니다. 고친 값은 폴더를 다시 읽어도 남습니다.")
+                    hint.setObjectName("muted")
+                    line.addWidget(hint, 1)
+                    self.edit_button = QPushButton(edit_text)
+                    self.edit_button.setAutoDefault(False)
+                    self.edit_button.clicked.connect(self._edit_current)
+                    line.addWidget(self.edit_button)
+                    side.addLayout(line)
+                    self.table.cellDoubleClicked.connect(lambda row, _c: self._edit_current(row))
                 split = QSplitter(Qt.Horizontal)
                 split.setChildrenCollapsible(False)
                 split.addWidget(self.table)
@@ -307,6 +312,31 @@ class ReportDialog(QDialog):
                 self.table.setFocus()
                 return
 
+    def _set_row(self, r: int, row: ReportRow) -> None:
+        badge = QTableWidgetItem(row.status)
+        badge.setData(PillDelegate.ROLE, row.tone)
+        self.table.setItem(r, 0, badge)
+        for c, value in enumerate(row.cells):
+            item = QTableWidgetItem(value)
+            item.setToolTip(row.tips.get(c, value))
+            if c in row.right:
+                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.table.setItem(r, c + 1, item)
+
+    def _edit_current(self, row: int | None = None) -> None:
+        """고른 줄을 고친다 — on_edit 이 고친 뒤의 줄을 돌려주면 그 줄 · 자세히를 다시 그린다."""
+        if self._on_edit is None or self.table is None:
+            return
+        r = self.table.currentRow() if row is None or row is False else row
+        if not 0 <= r < len(self._rows):
+            return
+        fresh = self._on_edit(r)
+        if isinstance(fresh, ReportRow):
+            self._rows[r] = fresh
+            self._set_row(r, fresh)
+            self.table.selectRow(r)
+            self._show_detail(r)
+
     def _show_detail(self, row: int) -> None:
         if self.detail is None or not 0 <= row < len(self._rows):
             return
@@ -351,7 +381,7 @@ def _plain(value):
 def report_to_data(kwargs: dict) -> dict:
     """show_report 에 넘긴 값 → JSON. 줄(ReportRow) · 확인할 것(checks.Note — 무엇 · 어디서 · 할 일 · 무게)을 그대로 담는다.
     묻는 창의 단추(accept_text)는 담지 않는다 — 다시 볼 때는 닫기만."""
-    out = {k: v for k, v in kwargs.items() if k not in ("rows", "notes", "columns", "accept_text", "close_text")}
+    out = {k: v for k, v in kwargs.items() if k not in ("rows", "notes", "columns", "accept_text", "close_text", "on_edit", "edit_text")}
     out["columns"] = [[name, width] for name, width in kwargs.get("columns") or []]
     out["rows"] = [{"status": r.status, "tone": r.tone, "cells": [str(c) for c in r.cells], "detail": r.detail,
                     "tips": {str(k): v for k, v in r.tips.items()}, "right": list(r.right), "html": r.html, "key": _plain(r.key)}

@@ -904,6 +904,43 @@ def _run(page, frame, job, sheet, summary, log, ask, wait, live, should_stop, on
     return report
 
 
+def _settle_choice(frame, item: card.CardItem, key, why: str, ask: Ask, wait, result: ItemResult,
+                   log: Callable[[str], None]) -> tuple[bool, str]:
+    """고른 결제 건을 정한다 — 앱이 고른 줄(key)이 폴더와 안 맞으면 한 번 묻고, 사람이 고른 줄은 그대로 믿고 그 결제 금액으로 넣는다."""
+    if key is not None:
+        loose = "다름(확인)" in why           # 승인번호 · 가맹점으로 고른 줄 — 금액이 달라도 그 줄이 맞다(확인할 것으로 남김)
+        ok, bad = _selection_matches(item, _selected(frame), loose)
+        if not ok:
+            if not ask(f"{item.name}: 앱이 고른 줄이 폴더와 맞지 않습니다 — {bad}. 미청구 카드내역에서 맞는 줄의 라디오를 고른 뒤 [계속] — "
+                       "고르신 줄의 결제 금액으로 넣습니다."):
+                return False, bad + " — 멈춤"
+            key = None                       # 이제 사람이 고른 줄
+    differ = ""
+    if key is None:
+        # 사람이 직접 고른 줄은 그대로 믿는다 — 폴더 금액 · 사용일과 달라도 다시 묻지 않는다(2026-12-14 실제: 담당자가 맞는 줄을 골랐는데
+        # 폴더에서 잘못 읽은 금액 30,000원과 다르다고 [계속] 마다 다시 물어 멈췄다 — "미청구내역 고르고 다시하는데 왜 못알아들어")
+        ok, why = _ask_until(lambda: (_is_selected(_selected(frame)), "결제 건이 골라지지 않음"), ask,
+                             lambda w: f"{item.name}: 미청구 카드내역에서 줄의 라디오가 골라지지 않았습니다 — 맞는 줄을 고른 뒤 [계속].", wait)
+        if not ok:
+            return False, why
+        _same, differ = _selection_matches(item, _selected(frame))
+    chosen = _selected(frame)
+    paid = parse_amount(chosen.get("REQ_AMT"))
+    if paid is not None and item.amount is not None and paid != item.amount:
+        shown = f"{chosen.get('EXP_DT') or '?'} · {chosen.get('BUY_WHERE') or '?'} · {paid:,}원"
+        how = "직접 고르신" if key is None else "고른"
+        result.review.append(f"{how} 결제 건({shown})의 금액이 폴더에서 읽은 금액 {item.amount:,}원"
+                             + (f"({item.amount_from})" if item.amount_from else "")
+                             + f"과 다릅니다 — 결제 금액 {paid:,}원으로 넣었습니다. 일부만 청구할 것이면 작성 화면의 청구액을 고치세요")
+        log(f"결제 금액 {paid:,}원으로 넣습니다 — 폴더에서 읽은 금액 {item.amount:,}원과 다름")
+        item.amount, item.amount_from = paid, "ERP 결제 건"
+    day_note = next((part for part in differ.split(" · ") if part.startswith("사용일")), "")
+    if key is None and day_note:
+        result.review.append(f"직접 고르신 결제 건의 {day_note} — 맞는 결제 건인지 확인하세요")
+    result.lines.append(f"결제 건: {chosen.get('EXP_DT')} · {chosen.get('BUY_WHERE')} · {chosen.get('REQ_AMT')}원")
+    return True, ""
+
+
 def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned: tuple, summary: str, log, ask: Ask, wait,
               messages: list[str], result: ItemResult, members, watch=None) -> tuple[object, str]:
     log("── %d. %s (사용일 %s · %s원 · %s)" % (index + 1, item.name, f"{item.used:%m-%d}" if item.used else "?",
@@ -947,18 +984,12 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
             # 금액 · 사용일을 모르는 건도 있다 — 전에는 금액이 없으면 이 글을 만들다 오류로 멈췄다(2026-11-16 검수)
             when = f"사용일 {item.used:%m-%d}" if item.used else "사용일"
             much = f"{item.amount:,}원" if item.amount is not None else "금액을 모르는"
-            if not ask(f"{item.name}: 결제 건을 앱이 고르지 못했습니다 — {why}. 미청구 카드내역에서 {when} · {much} 줄의 라디오를 직접 고른 뒤 [계속]."):
+            if not ask(f"{item.name}: 결제 건을 앱이 고르지 못했습니다 — {why}. 미청구 카드내역에서 맞는 줄({when} · {much} 이 아니어도 됩니다)의 "
+                       "라디오를 직접 고른 뒤 [계속] — 고르신 줄의 결제 금액으로 넣습니다."):
                 return False, why + " — 멈춤"
-    by_approval = key is not None and why.startswith("승인번호") and "다름" in why
-    ok, why = _ask_until(lambda: _selection_matches(item, _selected(frame), by_approval), ask,
-                         lambda w: (f"{item.name}: {w}. 고른 줄이 맞는데 폴더 쪽 금액(폴더 이름 끝 · 영수증)이 틀렸으면 고친 뒤 다시 넣고, "
-                                    "줄이 틀렸으면 미청구 카드내역에서 맞는 줄을 고른 뒤 [계속]."), wait)
+    ok, why = _settle_choice(frame, item, key, why, ask, wait, result, log)
     if not ok:
         return False, why
-    if by_approval:
-        result.review.append(f"승인번호가 같은 결제 건을 골랐지만 금액이 폴더와 다릅니다 — 영수증 금액을 확인하세요({item.name})")
-    chosen = _selected(frame)
-    result.lines.append(f"결제 건: {chosen.get('EXP_DT')} · {chosen.get('BUY_WHERE')} · {chosen.get('REQ_AMT')}원")
 
     # 2. 비목 → 청구구분(비목을 먼저 골라야 청구구분이 살아난다)
     category = CATEGORY_CODES.get(sheet.code, "")

@@ -620,6 +620,7 @@ class ClaimPage(QWidget):
         self.form_stack.addWidget(self.scholarship_scroll)
         self.card_panel = CardPanel()
         self.card_panel.reload_requested.connect(self._reload_card)
+        self.card_panel.edit_requested.connect(self._edit_from_panel)
         self.card_panel.sheet_changed.connect(self._sync_buttons)
         self.card_scroll = QScrollArea()
         self.card_scroll.setWidgetResizable(True)
@@ -1393,26 +1394,82 @@ class ClaimPage(QWidget):
         rows = []
         for index, item in enumerate(sheet.items):
             result = by_index.get(index)
-            if result is None:
-                if item.status != "saved":
-                    continue
-                status, tone, note = "저장됨", "success", "전에 넣음"
-            else:
-                status, tone = {"saved": ("저장됨", "success"), "skipped": ("건너뜀", "neutral"), "stopped": ("멈춤", "danger"),
-                                "planned": ("넣을 것", "info")}.get(result.status, ("—", "neutral"))
-                if result.status == "saved" and result.review:
-                    status, tone = "저장·확인", "warning"
-                elif result.status == "planned" and (item.blocking() or result.review):
-                    status, tone = "확인 필요", "warning"
-                note = result.note if result.note and result.status != "saved" else ""
-            review = review_of(item, result)
-            count = f"{len(review)}건" if review else "—"
-            rows.append(ReportRow(status, tone, [f"{item.used:%m-%d}" if item.used else "?", f"({item.req_div})" if item.req_div else "?",
-                                                 item.title, _money(item.amount) or "모름", count],
-                                  detail=item_detail(item, job.folder, result),
-                                  html=(f"<p><b>{html.escape(note)}</b></p>" if note else "") + item_html(item, job.folder, result),
-                                  tips={1: item.req_div_name, 2: item.title, 4: "\n".join(review) or "확인할 것 없음"}, right=(3, 4)))
+            if result is None and item.status != "saved":
+                continue
+            rows.append(self._card_row(job, item, index, result))
         return rows
+
+    def _card_row(self, job, item, index: int, result) -> ReportRow:
+        if result is None:
+            status, tone, note = "저장됨", "success", "전에 넣음"
+        else:
+            status, tone = {"saved": ("저장됨", "success"), "skipped": ("건너뜀", "neutral"), "stopped": ("멈춤", "danger"),
+                            "planned": ("넣을 것", "info")}.get(result.status, ("—", "neutral"))
+            if result.status == "saved" and result.review:
+                status, tone = "저장·확인", "warning"
+            elif result.status == "planned" and (item.blocking() or result.review):
+                status, tone = "확인 필요", "warning"
+            note = result.note if result.note and result.status != "saved" else ""
+        review = review_of(item, result)
+        count = f"{len(review)}건" if review else "—"
+        return ReportRow(status, tone, [f"{item.used:%m-%d}" if item.used else "?", f"({item.req_div})" if item.req_div else "?",
+                                        item.title, _money(item.amount) or "모름", count],
+                         detail=item_detail(item, job.folder, result),
+                         html=(f"<p><b>{html.escape(note)}</b></p>" if note else "") + item_html(item, job.folder, result),
+                         tips={1: item.req_div_name, 2: item.title, 4: "\n".join(review) or "확인할 것 없음"}, right=(3, 4), key=index)
+
+    def _edit_card_item(self, row: int, job, sheet, index: int, parent=None):
+        """결제 건 하나를 고친다(ui/card_edit — 담당자 2026-12-14 "미리보기에서 틀린내용이 있으면 수정할 수 있게") — 고친 값을 남기고
+        그 결제 건 폴더만 다시 읽어 새 계획을 돌려준다. 고치지 않았거나 이미 넣은 결제 건이면 None."""
+        from ..card_edit import edit_item
+        if not 0 <= index < len(sheet.items) or self._erp_running:
+            return None
+        item = sheet.items[index]
+        if item.status == "saved":
+            QMessageBox.information(parent or self, "결제 건 고치기", "이미 ERP 에 임시저장한 결제 건입니다 — ERP 의 카드청구 화면(회의록등록)에서 고치세요.")
+            return None
+        if not edit_item(parent or self, item):
+            return None
+        was = item.status
+        fresh = card_mod.reread_item(sheet, index, ai_lookup=self._ai_lookup)
+        fresh.status = was if was == "stopped" else ""
+        changed = next((line for line in reversed(fresh.read_log) if line.startswith("미리 보기에서 고친 값")), "고친 값을 지움(폴더에서 읽은 대로)")
+        self._append_log(f"결제 건 고침: {fresh.name} — {changed}")
+        self._problems[row] = job.problems()
+        self._queue_card_ai(job)
+        if self._current == row:
+            self._card_show_keep(job)
+        self._set_status(row, "ai" if self._card_ai_busy(job) else "read" if not self._problems[row] else "problem")
+        self._refresh_row(row)
+        self._sync_buttons()
+        return card_erp.plan_item(fresh, index, self._card_members(job, row))
+
+    def _edit_from_panel(self, index: int) -> None:
+        """카드 패널의 [고른 결제 건 고치기] · 줄 두 번 누르기."""
+        row = self._current
+        job = self._cards[row] if 0 <= row < len(self._cards) else None
+        sheet_index = self.card_panel.chosen_sheet()
+        if job is None or sheet_index < 0 or self._kinds[row] != kinds.CARD:
+            return
+        if self._edit_card_item(row, job, job.sheets[sheet_index], index) is not None and 0 <= index < self.card_panel.table.rowCount():
+            self.card_panel.table.selectRow(index)
+
+    def _card_editor(self, row: int, job, sheet):
+        """미리 보기 · 넣기 확인 창의 [고른 줄 고치기] — 표의 줄(key = 결제 건 번호)을 고친 뒤의 줄로."""
+        def edit(r: int):
+            from PySide6.QtWidgets import QApplication
+            rows = getattr(edit, "rows", None)
+            dialog = QApplication.activeModalWidget()
+            index = rows[r].key if rows and 0 <= r < len(rows) else None
+            if not isinstance(index, int):
+                return None
+            plan = self._edit_card_item(row, job, sheet, index, parent=dialog)
+            if plan is None:
+                return None
+            fresh = self._card_row(job, sheet.items[index], index, plan)
+            rows[r] = fresh
+            return fresh
+        return edit
 
     def _preview_card(self, row: int) -> None:
         job = self._cards[row] if 0 <= row < len(self._cards) else None
@@ -1423,10 +1480,13 @@ class ClaimPage(QWidget):
         report = card_erp.run(None, None, job, sheet, lambda _m: None, ask=lambda _m: False, dry_run=True,
                               members=self._card_members(job, row), test_mode=self.test_mode.isChecked())
         self.card_panel.set_plans(index, report.results)
+        rows = self._card_rows(job, sheet, report.results)
+        editor = self._card_editor(row, job, sheet)
+        editor.rows = rows
         show_report(self, title="미리 보기", heading=f"ERP 에 넣지 않았습니다 — 카드 {sheet.main_summary or '(비목 모름)'}", tone="info",
                     summary=[f"대표적요: {report.summary}", f"결제 {len(report.results)}건 · {sum(i.amount or 0 for i in sheet.items if i.status != 'saved'):,}원"]
                             + ([f"결의번호 {sheet.req_cnt} 에 이어서" ] if sheet.req_cnt else []),
-                    columns=CARD_COLUMNS, rows=self._card_rows(job, sheet, report.results), side_detail=True, stretch=CARD_STRETCH,
+                    columns=CARD_COLUMNS, rows=rows, side_detail=True, stretch=CARD_STRETCH, on_edit=editor, edit_text="이 결제 건 고치기",
                     detail_title="고른 결제 건 — 확인할 것 · ERP 에 넣을 값 · 읽은 곳",
                     notes=job.problems() + [f"읽지 않음: {s}" for s in job.skipped],
                     footer="왼쪽에서 결제 건을 고르면 오른쪽에 확인할 것 · ERP 에 넣을 값(칠한 줄이 볼 값) · 읽은 곳이 보입니다. 실제로 넣으려면 '미리 보기만' 체크를 풀고 "
@@ -1480,20 +1540,30 @@ class ClaimPage(QWidget):
         hard = ([] if sheet.code else ["이 청구서의 비목을 모릅니다 — 청구서 폴더 이름을 '03_[비목명] …' 처럼 비목 번호로 시작하게 하세요"]) + \
                [f"{i.name}: " + " · ".join(i.blocking()) for i in left if i.blocking()]
         if hard:
-            QMessageBox.warning(self, "넣기 전에 고칠 것", "\n".join("· " + p for p in hard) + "\n\n고친 뒤 [다시 읽기] 를 누르세요.")
+            box = QMessageBox(QMessageBox.Warning, "넣기 전에 고칠 것", "\n".join("· " + p for p in hard)
+                              + "\n\n미리 보기에서 그 결제 건을 골라 [이 결제 건 고치기] 로 고치거나, 폴더를 고친 뒤 [다시 읽기] 를 누르세요.", parent=self)
+            fix = box.addButton("미리 보기에서 고치기", QMessageBox.AcceptRole)
+            box.addButton("닫기", QMessageBox.RejectRole)
+            box.setDefaultButton(fix)
+            box.exec()
+            if box.clickedButton() is fix:
+                self._preview_card(row)
             return
         test = self.test_mode.isChecked()
         plan = card_erp.run(None, None, job, sheet, lambda _m: None, ask=lambda _m: False, dry_run=True,
                             members=self._card_members(job, row), test_mode=test)
         self.card_panel.set_plans(index, plan.results)
         project = self._projects[row] if row < len(self._projects) else self._last_project()
+        rows = self._card_rows(job, sheet, plan.results)
+        editor = self._card_editor(row, job, sheet)
+        editor.rows = rows
         if not show_report(
                 self, title="ERP 에 넣기", tone="warning",
                 heading=f"결제 건 하나씩 넣고 [저장](임시저장) 합니다 — {len(left)}건 · [신청] 은 누르지 않습니다",
                 summary=[f"대표적요: {plan.summary}", f"ERP 과제: {navigate.label_of(project)}"]
                         + ([f"결의번호 {sheet.req_cnt} 에 이어서 넣습니다"] if sheet.req_cnt else [])
                         + (["시험 — 대표적요 앞에 [시험]. 시험 청구서를 ERP 에서 지우기 전까지 그 결제 건은 미청구 카드내역에서 빠집니다."] if test else []),
-                columns=CARD_COLUMNS, rows=self._card_rows(job, sheet, plan.results), notes=job.problems(),
+                columns=CARD_COLUMNS, rows=rows, notes=job.problems(), on_edit=editor, edit_text="이 결제 건 고치기",
                 side_detail=True, stretch=CARD_STRETCH, detail_title="고른 결제 건 — 확인할 것 · ERP 에 넣을 값 · 읽은 곳",
                 footer=("결의서내역에서 대표적요가 같은 청구서를 먼저 찾고, 이어 넣는 것이 아니면 결의서내역의 [카드청구] 로 새 카드청구 화면을 앱이 띄웁니다. "
                         "미청구 카드내역 [조회] · 결제 건 고르기 · 비목 · 청구구분 · 회의록등록 창(시간 · 장소 · 목적 · 내용 · 참여인력 · 내부참석자 · "

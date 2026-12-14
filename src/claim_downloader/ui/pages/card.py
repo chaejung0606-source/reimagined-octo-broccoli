@@ -170,6 +170,7 @@ class CardPanel(QWidget):
 
     reload_requested = Signal()
     sheet_changed = Signal()
+    edit_requested = Signal(int)          # 고른 결제 건(그 청구서 안의 번호)을 고치기 — 담당자 2026-12-14
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -207,6 +208,7 @@ class CardPanel(QWidget):
         self.table.setItemDelegateForColumn(COL_STATE, PillDelegate(self.table))
         self.table.setItemDelegateForColumn(COL_DIV, PillDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._on_selected)
+        self.table.cellDoubleClicked.connect(lambda row, _col: self.edit_requested.emit(row))
         head = self.table.horizontalHeader()
         head.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         head.setStretchLastSection(True)
@@ -236,6 +238,12 @@ class CardPanel(QWidget):
         open_button.setObjectName("ghost")
         open_button.clicked.connect(self._open_folder)
         foot.addWidget(open_button)
+        self.edit_button = QPushButton("고른 결제 건 고치기")
+        self.edit_button.setObjectName("ghost")
+        self.edit_button.setToolTip("금액 · 사용일 · 청구구분 · 회의록등록 칸(시각 · 장소 · 목적 · 내용 · 참석자)을 고칩니다 — 줄을 두 번 눌러도 됩니다. "
+                                    "고친 값은 폴더를 다시 읽어도 남습니다.")
+        self.edit_button.clicked.connect(self._edit_chosen)
+        foot.addWidget(self.edit_button)
         self.reload_button = QPushButton("다시 읽기")
         self.reload_button.setObjectName("ghost")
         self.reload_button.setToolTip("폴더 이름이나 안의 파일을 고친 뒤 누르세요.")
@@ -324,6 +332,12 @@ class CardPanel(QWidget):
     def set_locked(self, locked: bool) -> None:
         self.sheet_box.setEnabled(not locked)
         self.reload_button.setEnabled(not locked)
+        self.edit_button.setEnabled(not locked)
+
+    def _edit_chosen(self) -> None:
+        rows = {i.row() for i in self.table.selectedItems()}
+        if rows:
+            self.edit_requested.emit(min(rows))
 
     def _on_selected(self) -> None:
         rows = {i.row() for i in self.table.selectedItems()}
