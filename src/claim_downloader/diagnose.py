@@ -309,11 +309,13 @@ def _frame_report(fr) -> dict:
 
 
 def capture(context, frame_kind: Callable[[object], str] | None = None,
-            keep: Callable[[str], bool] | None = None) -> list[dict]:
+            keep: Callable[[str], bool] | None = None, pages: list | None = None,
+            keep_frame: Callable[[object], bool] | None = None) -> list[dict]:
     """열린 모든 창의 모든 프레임을 읽는다. frame_kind 는 프레임을 알아본 이름('결의서 목록' 등).
-    keep 을 주면 창 주소로 고른 창만(화면 구조 저장 업무에서 ERP · 주차등록 사이트 중 고른 곳 — 2026-10-21)."""
+    keep 을 주면 창 주소로 고른 창만(화면 구조 저장 업무에서 ERP · 주차등록 사이트 중 고른 곳 — 2026-10-21).
+    pages 를 주면 그 창들만, keep_frame 을 주면 그 프레임들만(미실측 창을 저절로 남길 때 — session.screen_watch_tick)."""
     windows = []
-    for pg in context.pages:
+    for pg in (context.pages if pages is None else pages):
         try:
             if pg.is_closed():          # 닫히는 중인 팝업이 목록에 남아 있을 수 있다(실측 2026-10-13)
                 continue
@@ -331,6 +333,12 @@ def capture(context, frame_kind: Callable[[object], str] | None = None,
             continue
         frames = []
         for fr in pg.frames:
+            if keep_frame is not None:
+                try:
+                    if not keep_frame(fr):
+                        continue
+                except Exception:  # noqa: BLE001 — 고르다 실패한 프레임은 건너뛴다
+                    continue
             report = _frame_report(fr)
             report["kind"] = frame_kind(fr) if frame_kind else ""
             frames.append(report)

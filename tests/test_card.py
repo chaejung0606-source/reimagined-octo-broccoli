@@ -149,7 +149,7 @@ def test_claim_kind_number_wins_over_files(tmp_path):
     touch(period / "기타운영경비 교육훈련내역 0917 교육" / "결제.pdf")
     job = card.load_job(str(period), read_text=reader({}))
     meeting, snack, twin = job.items
-    assert (meeting.req_div, meeting.req_div_from) == ("17", "폴더 이름 '17'") and "회의비인데 회의록이 없음" in meeting.notes
+    assert (meeting.req_div, meeting.req_div_from) == ("17", "폴더 이름 '17'") and any(n.startswith("회의비인데 회의록이 없음") for n in meeting.notes)
     assert snack.req_div == "90" and any("회의록이 있는데 청구종류는 (90) 기타" in n for n in snack.notes)
     assert twin.req_div == "90" and any("(87) · (99)" in n for n in twin.notes)       # 못 정하면 전처럼 파일로(기타)
 

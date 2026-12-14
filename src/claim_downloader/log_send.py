@@ -15,7 +15,7 @@ import urllib.parse
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from . import parking_sheet, share_log
+from . import parking_sheet, screen_watch, share_log
 
 SEND_LINES = 3000       # 붙여 넣던 사본(800줄)보다 넉넉히 — 받기 한 번이 수백 줄이다
 PART = 40000            # 시트 칸 하나에 5만 자까지 — 조각 머리 줄을 붙여도 넘지 않게
@@ -76,6 +76,10 @@ def send(task: str, error: str = "", names: Iterable[str] = (), version: str = "
     text = share_log.compose(names, version, lines, extra, keep)
     if not text:
         return Sent(note="아직 남은 실행 기록이 없습니다.")
+    # 미실측 창을 넘긴 동안 앱이 저절로 남긴 화면 구조(screen_watch) — 기록 뒤에 붙여 보내고, 보내면 비운다(모음에는 남아 있다)
+    screens = screen_watch.pending_text()
+    if screens.strip():
+        text += "\n" + screen_watch.HEAD + "\n" + share_log.mask_text(screens, names, keep)
     if not config.connected:
         return Sent(note=NOT_CONNECTED, text=text)
     if not config.log_key:
@@ -94,6 +98,8 @@ def send(task: str, error: str = "", names: Iterable[str] = (), version: str = "
     log_id = str(data.get("id") or "")
     if not log_id:
         return Sent(note=OLD_SCRIPT, text=text, old_script=True)
+    if screens.strip():
+        screen_watch.clear()
     url = read_url(config, log_id)
     line = f"로그 보냈어요 ({task} · {time.strftime('%m-%d %H:%M')}) {url}" if task else f"로그 보냈어요 ({time.strftime('%m-%d %H:%M')}) {url}"
     return Sent(ok=True, note="보냈습니다", log_id=log_id, url=url, line=line, text=text)

@@ -41,6 +41,9 @@ CACHE_LIMIT = 400           # 남겨 둘 결제 건 수 — 넘으면 오래된 
 # AI 가 볼 수 있는 파일 — 엑셀(물품 표)은 card.read_goods 가 읽는다
 MEDIA_SUFFIXES = (".pdf", ".jpg", ".jpeg", ".png", ".heic", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".hwpx", ".hwp", ".docx")
 MEETING_KEYS = ("start", "end", "place", "agenda", "content", "attendees")
+# 프롬프트 판 — 2: 회의록이 없으면 특강 · 행사 계획(안) · 결과보고 · 서명부로 meeting 을 채운다(담당자 2026-12-14). 그 전 판이 meeting 을 비워 둔
+# 결과는 한 번 다시 읽는다(lookup) — 회의 내용이 있는 결과는 그대로 쓴다(다시 읽는 동안 칸이 비어 보이지 않게, 2026-11-12)
+PROMPT_V = 2
 
 
 def cache_path():
@@ -82,6 +85,9 @@ def lookup(folder: str, files: list[str]) -> dict | None:
     if not isinstance(entry, dict) or entry.get("sig") != signature(folder, files):
         return None
     data = entry.get("data")
+    if isinstance(data, dict) and data.get("meeting") is None and int(entry.get("pv") or 1) < PROMPT_V \
+            and card_mod.parse_item_name(os.path.basename(os.path.normpath(folder))).req_div == "17":
+        return None                             # 회의비인데 행사 문서로 회의 내용을 채우기 전의 판 — 다시 읽는다(needs). 다른 청구구분은 그대로
     # 학번 칸(no)이 없던 판(2026-11-11 전)의 결과도 그대로 쓴다 — 한때 다시 읽게 했더니 다시 읽는 동안 회의 시각 · 장소 · 참석자가 모두 비어 보였다
     # (담당자 2026-11-12 "아직 못읽는 것 같습니다"). 학번은 회의록 PDF 글자 · 서명부 · 신청 엑셀에서 앱이 읽는다(card.pdf_minutes · attendee_numbers)
     return data if isinstance(data, dict) else None
@@ -89,7 +95,8 @@ def lookup(folder: str, files: list[str]) -> dict | None:
 
 def remember(folder: str, files: list[str], data: dict) -> None:
     items = _load()
-    items[folder_key(folder)] = {"sig": signature(folder, files), "at": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "data": data}
+    items[folder_key(folder)] = {"sig": signature(folder, files), "at": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "data": data,
+                                 "pv": PROMPT_V}
     if len(items) > CACHE_LIMIT:
         for old in sorted(items, key=lambda k: str(items[k].get("at", "")))[:len(items) - CACHE_LIMIT]:
             items.pop(old, None)
@@ -162,7 +169,11 @@ def build_prompt(folder: str, files: list[str], json_path: str) -> str:
         "[규칙]\n"
         "- receipts 는 이 결제의 카드 영수증 · 카드매출전표 · 결제 화면만 담으세요. 같은 결제를 찍은 증빙이 여럿이면 하나로 담으세요. "
         "amount 는 실제로 결제된 합계 금액(원, 숫자만)입니다. 보이지 않는 값은 빈 문자열로 두세요. 영수증이 없으면 [] 입니다.\n"
-        "- meeting 은 회의록(회의 결과 보고 · 회의 기록)에 적힌 것만 옮기세요. 지어내지 마세요. 회의록이 없으면 null 입니다.\n"
+        "- meeting 은 회의록(회의 결과 보고 · 회의 기록)에 적힌 것만 옮기세요. 지어내지 마세요.\n"
+        "  회의록이 따로 없으면 특강 · 행사에 든 회의비입니다 — 특강 · 행사의 결과보고(먼저) · 계획(안) · 서명부에서 옮기세요: "
+        "date 는 행사한 날, start · end 는 행사 시각, place 는 행사 장소, agenda 는 행사명(또는 목적) 한 줄, "
+        "content 는 결과보고의 주요 내용(없으면 계획의 내용), attendees 는 서명부(없으면 결과보고의 참석자 명단)에 이름이 적힌 사람입니다. "
+        "file 은 가장 많이 옮긴 문서 이름입니다. 회의록도 특강 · 행사 문서도 없으면 null 입니다.\n"
         "  start · end 는 회의 시작 · 끝 시각(24시간 HH:MM)입니다. 회의록에 시각이 하나뿐이면 그것이 start 이고 end 는 빈 문자열로 두세요. place 는 회의를 한 곳입니다(회의록의 회의장소 — 결제한 식당 · 카페가 아닙니다).\n"
         "  content 는 회의록의 논의 내용을 2~4문단으로 정리합니다(합쳐서 공백 빼고 20자 이상). 식사 · 메뉴 · 결제 · 영수증 이야기는 넣지 마세요.\n"
         "  attendees 는 회의록 · 서명부에서 이름을 확인할 수 있는 사람만, 소속은 적힌 그대로(없으면 빈 문자열) 담으세요. "
