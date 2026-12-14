@@ -532,7 +532,8 @@ class Minutes:
 # 회의록등록 창의 칸 이름 — 미리 보기 · 확인할 것 글에 쓴다
 MEETING_LABELS = {"used": "회의일자", "start": "시작 시각", "end": "끝 시각", "place": "장소", "agenda": "목적(안건)",
                   "content": "내용", "attendees": "참석자"}
-SOURCE_TEXT = {"hwpx": "회의록(.hwpx)", "pdf": "회의록 PDF 글자", "ai": "AI 가 회의록에서 읽음", "guess": "시작 + 1시간(끝 시각이 회의록에 없음)"}
+SOURCE_TEXT = {"hwpx": "회의록(.hwpx)", "pdf": "회의록 PDF 글자", "ai": "AI 가 회의록에서 읽음", "guess": "시작 + 1시간(끝 시각이 회의록에 없음)",
+               "event": "특강 · 행사 문서(결과보고 · 계획 · 서명부) 글자"}
 
 
 def _squash(text) -> str:
@@ -733,6 +734,196 @@ def pdf_minutes(pdfs: list[str], read_text=pdf_text) -> tuple[Minutes | None, li
         log.append(f"회의록 PDF 글자로 읽음: {name} — " + " · ".join(parsed.found) + "".join(f" · {n}" for n in parsed.notes))
         return out, log
     return None, log
+
+
+# ── 회의록이 따로 없는 회의비 — 특강 · 행사 계획(안) · 결과보고 · 서명부(담당자 2026-12-14) ────────────────
+# "회의록이 따로 있지 않은 회의비가 있습니다. 그런 경우는 특강이나 행사에 회의비가 포함된 경우라서 특강이나 행사 계획안, 결과보고를 첨부할 겁니다.
+# 그러면 해당 문서에 있는 정보로 회의록등록을 해주면 됩니다. 보통 참석자 정보는 결과보고에 서명부로 첨부합니다."
+# 결과보고(실제로 한 것)가 먼저, 서명부, 계획(안)(계획한 것 — 결과보고에 없는 칸만) 차례로 빈 칸을 채운다. 못 읽은 칸은 AI(card_ai)가.
+EVENT_DOC_WORDS = (("결과", 0), ("서명부", 1), ("참석자", 1), ("명단", 1), ("계획", 2), ("특강", 3), ("행사", 3), ("세미나", 3), ("워크숍", 3),
+                   ("워크샵", 3), ("간담회", 3), ("설명회", 3), ("포럼", 3), ("교육", 3), ("강연", 3), ("캠프", 3), ("대회", 3))
+EVENT_DOC_SUFFIXES = (".pdf", ".hwpx", ".docx")
+EVENT_DOC_FILES = 6
+EVENT_DOC_PAGES = 10            # 결과보고 뒤에 서명부 · 사진이 붙는다
+
+
+def _doc_rank(path: str, text_head: str = "") -> int | None:
+    """특강 · 행사 문서의 차례(작을수록 먼저) — 이름(없으면 글 첫머리)에 결과 · 서명부 · 계획 · 특강 … 이 든 것. 영수증 · 견적 · 사진은 아니다."""
+    name = re.sub(r"\s+", "", os.path.basename(path))
+    if any(w in name.lower() for w in RECEIPT_NAME_WORDS) or any(w in name for w in ("견적", "사진", "통장", "사업자")):
+        return None
+    for source in (name, re.sub(r"\s+", "", text_head[:300])):
+        ranks = [rank for word, rank in EVENT_DOC_WORDS if word in source]
+        if ranks:
+            return min(ranks)
+    return None
+
+
+def _doc_text(path: str, read_text, pages: int = EVENT_DOC_PAGES) -> str:
+    lower = path.lower()
+    if lower.endswith(".pdf"):
+        return _read_pages(read_text, path, pages)
+    return "\n".join(t for t in minutes_texts(path) if t)
+
+
+def event_docs(files: list[str], skip=(), read_text=pdf_text) -> list[tuple[str, str]]:
+    """결제 건 폴더에서 특강 · 행사 문서(결과보고 · 서명부 · 계획(안) …)와 그 글 — 차례대로. skip 은 영수증 · 공문으로 이미 쓴 파일."""
+    picked = []
+    for path in files:
+        if not path.lower().endswith(EVENT_DOC_SUFFIXES) or path in skip or _is_minutes(path):
+            continue
+        rank = _doc_rank(path)
+        text = ""
+        if rank is None and path.lower().endswith(".pdf"):
+            # 이름에 아무 말이 없는 PDF 는 글 첫머리가 결과보고 · 서명부일 때만 — '… 회의비 지원 계획' 공문을 회의 일시 · 장소로 읽지 않게
+            text = _doc_text(path, read_text)
+            head = re.sub(r"\s+", "", minutes_pdf.normalize(text)[:400])
+            title = re.sub(r"\s+", "", minutes_pdf.normalize(text)[:200])
+            rank = 0 if minutes_pdf.doc_title(text) and "결과" in title else 1 if "서명부" in head else None
+        if rank is not None:
+            picked.append((rank, path, text))
+    picked.sort(key=lambda r: (r[0], r[1]))
+    return [(path, text or _doc_text(path, read_text)) for _rank, path, text in picked[:EVENT_DOC_FILES]]
+
+
+def event_minutes(files: list[str], skip=(), read_text=pdf_text) -> tuple[Minutes | None, list[str], list[str]]:
+    """특강 · 행사 문서로 회의록등록 칸을 채운 Minutes · 기록 줄(값 없이) · 쓴 파일. 한 칸도 못 읽으면 (None, 기록, 본 파일)."""
+    out = Minutes()
+    log: list[str] = []
+    used: list[str] = []
+    seen: list[str] = []
+    for path, text in event_docs(files, skip, read_text):
+        name = os.path.basename(path)
+        seen.append(path)
+        if not text.strip():
+            log.append(f"특강 · 행사 문서에 글자가 없음(스캔한 그림) — AI 로 읽습니다: {name}")
+            continue
+        parsed = minutes_pdf.parse(text, kind="event")
+        got = Minutes(path=path, used=parsed.used, place=parsed.place, agenda=parsed.agenda, start=parsed.start, end=parsed.end,
+                      content=list(parsed.content), attendees=[(org, who) for org, who, _no in parsed.people])
+        for _org, who, no in parsed.people:
+            if no:
+                got.numbers[_squash(who)], got.number_from[_squash(who)] = no, name
+        mark_sources(got, "event")
+        if not any(getattr(got, key) for key in ("used", "start", "place", "agenda", "content", "attendees")):
+            log.append(f"특강 · 행사 문서의 칸을 글자로 못 나눔: {name} · 글 모양(이름 · 내용은 가림):")
+            log += ["    " + line for line in minutes_pdf.shape(text)]
+            continue
+        before = {key: bool(getattr(out, key)) for key in ("used", "start", "place", "agenda", "content", "attendees")}
+        _fill_minutes(out, got, "event")
+        if not out.path:
+            out.path = path
+        if any(not before[key] and getattr(out, key) for key in before):
+            used.append(path)
+        log.append(f"특강 · 행사 문서 글자로 읽음: {name} — " + " · ".join(parsed.found) + "".join(f" · {n}" for n in parsed.notes))
+    if not used:
+        return None, log, seen
+    return out, log, used
+
+
+# ── (97) 학회참가 — 증빙 [등록] 의 학회 정보 · 참여자(참여인력만) ─────────────────────────────
+# 담당자 2026-12-14: "(97) 학회참가가 있습니다. 이 경우에는 증빙에서 등록을 클릭해서 등록된 행사(학회)가 있는지 검색을 해보고 있으면 해당 학회 선택
+# 없으면 등록을 클릭해서 학회 정보 입력 후 등록해서 등록한 학회를 선택하고 참여자정보를 넣으면 됩니다. 참여자 정보는 참여인력만 넣을 수 있습니다.
+# 참여인력 외 사람은 넣지 않아도 됩니다." — 그 [등록] 창들은 아직 실측 전이라 넣는 것은 사람이(노란 띠), 앱은 넣을 값을 폴더에서 정리한다.
+CONFERENCE_TAIL_RE = re.compile(r"\s*(?:학회\s*)?(?:등록비|참가비|참가\s*등록|등록|참가|참석|발표|학회참가)\s*(?:\(\s*\d+\s*명\s*\))?\s*$")
+SHORT_DAY_RE = re.compile(r"(?<![\d.])(\d{1,2})\s*[.월/]\s*(\d{1,2})\s*[.일]?(?![\d])")
+CONFERENCE_TEXT_CHARS = 40000
+CONFERENCE_LABEL_RE = re.compile(r"(?:^|\n)[^\n]{0,6}?(?:학\s*술\s*대\s*회\s*명|학\s*회\s*명|대\s*회\s*명|행\s*사\s*명)\s*[:：]?\s*([^\n]{2,100})")
+
+
+@dataclass
+class Conference:
+    name: str = ""
+    name_from: str = ""
+    start: dt.date | None = None
+    end: dt.date | None = None
+    period_from: str = ""
+    place: str = ""
+    place_from: str = ""
+    docs: list[str] = field(default_factory=list)
+    text: str = ""                 # 참여인력 이름을 찾을 글 — 파일 이름 + 문서 글(공문 · 참가확인서 · 영수증). 화면에 보이지 않는다
+
+    @property
+    def period(self) -> str:
+        if not self.start:
+            return ""
+        if not self.end or self.end == self.start:
+            return f"{self.start:%Y-%m-%d}"
+        return f"{self.start:%Y-%m-%d} ~ {self.end:%Y-%m-%d}"
+
+
+def date_range(text: str, year_hint: int | None = None) -> tuple[dt.date | None, dt.date | None]:
+    """'2026. 10. 21.(수) ~ 10. 23.(금)' · '2026.10.21~2026.10.23' · '2026년 10월 21일 ~ 23일' → (시작, 끝). 하나면 (그날, 그날)."""
+    text = minutes_pdf.normalize(text)
+    found = DATE_RE.search(text)
+    if not found:
+        return None, None
+    start = _date(*(int(x) for x in found.groups()))
+    if start is None:
+        return None, None
+    rest = text[found.end():]
+    tilde = re.match(r"\s*[.일]?\s*(?:\([^)]*\))?\s*(?:\d{1,2}\s*[:시]\s*\d{0,2}\s*분?)?\s*[~∼\-–]\s*", rest)
+    end = start
+    if tilde:
+        tail = rest[tilde.end():]
+        full = DATE_RE.match(tail)
+        if full:
+            end = _date(*(int(x) for x in full.groups())) or start
+        else:
+            short = SHORT_DAY_RE.match(tail)
+            if short:
+                end = _date(start.year, int(short.group(1)), int(short.group(2))) or start
+            else:
+                day = re.match(r"(\d{1,2})\s*일?(?![\d.:])", tail)
+                if day:
+                    end = _date(start.year, start.month, int(day.group(1))) or start
+    if end < start or (end - start).days > 31:
+        end = start
+    return start, end
+
+
+def conference_name(title: str) -> str:
+    """결제 건 폴더의 건명에서 학회 이름 — 'ACK 2026 등록비' → 'ACK 2026'(꼬리의 등록비 · 참가비 · 참가 를 뗀다)."""
+    name = re.sub(r"\s+", " ", title or "").strip()
+    while True:
+        cut = CONFERENCE_TAIL_RE.sub("", name).strip(" _-·")
+        if cut == name or len(_squash(cut)) < 2:
+            break
+        name = cut
+    return name
+
+
+def read_conference(item: "CardItem", read_text=pdf_text) -> Conference:
+    """(97) 학회참가 결제 건 — 학회명(공문 · 참가확인서의 학회명 칸, 없으면 폴더 건명) · 기간 · 장소, 참여인력을 찾을 글."""
+    out = Conference()
+    texts = []
+    docs = [p for p in item.files if p.lower().endswith(EVENT_DOC_SUFFIXES) and p not in item.receipts]
+    docs.sort(key=lambda p: (p != item.notice, p))
+    for path in docs[:EVENT_DOC_FILES]:
+        text = _doc_text(path, read_text, pages=4)
+        if not text.strip():
+            continue
+        texts.append(text)
+        parsed = minutes_pdf.parse(text, kind="event")
+        name = os.path.basename(path)
+        # 학회명 · 대회명 · 행사명 칸이 먼저(공문의 '제목' 은 '… 참가 지원' 이라 학회 이름이 아니다)
+        labelled = CONFERENCE_LABEL_RE.search(minutes_pdf.normalize(text))
+        topic = labelled.group(1).strip() if labelled else parsed.topic
+        if topic and not out.name and not re.search(r"참가|지원|출장|등록비|계획|결과|보고", topic.replace(" ", "")):
+            out.name, out.name_from = topic[:100], name
+        if parsed.when and not out.start:
+            out.start, out.end = date_range(parsed.when)
+            if out.start:
+                out.period_from = name
+        if parsed.place and not out.place:
+            out.place, out.place_from = parsed.place[:100], name
+        if (parsed.topic or parsed.when or parsed.place) and path not in out.docs:
+            out.docs.append(path)
+    if not out.name:
+        out.name, out.name_from = conference_name(item.title), "폴더 건명"
+    names = " ".join(os.path.basename(p) for p in item.files)
+    out.text = (names + "\n" + "\n".join(texts))[:CONFERENCE_TEXT_CHARS]
+    return out
 
 
 def ai_found_text(ai: dict) -> str:
@@ -995,6 +1186,8 @@ class CardItem:
     notice: str = ""               # 공문 PDF(회의비 · 물품 계획)
     notice_code: str = ""          # 공문에 적힌 비목 — 회의비 · 물품 줄 적요 앞 `NN_` 은 이것으로(담당자 2026-10-20: 건별로 공문을 보고 붙인다)
     meeting: Minutes | None = None   # 회의록에서 읽은 것 — ERP 회의록등록 창에 넣는다(card_erp)
+    event_docs: list[str] = field(default_factory=list)   # 회의록이 따로 없어 회의록등록 칸을 채운 특강 · 행사 문서(결과보고 · 서명부 · 계획)
+    conference: Conference | None = None                  # (97) 학회참가 — 증빙 [등록] 의 학회 정보
     meeting_region: str = ""       # 회의비 — 회의 장소의 시 · 군
     meeting_region_from: str = ""
     snack: bool = False            # 회의비가 다과비 — 회의록등록 창의 식비청구 '아니오' · 회의비(다과)(B) 에 금액(card_erp)
@@ -1275,6 +1468,16 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
             _fill_minutes(minutes, from_pdf, "pdf")   # 회의록 생성의 .hwpx 가 먼저 — 빈 칸만
         if from_pdf.path not in minutes_files:
             minutes_files.append(from_pdf.path)
+    # 회의록 그림(이름에 '회의록' 이 든 사진 · 스캔)이 있으면 그것이 회의록 — AI 가 읽는다
+    minutes_named = any("회의록" in os.path.basename(p).replace(" ", "") for p in item.files)
+    if parsed.req_div == "17" and not minutes_files and minutes is None and not minutes_named:
+        # 회의록이 따로 없는 회의비 — 특강 · 행사 계획(안) · 결과보고 · 서명부로(담당자 2026-12-14). 영수증 · 공문으로 쓴 파일은 빼고
+        from_event, event_log, item.event_docs = event_minutes(item.files, skip=item.receipts, read_text=read_text)
+        item.read_log += event_log
+        if from_event is not None:
+            minutes = from_event
+            if not any("결과" in os.path.basename(p) or "서명부" in os.path.basename(p) for p in item.event_docs):
+                item.notes.append("결과보고 없이 계획(안)에서 회의 일시 · 장소를 읽음 — 실제와 같은지 확인")
     if ai_meeting is not None:
         if minutes is None:
             minutes = ai_meeting
@@ -1361,7 +1564,10 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
     else:
         item.req_div, item.req_div_from = "90", "회의록 · 물품 표 없음"
     if item.req_div == "17" and not item.minutes and item.meeting is None:
-        item.notes.append("회의비인데 회의록이 없음")
+        item.notes.append("회의비인데 회의록이 없음" + (" — 특강 · 행사 결과보고 · 계획(안) · 서명부가 있으면 결제 건 폴더에 넣어 주세요"
+                                                       if not item.event_docs else ""))
+    if item.req_div == "97":
+        item.conference = read_conference(item, read_text)
     from_ai = ai_keys(item.meeting)
     if item.req_div == "17" and from_ai:
         # AI 가 실제로 채운 칸만 — .hwpx 가 다 채운 건에까지 같은 글을 달면 정작 볼 것이 묻혔다(담당자 2026-11-11 "가독성이 너무 좋지 않습니다")

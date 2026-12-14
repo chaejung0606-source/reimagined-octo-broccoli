@@ -73,6 +73,7 @@ class Parsed:
     used: dt.date | None = None
     start: str = ""
     end: str = ""
+    when: str = ""                 # 일시 · 기간 칸의 글 그대로 — 학회 기간(시작 ~ 끝 날짜)을 card.date_range 가 다시 읽는다
     place: str = ""
     topic: str = ""
     agenda: str = ""               # ERP 회의목적(#CFRC_PURS) 에 넣을 한 줄 — 주제가 있으면 주제, 없으면 안건
@@ -103,29 +104,72 @@ def _word_re(word: str) -> str:
     return r"\s*".join(re.escape(c) for c in word)
 
 
-_LABELS = sorted(((key, word) for key, words in FIELDS for word in words), key=lambda kw: -len(kw[1]))
-_LABEL_RE = re.compile("|".join(f"(?P<l{n}>{_word_re(word)})" for n, (_k, word) in enumerate(_LABELS)))
-_TAIL_RE = re.compile(r"^\s*(?:" + "|".join(_word_re(w) for w in sorted(TAILS, key=len, reverse=True)) + r")(?=\s|[:：]|$)")
-_SHORT_TAIL_RE = re.compile(r"^\s*(?:" + "|".join(_word_re(w) for w in SHORT_TAILS) + r")\s*(?:[:：].*)?$")
+# 특강 · 행사 계획(안) · 결과보고 · 서명부 — 회의록이 따로 없는 회의비(특강 · 행사에 든 회의비)는 그 문서로 회의록등록 창을 채운다
+# (담당자 2026-12-14 "회의록이 따로 있지 않은 회의비 … 특강이나 행사 계획안, 결과보고를 첨부 … 해당 문서에 있는 정보로 회의록등록을
+# 해주면 됩니다. 보통 참석자 정보는 결과보고에 서명부로 첨부"). 실제 문서는 아직 못 봤다 — 공문 · 보고서에서 흔한 칸 이름을 모두 받는다.
+EVENT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("when", ("행사일시", "운영일시", "교육일시", "특강일시", "강연일시", "개최일시", "추진일시", "일시", "행사일자", "운영일자", "개최일자",
+              "일자", "날짜", "행사기간", "운영기간", "교육기간", "추진기간", "기간")),
+    ("place", ("행사장소", "운영장소", "교육장소", "특강장소", "강연장소", "개최장소", "장소")),
+    ("team", ()),
+    ("people", ("참석자명단", "참여자명단", "참석자", "참여자")),
+    ("topic", ("행사명", "특강명", "교육명", "강연명", "학회명", "학술대회명", "대회명", "프로그램명", "과정명", "행사주제", "특강주제",
+               "강연주제", "주제", "제목", "행사목적", "운영목적", "추진목적", "목적")),
+    ("agenda", ()),
+    ("content", ("주요내용", "추진내용", "운영내용", "행사내용", "교육내용", "특강내용", "강연내용", "세부내용", "추진결과", "운영결과",
+                 "행사결과", "주요결과", "결과", "내용")),
+)
+EVENT_TAILS = ("향후계획", "향후일정", "기타사항", "소요예산", "예산집행", "집행내역", "예산내역", "소요경비", "경비내역", "행사사진", "활동사진",
+               "운영사진", "참석자서명부", "서명부", "만족도조사", "만족도", "붙임", "작성자", "개선사항", "건의사항")
+EVENT_STRONG = {w for key, words in EVENT_FIELDS for w in words if len(w) >= 3} | {"행사명", "특강명", "교육명", "강연명", "학회명", "대회명"}
 
 
-def _hits(text: str) -> list[tuple[int, int, str, str]]:
+@dataclass(frozen=True)
+class _Labels:
+    fields: tuple
+    strong: frozenset
+    labels: tuple
+    label_re: re.Pattern
+    tail_re: re.Pattern
+    short_tail_re: re.Pattern
+
+
+def _labels(fields, strong, tails, short_tails) -> _Labels:
+    labels = tuple(sorted(((key, word) for key, words in fields for word in words), key=lambda kw: -len(kw[1])))
+    return _Labels(fields=fields, strong=frozenset(strong), labels=labels,
+                   label_re=re.compile("|".join(f"(?P<l{n}>{_word_re(word)})" for n, (_k, word) in enumerate(labels))),
+                   tail_re=re.compile(r"^\s*(?:" + "|".join(_word_re(w) for w in sorted(tails, key=len, reverse=True)) + r")(?=\s|[:：]|$)"),
+                   short_tail_re=re.compile(r"^\s*(?:" + "|".join(_word_re(w) for w in short_tails) + r")\s*(?:[:：].*)?$"))
+
+
+MINUTES = _labels(FIELDS, STRONG, TAILS, SHORT_TAILS)
+EVENT = _labels(EVENT_FIELDS, EVENT_STRONG, EVENT_TAILS, SHORT_TAILS)
+_LABELS = MINUTES.labels
+_LABEL_RE = MINUTES.label_re
+_TAIL_RE = MINUTES.tail_re
+_SHORT_TAIL_RE = MINUTES.short_tail_re
+# 줄 머리의 번호 · 기호('1.' · '가.' · '□' · '○') — 공문 · 보고서는 칸 이름 앞에 붙인다('1. 일 시 : …')
+HEAD_MARK_RE = re.compile(r"(?:[▪■□●○◦•·\-–※▶►◆◇]+|\d{1,2}[.)]|[가-하][.)]|\(\d{1,2}\)|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ][.)]?|\d{1,2}\s*[.)]\s*[가-하][.)])\s*")
+
+
+def _hits(text: str, kind: _Labels = MINUTES) -> list[tuple[int, int, str, str]]:
     """칸 이름의 자리 (시작, 끝, 열쇠, 칸 이름) — 열쇠마다 하나(긴 칸 이름 '회의 일시' 가 있으면 그것, 없으면 처음 짧은 것),
     회의 내용 칸 뒤의 것은 보지 않는다(본문)."""
     found: list[tuple[int, int, str, str, bool]] = []
     pos = 0
     while True:
-        m = _LABEL_RE.search(text, pos)
+        m = kind.label_re.search(text, pos)
         if not m:
             break
         pos = m.start() + 1
-        key, word = _LABELS[int(m.lastgroup[1:])]
+        key, word = kind.labels[int(m.lastgroup[1:])]
         before = text[m.start() - 1] if m.start() else "\n"
         after = text[m.end()] if m.end() < len(text) else "\n"
         if re.match(r"[가-힣A-Za-z]", before) or re.match(r"[가-힣A-Za-z]", after):
             continue                                       # 더 긴 낱말의 일부('회의장소는' · '작성일자')
-        strong = word in STRONG
-        line_head = not text[text.rfind("\n", 0, m.start()) + 1:m.start()].strip()
+        strong = word in kind.strong
+        head = text[text.rfind("\n", 0, m.start()) + 1:m.start()].strip()
+        line_head = not head or bool(HEAD_MARK_RE.fullmatch(head))
         if not strong and not line_head:
             # 짧은 칸 이름이 줄 가운데 — 앞뒤가 띄어쓰기(또는 쌍점)일 때만, '내용' 은 줄 머리에서만
             if key == "content" or not before.isspace() or not (after.isspace() or after in ":："):
@@ -136,7 +180,7 @@ def _hits(text: str) -> list[tuple[int, int, str, str]]:
     content = next((h for h in contents if h[4]), contents[0] if contents else None)
     limit = content[0] if content else len(text)
     chosen = [content[:4]] if content else []
-    for key, _words in FIELDS:
+    for key, _words in kind.fields:
         if key == "content":
             continue
         mine = [h for h in found if h[2] == key and h[0] < limit]
@@ -217,10 +261,11 @@ def _agenda(value: str) -> str:
     return " / ".join(items)
 
 
-def _content(text: str) -> tuple[list[str], bool]:
+def _content(text: str, kind: _Labels = MINUTES) -> tuple[list[str], bool]:
     lines = []
     for line in text.splitlines():
-        if _TAIL_RE.match(line) or _SHORT_TAIL_RE.match(line):
+        bare = HEAD_MARK_RE.sub("", line, count=1) if HEAD_MARK_RE.match(line) else line
+        if kind.tail_re.match(line) or kind.short_tail_re.match(line) or (bare is not line and kind.tail_re.match(bare)):
             break
         if PAGE_LINE_RE.match(line) or not line.strip():
             continue
@@ -436,13 +481,55 @@ def looks_like(text: str, name: str = "") -> bool:
     return "회의록" in flat[:300] and labels >= 2
 
 
-def parse(text: str) -> Parsed:
+def signers(text: str) -> list[tuple[str, str, str]]:
+    """서명부(참석자 서명 표)의 (소속, 이름, 번호) — '서명부' 낱말 뒤의 표, 없으면 글 전체에서 머리글(성명 · 이름)이 있는 표만.
+    이름을 늘어놓은 글은 보지 않는다(보고서 본문의 낱말을 사람으로 읽지 않게). 손글씨로 쓴 이름은 글자가 없어 AI 가 읽는다."""
+    text = unglue(normalize(text))
+    at = re.search(r"서\s*명\s*부|참\s*석\s*자\s*명\s*단|참\s*석\s*자\s*서\s*명", text)
+    rows, how = _people(text[at.end():] if at else text)
+    return rows if how == "표" else []
+
+
+ITEM_LINE_RE = re.compile(r"^\s*[가-힣A-Za-z ]{2,14}\s*[:：]")
+TITLE_TAIL_RE = re.compile(r"\s*(?:결\s*과\s*보\s*고\s*서?|운\s*영\s*결\s*과|추\s*진\s*결\s*과|개\s*최\s*결\s*과|"
+                           r"(?:운\s*영|추\s*진|개\s*최|시\s*행)?\s*계\s*획\s*(?:\(\s*안\s*\)|안)?|보\s*고\s*서?|알\s*림)\s*$")
+
+
+def _item(value: str) -> str:
+    """한 칸의 값(장소 · 일시 · 행사명)만 — 다음 번호 줄('4. 참석 대상 : …')이나 '칸 이름 :' 줄 앞까지. 공문 · 보고서는 칸이 번호 줄로 이어진다."""
+    keep = []
+    for line in value.splitlines():
+        # 값이 칸 이름 다음 줄에서 '- 공학관 101호' 처럼 기호로 시작하기도 한다 — 이미 값이 있을 때만 다음 칸으로 본다
+        if any(k.strip() for k in keep) and line.strip() and (HEAD_MARK_RE.match(line.strip()) or ITEM_LINE_RE.match(line)):
+            break
+        keep.append(line)
+    return "\n".join(keep)
+
+
+def doc_title(text: str) -> str:
+    """보고서 · 계획의 제목 — 첫 글줄에서 '결과 보고' · '계획(안)' 꼬리를 뗀 것('2026 데이터보안 특강 결과 보고' → '2026 데이터보안 특강').
+    결과 · 계획 · 보고가 든 줄이 처음 다섯 줄 안에 없으면 ''(공문 머리 · 표 칸을 제목으로 읽지 않게)."""
+    for line in [ln.strip() for ln in normalize(text).splitlines() if ln.strip()][:5]:
+        flat = _squash(line)
+        if 4 <= len(flat) <= 80 and re.search(r"결과|계획|보고", flat) and not ITEM_LINE_RE.match(line):
+            title = TITLE_TAIL_RE.sub("", line).strip(" -·:")
+            if len(_squash(title)) >= 2:
+                return title
+    return ""
+
+
+def parse(text: str, kind: str = "minutes") -> Parsed:
+    """kind 'minutes' — 회의록 PDF. 'event' — 특강 · 행사 계획(안) · 결과보고(회의록이 따로 없는 회의비, EVENT_FIELDS) — 참석자 칸이 없으면 서명부 표."""
+    labels = EVENT if kind == "event" else MINUTES
     text = normalize(text)
     out = Parsed()
-    hits = _hits(text)
+    hits = _hits(text, labels)
     values = {key: _value(text, hits, n) for n, (_s, _e, key, _w) in enumerate(hits) if key != "content"}
+    if kind == "event":
+        values = {key: (value if key == "people" else _item(value)) for key, value in values.items()}
     if "when" in values:
         out.used, out.start, out.end = _when(values["when"])
+        out.when = _one_line(values["when"])[:120]
     if "place" in values:
         out.place = _one_line(values["place"])[:120]
         if DATE_RE.search(out.place) or TIME_RE.fullmatch(out.place):
@@ -451,13 +538,17 @@ def parse(text: str) -> Parsed:
         out.topic = _one_line(values["topic"])[:200]
     if "agenda" in values:
         out.agenda = _agenda(values["agenda"])[:300]
+    if kind == "event" and not out.topic:
+        out.topic = doc_title(text)                        # 행사명 칸이 없으면 문서 제목('… 특강 결과 보고' → '… 특강')
+        if out.topic:
+            out.found.append("제목")
     if not out.agenda and out.topic:
         out.agenda = out.topic
     elif out.topic:
         out.agenda = out.topic                             # 회의목적은 한 줄 — 주제가 있으면 주제
     content = next((n for n, h in enumerate(hits) if h[2] == "content"), None)
     if content is not None:
-        out.content, cut = _content(text[hits[content][1]:])
+        out.content, cut = _content(text[hits[content][1]:].lstrip(" \t:："), labels)
         if cut:
             out.notes.append(f"회의내용이 길어 앞 {CONTENT_LIMIT}자 안쪽만 넣음")
     if "people" in values:
@@ -467,6 +558,10 @@ def parse(text: str) -> Parsed:
         out.people, how = _people(wide, values["people"])
         if how:
             out.found.append(f"참석자({how} {len(out.people)}명 · 번호 {sum(1 for p in out.people if p[2])}명)")
+    if kind == "event" and not out.people:
+        out.people = signers(text)
+        if out.people:
+            out.found.append(f"서명부({len(out.people)}명 · 번호 {sum(1 for p in out.people if p[2])}명)")
     for key, label in (("when", "일시"), ("place", "장소"), ("topic", "주제"), ("agenda", "안건")):
         if key in values and (key != "when" or out.used or out.start):
             out.found.append(label)
@@ -477,7 +572,7 @@ def parse(text: str) -> Parsed:
 
 def shape(text: str, limit: int = 40) -> list[str]:
     """회의록 PDF 의 글 모양 — 칸을 못 읽었을 때 기록에 남긴다. 칸 이름 · 머리글 · 숫자 꼴만 두고 다른 한글은 □, 영문은 a, 7자리 넘는 숫자는 #."""
-    keep = {w for _k, words in FIELDS for w in words} | {w for _k, words in HEADS for w in words} | set(TAILS) | set(SHORT_TAILS) | ROLE_WORDS | {"회의록", "회의", "양식"}
+    keep = {w for _k, words in FIELDS + EVENT_FIELDS for w in words} | set(EVENT_TAILS) | {"서명부", "결과보고", "계획", "특강", "행사"} | {w for _k, words in HEADS for w in words} | set(TAILS) | set(SHORT_TAILS) | ROLE_WORDS | {"회의록", "회의", "양식"}
     chars = set("".join(keep))
 
     def mask(m: re.Match) -> str:

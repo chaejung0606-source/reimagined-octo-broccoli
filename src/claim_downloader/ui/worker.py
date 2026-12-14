@@ -236,6 +236,10 @@ class SessionWorker(QObject):
                     except Exception:  # noqa: BLE001
                         due = ""
                     self._emit_sites(session)       # 띠에서 기다리는 동안 연 팝업 · 사이트도 화면 구조 저장 업무에 보이게
+                    try:
+                        session.screen_watch_tick()  # 미실측 창을 넘긴 동안 — 그 창들의 화면 구조를 저절로(screen_watch.py)
+                    except Exception:  # noqa: BLE001 — 실측을 못 해도 기다리기는 이어 간다
+                        pass
                     if due == "idle":
                         # 띠를 띄운 채 오래 비웠다 — 하던 일을 멈추고(멈추기와 같다) 쉬는 고리에서 로그아웃한다(담당자 요청 2026-10-21).
                         # ERP 창을 닫은 것('closed')으로는 멈추지 않는다 — 하던 일이 끝나면 쉬는 고리가 로그아웃한다

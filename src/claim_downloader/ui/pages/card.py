@@ -37,7 +37,7 @@ HOW_TO = ("청구서 폴더 이름 = 대표적요 그대로 — 예 '03_[교육�
           "청구서 폴더 바로 아래의 공문 · 엑셀 같은 파일은 보지 않습니다. "
           "금액은 영수증 PDF · 회의록에서 찾고, 영수증 사진 · 회의록 PDF 처럼 글자로 못 읽는 것은 AI(Claude Code)가 읽습니다(건마다 수십 초 — 한 번 읽은 것은 "
           "파일을 바꾸기 전까지 다시 읽지 않음). 그래도 틀리면 건명 끝에 '45,000원' 을 적어 주세요 — 폴더 이름의 금액이 먼저입니다. "
-          "결제 건 폴더 안의 '기타' 폴더는 읽지도 붙이지도 않습니다. 번호를 안 적으면 회의록이 있으면 회의비, "
+          "결제 건 폴더 안의 '기타' 폴더는 읽지도 붙이지도 않습니다. 회의록이 따로 없는 회의비(특강 · 행사)는 결과보고 · 계획(안) · 서명부로 회의록등록을 채웁니다. 번호를 안 적으면 회의록이 있으면 회의비, "
           "물품 표(품명 엑셀)가 있으면 소모성물품, 아니면 기타.")
 
 
@@ -64,6 +64,11 @@ def item_detail(item: card.CardItem, base: str = "", plan: card_erp.ItemResult |
         lines.append("AI 가 읽은 것: " + item.ai_found)
     if item.minutes:
         lines.append(f"회의록: {os.path.basename(item.minutes)}")
+    if item.event_docs:
+        lines.append("회의록 대신(특강 · 행사 문서): " + " · ".join(os.path.basename(p) for p in item.event_docs))
+    if item.conference:
+        conf = item.conference
+        lines.append(f"학회: {conf.name or '모름'} · 기간 {conf.period or '모름'} · 장소 {conf.place or '모름'}")
     if item.notice:
         lines.append(f"공문: {os.path.basename(item.notice)}" + (f" (비목 {item.notice_code})" if item.notice_code else ""))
     if item.req_div == "17":
@@ -133,6 +138,11 @@ def item_html(item: card.CardItem, base: str = "", plan: card_erp.ItemResult | N
         facts.append("AI 가 읽은 것: " + item.ai_found)
     if item.minutes:
         facts.append(f"회의록: {os.path.basename(item.minutes)}")
+    if item.event_docs:
+        facts.append("회의록 대신(특강 · 행사 문서): " + " · ".join(os.path.basename(p) for p in item.event_docs))
+    if item.conference:
+        conf = item.conference
+        facts.append(f"학회: {conf.name or '모름'}({conf.name_from}) · 기간 {conf.period or '모름'} · 장소 {conf.place or '모름'}")
     if item.notice:
         facts.append(f"공문: {os.path.basename(item.notice)}" + (f" (비목 {item.notice_code})" if item.notice_code else ""))
     if item.req_div == "17":

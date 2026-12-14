@@ -165,6 +165,9 @@ class ErpSession:
         self._left_dialogs: list = []
         # 대응자금 과제의 예산 탭 비목 차례(과제번호 → [[비목코드, 비목명], …]) — 브라우저를 여는 동안 한 번만 읽는다
         self._budgets: dict[str, list] = {}
+        # 미실측 창을 사람에게 넘기는 동안 그 창들의 화면 구조를 저절로 남긴다(screen_watch.py) — (Watch, 넘길 때의 ERP 작업 창)
+        self._watch = None
+        self._watch_main = None
 
     # ── 준비 ─────────────────────────────────────────────────────────────
     def prepare(self) -> archive.ScanReport:
@@ -559,6 +562,75 @@ class ErpSession:
         count = sum(len(fr.get("elements", [])) for win in windows for fr in win["frames"])
         self.log("화면 구조 저장%s: 창 %d · 요소 %d개 → %s (모음 %d번째)" % (f"({label})" if label else "", len(windows), count, path, number))
         return path
+
+    # ── 미실측 창 저절로 남기기 (screen_watch.py) ─────────────────────────
+    def watch_screens(self, label: str) -> None:
+        """label 이 있으면 지금부터 ERP 팝업 창의 화면 구조를 저절로 남긴다(브라우저 스레드가 쉬는 틈 · 노란 띠에서 1초마다 screen_watch_tick),
+        빈 글이면 그만 — 그때 카드청구 작성 화면 프레임(붙은 증빙 모양)을 한 번 남긴다. 읽기만 한다(diagnose.py)."""
+        from . import screen_watch
+        if label:
+            self._watch, self._watch_main = screen_watch.Watch(label), self.page
+            self.log(f"화면 구조를 저절로 남깁니다 — {label} (창을 열고 넣는 동안 바뀔 때마다, 읽기만)")
+            return
+        watch, self._watch = self._watch, None
+        if watch is None:
+            return
+        try:
+            from .claims import card_erp
+
+            def card_frame(fr) -> bool:
+                try:
+                    return fr.evaluate(card_erp.PROBE_JS) is True
+                except Exception:  # noqa: BLE001
+                    return False
+            if self.browser_open and self._watch_main is not None and not self._watch_main.is_closed():
+                windows = diagnose.capture(self._watch_main.context, frame_kind=erp.frame_kind, pages=[self._watch_main], keep_frame=card_frame)
+                if any(win["frames"] for win in windows):
+                    self._save_watched(watch, windows, "작성 화면(넘긴 뒤)")
+        except Exception as error:  # noqa: BLE001 — 실측을 못 해도 넣기는 이어 간다
+            self.log("화면 구조를 저절로 남기지 못함: " + (str(error).splitlines()[0][:120] if str(error) else type(error).__name__))
+        self.log(f"화면 구조를 저절로 남기기 끝 — {watch.label}: {watch.count}개 남김"
+                 + (" · [로그 보내기] 를 누르면 함께 보냅니다" if watch.count else ""))
+
+    def _save_watched(self, watch, windows: list, what: str) -> None:
+        from . import screen_watch
+        report = diagnose.format_report(windows, target=f"{watch.label} · {what} — 앱이 저절로 남김")
+        if not screen_watch.save(report):
+            if not watch.note_full:
+                watch.note_full = True
+                self.log("화면 구조를 더 남기지 않습니다 — 보내지 않은 것이 많습니다. [로그 보내기] 를 눌러 주세요")
+            return
+        diagnose.append_to_book(settings_mod.structure_book_path(), report)
+        watch.done(watch.last)
+        elements = sum(len(fr.get("elements", [])) for win in windows for fr in win["frames"])
+        self.log("화면 구조 저절로 남김(%s · %s): 창 %d · 요소 %d개 (%d번째)" % (watch.label, what, len(windows), elements, watch.count))
+
+    def screen_watch_tick(self) -> None:
+        """1초마다(노란 띠에서 기다리는 동안) — ERP 팝업 창들의 모양이 새로 바뀌고 1초 그대로면 그 창들의 화면 구조를 남긴다.
+        확인 창이 떠 있는 동안은 화면 스크립트가 멈추므로 짧은 시간 제한으로 보고 못 읽으면 이번에는 건너뛴다."""
+        from . import screen_watch
+        watch = self._watch
+        if watch is None or watch.count >= screen_watch.MAX_CAPTURES or not self.browser_open:
+            return
+        site_of = self._site_finder()
+        main = self._watch_main
+        pages = [p for p in self._pages() if p is not main and site_of(p.url) == "erp"]
+        if not pages:
+            watch.last = None
+            return
+        signature = []
+        for page in pages:
+            for fr in page.frames:
+                try:
+                    handle = fr.wait_for_function(screen_watch.SIGNATURE_JS, timeout=1500)
+                    signature.append((page.url.split("?")[0], handle.json_value()))
+                except Exception:  # noqa: BLE001 — 확인 창 · 불러오는 중 — 다음 틈에
+                    return
+        signature = tuple(signature)
+        if not watch.ready(signature):
+            return
+        windows = diagnose.capture(pages[0].context, frame_kind=erp.frame_kind, pages=pages)
+        self._save_watched(watch, windows, f"팝업 {len(pages)}개")
 
     # ── 로그인 뒤 청구서 화면까지 (navigate.py) ────────────────────────────
     def read_projects(self) -> list:
@@ -1254,9 +1326,11 @@ class ErpSession:
             report = card_erp.run(page, frame, job, sheet, self.log, ask=ask,
                                   wait=lambda seconds: page.wait_for_timeout(int(seconds * 1000)), messages=messages,
                                   should_stop=self.should_stop, on_item=on_item, dry_run=False, members=members,
-                                  test_mode=test_mode, find_frame=lambda: card_erp.find_card_form(context))
+                                  test_mode=test_mode, find_frame=lambda: card_erp.find_card_form(context),
+                                  watch=self.watch_screens)
         finally:
             page.remove_listener("dialog", on_dialog)
+            self.watch_screens("")
         if report.part_list:
             # 다음 미리 보기가 참여인력을 가리게 — 시험으로 넣었어도 목록은 진짜 ERP 목록이다
             try:
