@@ -210,11 +210,14 @@ NAVER_LIKE = """<body style='margin:0;font:14px sans-serif'>
 def _chromium():
     sync_api = pytest.importorskip("playwright.sync_api")
     import os
+    pw = None
     try:
         pw = sync_api.sync_playwright().start()
         path = "/opt/pw-browsers/chromium"
         browser = pw.chromium.launch(executable_path=path if os.path.exists(path) else None)
     except Exception as exc:  # noqa: BLE001 — 브라우저가 없는 곳
+        if pw is not None:
+            pw.stop()   # 멈추지 않고 건너뛰면 뒤 Playwright 테스트가 'asyncio 루프 안' 오류로 실패한다(CI)
         pytest.skip(str(exc))
     return pw, browser
 

@@ -381,12 +381,15 @@ document.getElementById('panel').innerHTML = routes ? `
 @pytest.fixture
 def browser_page():
     sync_api = pytest.importorskip("playwright.sync_api")
+    pw = None
     try:
         import os
         pw = sync_api.sync_playwright().start()
         path = "/opt/pw-browsers/chromium"
         browser = pw.chromium.launch(executable_path=path if os.path.exists(path) else None)
     except Exception as exc:  # noqa: BLE001 — 브라우저가 없는 곳
+        if pw is not None:
+            pw.stop()   # 멈추지 않고 건너뛰면 뒤 Playwright 테스트가 'asyncio 루프 안' 오류로 실패한다(CI)
         pytest.skip(str(exc))
     page = browser.new_page(viewport=navermap.VIEWPORT)
     yield page
@@ -1555,11 +1558,14 @@ def test_capture_in_the_app_browser_is_wide_and_leaves_the_window_as_it_was(tmp_
     (담당자 2026-11-11 "지도 경로가 잘렸습니다 … 이게 보통 가로로 긴 이미지인데")."""
     sync_api = pytest.importorskip("playwright.sync_api")
     import os
+    pw = None
     try:
         pw = sync_api.sync_playwright().start()
         path = "/opt/pw-browsers/chromium"
         browser = pw.chromium.launch(executable_path=path if os.path.exists(path) else None)
     except Exception as exc:  # noqa: BLE001 — 브라우저가 없는 곳
+        if pw is not None:
+            pw.stop()   # 멈추지 않고 건너뛰면 뒤 Playwright 테스트가 'asyncio 루프 안' 오류로 실패한다(CI)
         pytest.skip(str(exc))
     try:
         page = browser.new_context(no_viewport=True).new_page()
