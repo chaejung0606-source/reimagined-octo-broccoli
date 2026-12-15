@@ -1567,8 +1567,10 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
     if (scanned or pictures) and not any(r.amount for r in ai_receipts):
         item.notes.append("글자를 못 읽는 영수증: " + ", ".join(scanned + pictures)
                           + (" — AI 로도 금액을 못 읽음" if item.ai_found else ""))
-    if not receipts and ai_receipts:
-        receipts = ai_receipts                  # 가맹점 · 주소 · 카드 뒷자리 · 승인번호 · 날짜도 AI 가 읽은 영수증에서
+    if ai_receipts and not any(r.amount for r in receipts) and (not receipts or any(r.amount for r in ai_receipts)):
+        # 가맹점 · 주소 · 카드 뒷자리 · 승인번호 · 날짜도 AI 가 읽은 영수증에서. 글자로 읽은 영수증이 금액 없이(승인번호만) 있어도 AI 가 금액을
+        # 읽었으면 AI 것 — 전에는 글자 쪽이 하나라도 있으면 AI 가 읽은 금액을 버리고 공문의 계획 금액으로 갔다(2026-12-15 점검)
+        receipts = ai_receipts
 
     minutes_files = [p for p in item.files if _is_minutes(p)]
     minutes = next((m for m in (read_minutes(p) for p in minutes_files if p.lower().endswith((".hwpx", ".docx")))
@@ -1950,10 +1952,17 @@ def _approval_key(value) -> str:
     return re.sub(r"\D", "", str(value or "")).lstrip("0")
 
 
-def pick(item: CardItem, payments: list[Payment], taken=()) -> tuple[int | None, str]:
+def _paid(payment: Payment) -> int | None:
+    """목록 줄의 아직 청구하지 않은 금액 — 남은 금액이 없으면 사용금액."""
+    return payment.balance if payment.balance is not None else payment.amount
+
+
+def pick(item: CardItem, payments: list[Payment], taken=(), guess: bool = True) -> tuple[int | None, str]:
     """결제 건 폴더 하나에 맞는 목록 줄 — 하나로 확실할 때만 그 index, 아니면 (None, 까닭).
     승인번호가 같은 줄 → 아니면 사용일이 같고 남은 금액(또는 사용금액)이 같은 줄 → 여럿이면 카드 뒷자리 · 가맹점으로 좁힌다.
-    금액을 모르면 고르지 않는다(그날 결제가 하나뿐이어도 다른 카드 · 다른 건일 수 있다) — 가맹점까지 맞을 때만."""
+    금액을 모르면 고르지 않는다(그날 결제가 하나뿐이어도 다른 카드 · 다른 건일 수 있다) — 가맹점까지 맞을 때만.
+    guess 면 그날 그 금액이 없을 때 짐작으로도 고른다(가맹점이 맞는 줄 하나 · 계획 금액 이하인 줄 하나 — 이유 끝에 '다름(확인)').
+    assign 은 먼저 짐작 없이 고르고 남은 폴더만 짐작한다 — 금액이 맞는 다른 폴더의 줄을 짐작이 가로채지 않게."""
     pool = [p for p in payments if p.index not in taken and (p.balance is None or p.balance > 0)]
     mine = _approval_key(item.approval)
     if mine:
@@ -1973,21 +1982,31 @@ def pick(item: CardItem, payments: list[Payment], taken=()) -> tuple[int | None,
     if item.amount is not None:
         cands = [p for p in day if item.amount in (p.balance, p.amount)]
         if not cands:
+            # 짐작해도 될 줄 — 영수증의 카드 뒷자리 · 승인번호와 다른 줄은 빼고
+            loose = [p for p in day if (not item.card_last or not p.card_last or p.card_last == item.card_last)
+                     and (not mine or not _approval_key(p.approval) or _approval_key(p.approval) == mine)]
             # 그날 그 금액이 없어도 가맹점이 맞는 줄이 하나면 그 줄 — 읽은 금액(공문 · 회의록 · AI)이 틀린 때가 있다(2026-12-14 실제:
             # 폴더 셋이 모두 30,000원으로 읽혀 그날의 150,000원 결제 건을 못 고르고 사람에게 물었다). 금액은 확인할 것으로 남긴다
-            shops = [p for p in day if item.merchant and shop_match(item.merchant, p.shop)]
-            if item.card_last:
-                shops = [p for p in shops if not p.card_last or p.card_last == item.card_last]
-            if mine:
-                shops = [p for p in shops if not _approval_key(p.approval) or _approval_key(p.approval) == mine]
-            if len(shops) == 1:
+            shops = [p for p in loose if item.merchant and shop_match(item.merchant, p.shop)]
+            if guess and len(shops) == 1:
                 found = shops[0]
                 return found.index, (f"사용일 · 가맹점이 맞는 줄 하나 — 금액은 폴더 {item.amount:,}원"
                                      + (f"({item.amount_from})" if item.amount_from else "")
-                                     + f" · 목록 {(found.balance or found.amount or 0):,}원으로 다름(확인)")
-            return None, (f"{item.used:%m-%d} 에 {item.amount:,}원"
-                          + (f"({item.amount_from}에서 읽음)" if item.amount_from else "")
-                          + "인 결제 건이 없음 — 그날: " + ", ".join(p.label() for p in day[:5]))
+                                     + f" · 목록 {(_paid(found) or 0):,}원으로 다름(확인)")
+            # 금액을 공문 · 물품 표(계획)에서만 읽었으면 결제한 금액이 아니다 — 계획 금액은 지원 한도라 결제는 보통 그 이하다. 그날 그 이하인
+            # 결제 건이 하나면 그 줄(2026-12-15 실제: 소학회 회의비 공문의 180,000원만 읽었는데 그날 결제는 240,000원 · 122,000원 둘 — 영수증은
+            # 회의록 PDF 2쪽의 그림이라 글자로 못 읽었고 122,000원이었다. 둘 다 금액이 달라 사람에게 물었다, 담당자 "왜 못고르죠?")
+            planned = item.amount_from in PLAN_SOURCES
+            fit = [p for p in loose if _paid(p) and _paid(p) <= item.amount] if planned else []
+            if guess and len(fit) == 1:
+                found = fit[0]
+                return found.index, (f"영수증 금액을 못 읽어 {item.amount_from}의 계획 금액 {item.amount:,}원 이하인 그날 결제 건 하나"
+                                     f"({found.shop or '?'}) — 목록 {_paid(found):,}원으로 다름(확인)")
+            why = (f"{item.used:%m-%d} 에 {item.amount:,}원" + (f"({item.amount_from}에서 읽음)" if item.amount_from else "")
+                   + "인 결제 건이 없음")
+            if planned and guess:
+                why += (f" · 계획 금액 이하인 결제 건이 {len(fit)}개" if fit else " · 그날 결제가 모두 계획 금액보다 큼")
+            return None, why + " — 그날: " + ", ".join(p.label() for p in day[:5])
     if len(cands) > 1 and item.card_last:
         narrowed = [p for p in cands if p.card_last == item.card_last]
         cands = narrowed or cands
@@ -2012,26 +2031,30 @@ def pick(item: CardItem, payments: list[Payment], taken=()) -> tuple[int | None,
 
 def assign(items: list[CardItem], payments: list[Payment]) -> list[tuple[int | None, str]]:
     """청구서의 결제 건들을 목록 줄에 짝짓는다. 두 폴더가 같은 줄을 고르면 둘 다 사람에게.
-    한 번 짝지은 뒤 남은 폴더는 이미 짝지은 줄을 빼고 다시 본다(같은 날 같은 금액 둘 중 하나가 승인번호로 정해진 경우)."""
-    result = [pick(item, payments) for item in items]
-    for _ in range(2):
-        chosen: dict[int, list[int]] = {}
-        for i, (index, _why) in enumerate(result):
-            if index is not None:
-                chosen.setdefault(index, []).append(i)
-        for index, who in chosen.items():
-            if len(who) > 1:
-                for i in who:
-                    result[i] = (None, "다른 결제 건 폴더와 같은 줄을 가리킴 — " + ", ".join(items[j].name for j in who))
-        taken = {index for index, _w in result if index is not None}
-        changed = False
-        for i, (index, _why) in enumerate(result):
-            if index is None and not result[i][1].startswith("다른 결제 건 폴더"):
-                again = pick(items[i], payments, taken)
+    한 번 짝지은 뒤 남은 폴더는 이미 짝지은 줄을 빼고 다시 본다(같은 날 같은 금액 둘 중 하나가 승인번호로 정해진 경우).
+    짐작(가맹점 · 계획 금액 — pick 의 guess)은 금액 · 승인번호로 맞는 줄이 다 정해진 뒤에만 한다 — 짐작이 금액이 맞는 다른 폴더의 줄을
+    가로채면 두 폴더가 같은 줄을 가리켜 둘 다 사람에게 갔다. 짐작끼리는 같은 남은 줄을 두고 한꺼번에 골라 둘이 같은 줄이면 둘 다 사람에게."""
+    result = [pick(item, payments, guess=False) for item in items]
+    for guess in (False, True):
+        for _ in range(3):
+            chosen: dict[int, list[int]] = {}
+            for i, (index, _why) in enumerate(result):
+                if index is not None:
+                    chosen.setdefault(index, []).append(i)
+            for index, who in chosen.items():
+                if len(who) > 1:
+                    for i in who:
+                        result[i] = (None, "다른 결제 건 폴더와 같은 줄을 가리킴 — " + ", ".join(items[j].name for j in who))
+            taken = {index for index, _w in result if index is not None}
+            open_ = [i for i, (index, why) in enumerate(result) if index is None and not why.startswith("다른 결제 건 폴더")]
+            tries = {i: pick(items[i], payments, taken, guess=guess) for i in open_}
+            changed = False
+            for i, again in tries.items():
                 if again[0] is not None:
                     result[i] = again
-                    taken.add(again[0])
                     changed = True
-        if not changed:
-            break
+                elif guess:
+                    result[i] = again           # 짐작까지 해 본 까닭(계획 금액 이하인 결제 건이 몇 개인지)
+            if not changed:
+                break
     return result

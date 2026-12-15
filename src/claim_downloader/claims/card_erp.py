@@ -947,6 +947,11 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
                                           f"{item.amount:,}" if item.amount is not None else "?", item.req_div_name))
     if item.blocking():
         return False, "폴더에서 " + " · ".join(item.blocking()) + " — 폴더 이름이나 파일을 고친 뒤 [다시 읽기]"
+    if item.amount_from in card.PLAN_SOURCES:
+        # 결제 금액을 영수증에서 못 읽은 까닭을 기록으로 보게 — AI 가 읽었는지 · 무엇을 찾았는지(값 없이)
+        log("금액은 %s의 계획 금액 — AI 읽기: %s%s" % (
+            item.amount_from, item.ai_found or ("읽었지만 결과 없음" if item.ai_read else "읽지 않음"),
+            " · 영수증일 수 있는 그림 %d곳" % len(item.picture_pages) if item.picture_pages else " · 그림이 든 쪽 못 찾음"))
 
     # 1. 결제 건 — 맞는 줄이 하나면 앱이, 아니면 사람이 라디오를 누른다
     key, why = planned
@@ -958,8 +963,16 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
     # 넣을 때 다시 고른다(저장한 줄이 빠지며 줄 번호가 바뀐다). 계획 때처럼 같은 청구서의 다른 결제 건이 승인번호로 정해 둔 줄은 빼고 고른다 —
     # 같은 날 · 같은 금액 둘 중 하나가 승인번호로 정해진 경우 다른 하나는 계획에서는 정해졌는데 넣을 때 다시 사람에게 물었다(2026-11-16 검수)
     others = {card._approval_key(o.approval) for o in sheet.items if o is not item and o.approval}
-    taken = [p.index for p in payments if card._approval_key(p.approval) and card._approval_key(p.approval) in others]
-    again, again_why = card.pick(item, payments, taken)
+    taken = {p.index for p in payments if card._approval_key(p.approval) and card._approval_key(p.approval) in others}
+    again, again_why = card.pick(item, payments, taken, guess=False)
+    if again is None:
+        # 짐작(가맹점 · 계획 금액)은 같은 청구서의 다른 결제 건이 금액으로 맞는 줄을 뺀 뒤에 — assign 과 같게(2026-12-15)
+        for other in sheet.items:
+            if other is not item and other.status != "saved":
+                found, _w = card.pick(other, payments, taken, guess=False)
+                if found is not None:
+                    taken.add(found)
+        again, again_why = card.pick(item, payments, taken)
     if key is not None and again is not None:
         key, why = again, again_why
     elif key is not None:
@@ -984,7 +997,10 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
             # 금액 · 사용일을 모르는 건도 있다 — 전에는 금액이 없으면 이 글을 만들다 오류로 멈췄다(2026-11-16 검수)
             when = f"사용일 {item.used:%m-%d}" if item.used else "사용일"
             much = f"{item.amount:,}원" if item.amount is not None else "금액을 모르는"
-            if not ask(f"{item.name}: 결제 건을 앱이 고르지 못했습니다 — {why}. 미청구 카드내역에서 맞는 줄({when} · {much} 이 아니어도 됩니다)의 "
+            # 영수증이 그림이라 금액을 못 읽었으면 어디를 보면 되는지 — 그 쪽의 영수증과 같은 줄을 고르면 된다
+            where = (f" 영수증은 {', '.join(item.picture_pages)} 의 그림일 수 있습니다(앱이 금액을 못 읽음)."
+                     if item.picture_pages and (item.amount is None or item.amount_from in card.PLAN_SOURCES) else "")
+            if not ask(f"{item.name}: 결제 건을 앱이 고르지 못했습니다 — {why}.{where} 미청구 카드내역에서 맞는 줄({when} · {much} 이 아니어도 됩니다)의 "
                        "라디오를 직접 고른 뒤 [계속] — 고르신 줄의 결제 금액으로 넣습니다."):
                 return False, why + " — 멈춤"
     ok, why = _settle_choice(frame, item, key, why, ask, wait, result, log)
