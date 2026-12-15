@@ -1184,7 +1184,8 @@ def open_card_sheet(context, log: Callable[[str], None], wait: Callable[[float],
         typed = typed_fields(_sheet_state(general))
         if typed:
             return False, f"일반청구 작성 화면에 저장하지 않은 입력({' · '.join(typed)})이 있어 [카드청구] 를 누르지 않았습니다(같은 탭 자리)", None
-    grid = list_frame(context, project_no)
+    # 막 옮겨 온 목록은 첫 읽기가 빈손일 수 있다(7절 1번) — 조금 기다려 본다
+    grid = _wait(lambda: list_frame(context, project_no), wait, tries=6)
     if grid is None:
         return False, (f"과제 {project_no} 의 " if project_no else "") + "결의서 목록(과제정보 → 청구서)이 열려 있지 않아 카드청구 화면을 띄우지 못했습니다", None
     result = _evaluate(grid, CLICK_CARD_SHEET_JS) or {}
@@ -1202,8 +1203,9 @@ def open_card_sheet(context, log: Callable[[str], None], wait: Callable[[float],
         mine = not project_no or frame_project(frame) in ("", project_no)
         return frame if new and mine and now.get("REQ_SEQ_NO") != before.get("REQ_SEQ_NO") else None
 
-    frame = _wait(fresh, wait, tries=30)
+    # ERP 가 느린 날은 15초로 모자랐을 수 있다 — 25초까지
+    frame = _wait(fresh, wait, tries=50)
     if frame is None:
-        return False, "[카드청구] 를 눌렀지만 새 카드청구 화면이 뜨지 않았습니다", None
+        return False, "[카드청구] 를 눌렀지만 25초 안에 새 카드청구 화면이 뜨지 않았습니다", None
     log("✓ 새 카드청구 화면이 떴습니다")
     return True, "새 카드청구서", frame

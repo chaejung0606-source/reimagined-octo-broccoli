@@ -1339,6 +1339,7 @@ class ErpSession:
         auto = bool(getattr(self._load_settings(), "auto_new_sheet", True))
         report = card_erp.CardReport(dry_run=False, summary=summary)
         page, frame = card_erp.wait_for_card_form(context, self._wait, tries=4)
+        note = ""                                    # 앱이 카드청구 화면을 못 띄운 까닭 — 노란 띠에 보인다
         continuing = False
         if frame is not None and navigate.frame_project(frame) in ("", project):
             own, why = card_erp.sheet_owner(frame, sheet, summary)
@@ -1367,19 +1368,24 @@ class ErpSession:
                 self.log("카드청구 멈춤 — " + stop)
                 return report
             if auto:
-                page, frame = self._fresh_card_sheet(page, frame, project)
+                page, frame, note = self._fresh_card_sheet(page, frame, project)
         if frame is None:
-            # 앱이 못 띄웠거나(설정에서 끔 · 저장하지 않은 입력) — 결의서 목록까지는 앱이 가고, [카드청구] 는 사람이
-            if navigate.list_frame(context, project) is None:
+            # 앱이 못 띄웠거나(설정에서 끔 · 저장하지 않은 입력 · 로그인 화면) — 결의서 목록까지는 앱이 가고, [카드청구] 는 사람이.
+            # 띠에 못 띄운 까닭을 적고, 사람이 띄우지 않고 [계속] 만 눌러도 앱이 한 번 더 띄워 본다(로그인한 뒤 · ERP 가 느렸을 때)
+            if navigate.list_frame(context, project) is None and not navigate.logged_out(context):
                 self.go_to_claims(project)
             for _ in range(3):
-                if not ask("카드청구 작성 화면이 없습니다. 앱이 연 브라우저의 결의서내역에서 [카드청구] 를 눌러 카드청구 화면을 띄운 뒤 [계속]."):
+                why = f"앱이 카드청구 화면을 띄우지 못했습니다 — {note}\n" if note else ""
+                if not ask(why + "카드청구 작성 화면이 없습니다. 앱이 연 브라우저의 결의서내역에서 [카드청구] 를 눌러 카드청구 화면을 띄운 뒤 [계속]."
+                           + (" 그냥 [계속] 을 누르면 앱이 한 번 더 띄워 봅니다." if auto else "")):
                     break
                 page, frame = card_erp.wait_for_card_form(context, self._wait, tries=8)
+                if frame is None and auto:
+                    page, frame, note = self._fresh_card_sheet(page, frame, project)
                 if frame is not None:
                     break
         if frame is None:
-            report.blocked = "카드청구 작성 화면을 찾지 못했습니다 — 결의서내역에서 [카드청구] 를 눌러 띄운 뒤 다시 누르세요."
+            report.blocked = "카드청구 작성 화면을 찾지 못했습니다" + (f"({note})" if note else "") + " — 결의서내역에서 [카드청구] 를 눌러 띄운 뒤 다시 누르세요."
             self.log(report.blocked)
             return report
         shown = navigate.frame_project(frame)
@@ -1454,17 +1460,41 @@ class ErpSession:
         return found, False
 
     def _fresh_card_sheet(self, page, frame, project: str):
-        """이 과제의 새 카드청구 화면을 결의서 목록의 [카드청구] 로 띄워 앞에 둔다. 못 띄우면 받은 그대로(사람이 띄운 화면을 쓴다 · 없으면 사람에게 묻는다)."""
+        """이 과제의 새 카드청구 화면을 결의서 목록의 [카드청구] 로 띄워 앞에 둔다 — (창, 프레임, 못 띄운 까닭).
+        못 띄우면 결의서 목록을 화면 앞으로 가져와(다른 탭 뒤 · 과제현황) 한 번 더 해 본다. 그래도 못 띄우면 받은 그대로(사람이 띄운 화면을 쓴다 ·
+        없으면 사람에게 묻는다) — 까닭은 노란 띠에 보인다(담당자 2026-12-15: 띠만 떠서 "지금 왜 이렇게 된거죠").
+        저장하지 않은 입력이 있는 화면이나 로그인 화면이면 다시 해 보지 않는다."""
         from .claims import card_erp
         context = self.page.context
-        if navigate.list_frame(context, project) is None:
-            self.go_to_claims(project)
-        opened, note, _fresh = navigate.open_card_sheet(context, self.log, self._wait, project, replace_empty=True)
-        if not opened:
-            # 사람이 띄워 둔 화면이 있으면 그대로 — 다른 청구서이거나 다른 탭 뒤에 있으면 card_erp.run 이 사람에게 묻는다
-            self.log("새 카드청구 화면을 앱이 띄우지 못함: " + note)
-            return page, frame
-        return card_erp.wait_for_card_form(context, self._wait, tries=8)
+        note = ""
+        for attempt in range(2):
+            if navigate.logged_out(context):
+                note = "ERP 에 로그인돼 있지 않습니다(30분 동안 쓰지 않아 로그아웃됐을 수 있음) — 로그인한 뒤 [계속] 을 누르세요"
+                self.log("새 카드청구 화면을 앱이 띄우지 못함: " + note)
+                break
+            if attempt == 0:
+                if navigate.list_frame(context, project) is None:
+                    ok, message = self.go_to_claims(project)
+                    if not ok:
+                        note = message
+            else:
+                shown, why = navigate.show_list(context, project, self.log, self._wait)
+                if shown is None:
+                    note = why or note
+                    self.log("새 카드청구 화면을 앱이 띄우지 못함(한 번 더): 결의서 목록을 앞에 두지 못함 — " + note)
+                    break
+            opened, opened_note, _fresh = navigate.open_card_sheet(context, self.log, self._wait, project, replace_empty=True)
+            if opened:
+                got_page, got = card_erp.wait_for_card_form(context, self._wait, tries=8)
+                if got is not None:
+                    return got_page, got, ""
+                opened_note = "새 카드청구 화면을 띄웠지만 그 화면을 찾지 못했습니다"
+            note = opened_note or note
+            self.log("새 카드청구 화면을 앱이 띄우지 못함%s: %s" % ("" if attempt == 0 else "(한 번 더)", note))
+            if "저장하지 않은 입력" in note:
+                break                                # 사람이 넣다 만 화면 — 다시 해도 같다(앱은 바꾸지 않는다)
+        # 사람이 띄워 둔 화면이 있으면 그대로 — 다른 청구서이거나 다른 탭 뒤에 있으면 card_erp.run 이 사람에게 묻는다
+        return page, frame, note
 
     def check_scholarship_sheet(self, job):
         """신청 전 대조 — 작성 화면의 청구내역 표를 읽어 명단과 맞춘다(claims/sheet_check.py). 읽기만 한다."""
