@@ -7,13 +7,20 @@
 
 결과(outcome): "pick" — people 을 넣는다 · "none" — 지정 안 함(회의 자료대로) · "cancel" — 창을 닫음(정하지 않은 채로).
 [이 사람으로 지정] 은 기본 단추가 아니다 — 찾기 칸에서 Enter 로 정해지지 않게(17절 결과 창과 같은 까닭).
+
+명단이 비어 보이면(2026-12-15 담당자 그림 · "명단이 보이게 설정") [엑셀에서 명단 불러오기] 로 이름 · 소속이 든 엑셀을 골라 바로 목록에 넣는다
+(externals.read_file · add — 이 PC 의 사본에 넣고 구글 시트에도 적는다). '명단에 없는 사람' 에 적어 정한 사람도 명단에 남아 다음부터 목록에 보인다.
+changed 가 True 면 부른 화면이 시트에 적고 다시 읽는다(minutes_worker.read_pool).
 """
 from __future__ import annotations
+
+import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -34,6 +41,40 @@ def _squash(text: str) -> str:
     return "".join(str(text or "").split()).lower()
 
 
+FILE_FILTER = "엑셀 · CSV (*.xlsx *.xlsm *.csv);;모든 파일 (*)"
+
+
+def pick_file(parent: QWidget | None) -> str:
+    """명단 엑셀 고르기 — 처음은 바탕화면(없으면 사용자 폴더)."""
+    home = os.path.expanduser("~")
+    start = next((d for d in (os.path.join(home, "Desktop"), os.path.join(home, "OneDrive", "바탕 화면"), home) if os.path.isdir(d)), home)
+    path, _ = QFileDialog.getOpenFileName(parent, "외부참석자 명단 엑셀 고르기", start, FILE_FILTER)
+    return path
+
+
+def import_people(path: str) -> tuple[int, str]:
+    """엑셀(이름 · 소속)을 명단에 더한다 → (새로 더한 수, 화면에 보일 한 줄). 이름은 기록에 남기지 않는다."""
+    from ..minutes.logbook import log
+
+    read = externals.read_file(path)
+    name = os.path.basename(path)
+    if read.note:
+        log(f"외부참석자 명단 불러오기 실패 — {read.note}")
+        return 0, f"「{name}」 — {read.note}"
+    added = externals.add(read.people)
+    same = len(read.people) - added
+    log("외부참석자 명단: 엑셀에서 %d명 읽음 · 새로 %d명%s" % (len(read.people), added, f" · 학교 안 · 소속 없음 {read.skipped}명 뺌" if read.skipped else ""))
+    bits = [f"새로 {added}명을 명단에 넣었습니다"]
+    if same:
+        bits.append(f"이미 있던 {same}명")
+    if read.skipped:
+        bits.append(f"소속이 비었거나 학교 안이라 뺀 {read.skipped}명")
+    text = f"「{name}」{f' · {read.sheet} 시트' if read.sheet else ''}에서 " + " · ".join(bits)
+    if added:
+        text += " — 구글 시트가 연결돼 있으면 '외부참석자' 탭에도 적습니다"
+    return added, text
+
+
 class ExternalPickDialog(QDialog):
     def __init__(self, folders: list[str], people: list[externals.Person], current: list[externals.Person] | None = None,
                  step: str = "", parent: QWidget | None = None):
@@ -41,6 +82,7 @@ class ExternalPickDialog(QDialog):
         self.folders = list(folders)
         self.outcome = "cancel"
         self.people: list[externals.Person] = []
+        self.changed = False                       # 명단에 사람을 더했는지(엑셀 · 적은 사람) — 부른 화면이 시트에 적는다
         self.setWindowTitle("외부참석자 지정" + (f" ({step})" if step else ""))
         self.setModal(True)
         self.resize(620, 640)
@@ -62,27 +104,35 @@ class ExternalPickDialog(QDialog):
         guide.setObjectName("body")
         lay.addWidget(guide)
 
+        top = QHBoxLayout()
+        top.setSpacing(8)
         self.search = QLineEdit()
         self.search.setPlaceholderText("이름 · 소속으로 찾기")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
-        lay.addWidget(self.search)
+        top.addWidget(self.search, 1)
+        self.import_button = QPushButton("엑셀에서 명단 불러오기")
+        self.import_button.setObjectName("ghost")
+        self.import_button.setAutoDefault(False)
+        self.import_button.setToolTip("이름 · 소속 칸이 있는 엑셀(연번 · 참석 횟수 같은 칸이 더 있어도)을 골라 명단에 넣습니다 — 구글 시트에도 적습니다")
+        self.import_button.clicked.connect(self._import)
+        top.addWidget(self.import_button)
+        lay.addLayout(top)
         self.list = QListWidget()
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         current = list(current or [])
-        keys = {p.key for p in current}
-        for person in people:
-            item = QListWidgetItem(f"{person.name}  ·  {person.org}" if person.org else person.name)
-            item.setData(Qt.UserRole, person)
-            self.list.addItem(item)
-            item.setSelected(person.key in keys)
         self.list.itemSelectionChanged.connect(self._sync)
         self.list.itemDoubleClicked.connect(self._double)
         lay.addWidget(self.list, 1)
-        if not people:
-            empty = WrapLabel("외부참석자 명단이 비어 있습니다 — 아래에 이름 · 소속을 적거나, 구글 시트 '외부참석자' 탭에 적어 두면 다음부터 여기에 보입니다.")
-            empty.setObjectName("muted")
-            lay.addWidget(empty)
+        self.empty = WrapLabel("외부참석자 명단이 비어 있습니다 — 위 [엑셀에서 명단 불러오기] 로 이름 · 소속이 든 엑셀을 고르거나 아래에 이름 · 소속을 적으세요. "
+                               "적은 사람도 명단에 남아 다음부터 여기에 보입니다.")
+        self.empty.setObjectName("muted")
+        lay.addWidget(self.empty)
+        self.import_note = WrapLabel("")
+        self.import_note.setObjectName("muted")
+        self.import_note.setVisible(False)
+        lay.addWidget(self.import_note)
+        self._fill(people, {p.key for p in current})
 
         typed = QHBoxLayout()
         typed.setSpacing(8)
@@ -131,6 +181,36 @@ class ExternalPickDialog(QDialog):
         self._sync()
         self.search.setFocus()
 
+    # ── 명단 ───────────────────────────────────────────────────────────
+    def _fill(self, people: list[externals.Person], keys: set[str]) -> None:
+        self.list.blockSignals(True)
+        self.list.clear()
+        for person in people:
+            item = QListWidgetItem(f"{person.name}  ·  {person.org}" if person.org else person.name)
+            item.setData(Qt.UserRole, person)
+            self.list.addItem(item)
+            item.setSelected(person.key in keys)
+        self.list.blockSignals(False)
+        self.empty.setVisible(not people)
+
+    def import_file(self, path: str) -> int:
+        """엑셀을 명단에 더하고 목록을 다시 채운다(고른 사람 · 찾기 글은 그대로) → 새로 더한 수."""
+        added, text = import_people(path)
+        if added:
+            self.changed = True
+            keys = {item.data(Qt.UserRole).key for item in self.list.selectedItems()}
+            self._fill(externals.load().people, keys)
+            self._filter(self.search.text())
+        self.import_note.setText(text)
+        self.import_note.setVisible(True)
+        return added
+
+    def _import(self) -> None:
+        path = pick_file(self)
+        if path:
+            self.import_file(path)
+            self.search.setFocus()
+
     # ── 고르기 ─────────────────────────────────────────────────────────
     def candidates(self) -> list[externals.Person]:
         """지금 정할 사람들 — 목록에서 고른 사람(보이는 것) + 적은 사람."""
@@ -174,6 +254,10 @@ class ExternalPickDialog(QDialog):
         if not people or not all(externals.is_outside(p) for p in people):
             self._sync()
             return
+        listed = {self.list.item(i).data(Qt.UserRole).key for i in range(self.list.count())}
+        typed = [p for p in people if p.key not in listed]
+        if typed and externals.add(typed):          # 적은 사람은 명단에 남긴다 — 다음 회의에서 목록으로 고르게
+            self.changed = True
         self.outcome, self.people = "pick", people
         self.accept()
 

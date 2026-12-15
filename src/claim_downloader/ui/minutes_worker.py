@@ -11,6 +11,7 @@ Playwright 동기 API 는 시작한 스레드에서만 쓸 수 있다.
 외부참석자 명단(minutes/externals.py)은 [작업 시작] 때마다 구글 시트의 '외부참석자' 탭에서 다시 읽는다(시트를 못 읽으면 지난번 사본) —
 담당자가 명단을 늘려 가며 쓴다("명단은 위 3명부터 시작해서 알려줄게요", 2026-12-14). 시트 부르기도 이 스레드에서 한다(화면이 얼지 않게).
 회의 폴더마다의 외부참석자는 [작업 시작] 전에 화면에서 담당자가 정해 run(chosen) 으로 넘긴다 — 이 스레드는 묻지 않고 이어 만든다(앱이 스스로 사람을 넣지 않는다).
+앱에서 더한 사람(엑셀 불러오기 · 지정 창에 적은 사람 — externals.add)은 명단을 읽기 전에 시트에 먼저 적는다(externals_add, 2026-12-15).
 """
 from __future__ import annotations
 
@@ -34,12 +35,23 @@ class PoolInfo:
     sheet_url: str = ""
     note: str = ""           # 이번에 시트를 못 읽은 까닭(지난번 사본을 쓴다) · 연결 안 됨
     connected: bool = False
+    pending: int = 0         # 앱에서 더했는데 시트에 아직 적지 못한 사람 수(이 PC 의 사본에는 있다)
 
 
 def read_pool() -> tuple[externals.Pool, PoolInfo]:
     """시트에서 명단을 읽어 사본으로 — 못 읽으면 지난번 사본을 쓰고 까닭을 note 로."""
     config = parking_sheet.load_config()
-    people = parking_sheet.read_externals(config)
+    waiting = externals.load().added
+    people = None
+    if waiting and config.connected:              # 앱에서 더한 사람을 먼저 시트에 — 같은 사람은 스크립트가 다시 적지 않는다
+        put = parking_sheet.add_externals([[p.name, p.org] for p in waiting], config)
+        if put.ok:
+            logbook.log("외부참석자 명단: 앱에서 더한 %d명을 구글 시트에 적음(새 줄 %s)" % (len(waiting), put.note or "0"))
+            people = put                          # 적은 뒤의 명단이 같이 온다 — 다시 읽지 않는다
+        else:
+            logbook.log("외부참석자 명단: 앱에서 더한 %d명을 시트에 적지 못했습니다 — %s" % (len(waiting), put.note))
+    if people is None:
+        people = parking_sheet.read_externals(config)
     if people.ok:
         pool = externals.remember(people.rows, people.gid)
         logbook.log("외부참석자 명단: 구글 시트에서 %d명 읽음" % len(pool.people))
@@ -49,7 +61,8 @@ def read_pool() -> tuple[externals.Pool, PoolInfo]:
         logbook.log("외부참석자 명단을 시트에서 읽지 못했습니다%s — %s" % (
             f"(지난번 사본 {len(pool.people)}명을 씁니다)" if pool.people else "", people.note))
         note = people.note
-    return pool, PoolInfo(len(pool.people), pool.read_at, pool.gid, people.sheet_url or config.sheet_url, note, config.connected)
+    return pool, PoolInfo(len(pool.people), pool.read_at, pool.gid, people.sheet_url or config.sheet_url, note, config.connected,
+                          len(pool.added))
 
 
 class MinutesWorker(QObject):

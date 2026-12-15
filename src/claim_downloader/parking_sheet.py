@@ -14,8 +14,9 @@
   스크립트의 doGet 이 열쇠(log_key)가 맞는 요청에만 그 기록을 글로 돌려준다 — 그 주소를 채팅에 붙이면 Claude 가 읽는다. 열쇠로는 기록만 읽힌다.
 - '다운로드 현황' 탭: 증빙 다운로드의 건마다 청구서 · 구매요청 · 검사처리 서류를 받았는지 O/X(progress.py, 담당자 2026-10-23). 앱이 표를 통째로
   다시 쓰고(status_put) 스크립트가 서식(머리 고정 · 거르기 · 칸 너비 · O/X 색)을 입힌다 — 시트에서 고쳐도 다음에 쓸 때 덮인다(앱의 기록이 기준).
-- '외부참석자' 탭: 회의록 생성이 회의 자료에 외부참석자가 없을 때 묻는 창에 보이는 명단(이름 · 소속, 담당자 2026-12-14). 담당자가 적고 앱은 읽기만 한다
-  (externals_get → minutes/externals.py). [연결 확인](ping)이 머리글만 둔 탭을 만든다.
+- '외부참석자' 탭: 회의록 생성의 '외부참석자 지정' 창에 보이는 명단(이름 · 소속, 담당자 2026-12-14). 담당자가 적고 앱이 읽는다
+  (externals_get → minutes/externals.py). [연결 확인](ping)이 머리글만 둔 탭을 만든다. 앱에서 엑셀로 불러오거나 지정 창에 적은 사람은
+  externals_add 가 이름 · 소속이 같은 줄이 없을 때만 아래에 더한다(2026-12-15) — 담당자가 적은 줄은 고치거나 지우지 않는다.
 웹 앱은 '모든 사용자' 접근으로 배포해야 앱이 로그인 없이 부를 수 있다 — 그래서 앱이 만든 토큰을 스크립트에 넣어, 토큰이 없는 요청은 아무것도 주지 않는다.
 주소 · 토큰은 이 PC 의 `_구글시트연동.json` 에만(저장소 · 배포 · 기록에는 두지 않는다). 시트의 줄(이름 · 차량번호)은 기록에 남기지 않는다.
 """
@@ -96,6 +97,7 @@ function doPost(e) {
     if (body.action === 'ledger_get') return out(Object.assign({ok: true, rows: readLedger()}, info));
     if (body.action === 'ledger_put') { const styleError = writeLedger(body.rows || []); return out(Object.assign({ok: true, count: (body.rows || []).length, styleError}, info)); }
     if (body.action === 'externals_get') { const sh = externalSheet(); return out(Object.assign({ok: true, rows: readExternals(sh), gid: String(sh.getSheetId())}, info)); }
+    if (body.action === 'externals_add') { const sh = externalSheet(); const added = addExternals(sh, body.rows || []); return out(Object.assign({ok: true, added: added, rows: readExternals(sh), gid: String(sh.getSheetId())}, info)); }
     if (body.action === 'history_add') return out(Object.assign({ok: true, added: addHistory(body.headers || [], body.rows || [], body.keys || [])}, info));
     return out({ok: false, error: '모르는 요청: ' + body.action});
   } finally {
@@ -322,6 +324,32 @@ function readExternals(sh) {
   if (name < 0) name = org === 0 ? 1 : 0;
   if (org < 0) org = name === 0 ? 1 : 0;
   return sh.getRange(2, 1, n - 1, width).getDisplayValues().map(r => [String(r[name]).trim(), String(r[org]).trim()]).filter(r => r[0]);
+}
+
+// 앱에서 더한 사람(엑셀 · 지정 창) — 이름 · 소속이 같은 줄이 없을 때만 아래에 더한다(띄어쓰기 무시). 담당자가 적은 줄은 건드리지 않는다
+function addExternals(sh, rows) {
+  const squash = t => String(t == null ? '' : t).replace(/\s+/g, '');
+  const have = {};
+  readExternals(sh).forEach(r => { have[squash(r[0]) + '|' + squash(r[1])] = true; });
+  const width = Math.max(sh.getLastColumn(), EXTERNAL_HEAD.length);
+  const head = sh.getRange(1, 1, 1, width).getDisplayValues()[0].map(h => String(h).replace(/\s+/g, ''));
+  let name = head.findIndex(h => h.indexOf('이름') >= 0 || h.indexOf('성명') >= 0);
+  let org = head.findIndex(h => h.indexOf('소속') >= 0);
+  if (name < 0) name = org === 0 ? 1 : 0;
+  if (org < 0) org = name === 0 ? 1 : 0;
+  const add = [];
+  rows.forEach(r => {
+    const n = String((r || [])[0] || '').trim(), o = String((r || [])[1] || '').trim();
+    const k = squash(n) + '|' + squash(o);
+    if (!n || have[k]) return;
+    have[k] = true;
+    const line = new Array(width).fill('');
+    line[name] = n;
+    line[org] = o;
+    add.push(line);
+  });
+  if (add.length) sh.getRange(sh.getLastRow() + 1, 1, add.length, width).setValues(add);
+  return add.length;
 }
 
 // ── 로그 보내기 — 앱이 개인정보를 가린 실행 기록을 보낸다. 칸 하나에 5만 자까지라 앱이 나눠 보낸 조각을 한 줄씩 ──
@@ -784,6 +812,21 @@ class People:
     gid: str = ""                              # '외부참석자' 탭 번호 — [명단 열기] 가 그 탭으로 연다
     note: str = ""
     sheet_url: str = ""
+
+
+def add_externals(people_rows, config: Config | None = None, opener=None) -> People:
+    """앱에서 더한 사람([[이름, 소속], …])을 시트 '외부참석자' 탭에 더하고(같은 사람은 다시 적지 않음) 그 뒤의 명단을 돌려준다."""
+    config = config or load_config()
+    if not config.connected:
+        return People(note="구글 시트가 연결돼 있지 않습니다 — 설정 → '구글 시트 연동' 에서 연결하세요")
+    try:
+        data = call(config, "externals_add", opener=opener, rows=[[str(n), str(o)] for n, o in people_rows])
+    except SheetError as error:
+        note = OLD_EXTERNALS if "모르는 요청" in str(error) else str(error)
+        return People(note=note, sheet_url=config.sheet_url)
+    _remember(config, data)
+    rows = [[str(c).strip() for c in (list(r) + ["", ""])[:2]] for r in (data.get("rows") or []) if isinstance(r, (list, tuple))]
+    return People(ok=True, rows=rows, gid=str(data.get("gid") or ""), note=str(int(data.get("added") or 0)), sheet_url=config.sheet_url)
 
 
 def read_externals(config: Config | None = None, opener=None) -> People:

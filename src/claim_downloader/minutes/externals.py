@@ -3,8 +3,11 @@
 담당자: "회의록 생성할 때 이제 외부참석자가 필수입니다" · "최소1명이상" · "외부인력 풀을 가지고 회의록 마다 외부참석자 1명을 넣어주세요" ·
 "구글시트에 외부참석자 시트를 만들어서 정리해주세요" · "이름, 소속만 알면 됩니다".
 
-명단(풀)은 담당자 구글 시트의 '외부참석자' 탭(이름 · 소속)이다 — 담당자가 적고 앱은 읽기만 한다(parking_sheet.read_externals).
+명단(풀)은 담당자 구글 시트의 '외부참석자' 탭(이름 · 소속)이다(parking_sheet.read_externals).
 읽은 명단은 사용자 폴더 `_외부참석자.json` 에 사본으로 두어 시트를 못 읽는 날에도 쓴다(이름이 들어 저장소 · 배포에서 뺀다).
+명단은 앱에서도 더한다(2026-12-15 담당자 '외부참석자 지정' 창이 빈 그림 · "명단이 보이게 설정" — 시트 탭이 비었고 스크립트도 옛 판이라 읽지 못했다):
+엑셀(이름 · 소속 칸, read_file)을 불러오거나 지정 창에 '명단에 없는 사람' 을 적으면 add() 가 사본에 바로 넣어 창에 보이고, 시트에 아직 없는 사람은
+`added` 로 두었다가 시트에 적는다(스크립트 externals_add — 이름 · 소속이 같은 줄은 다시 적지 않는다). 옛 스크립트면 이 PC 의 사본에만 있다.
 
 AI 가 회의 자료로 만든 dict(schema.py)를 문서로 쓰기 전에 apply() 가:
   ① 참석자 가운데 명단에 있는 이름(그 이름이 명단에 한 사람뿐)의 소속이 비었거나 '강원대학교'(AI 가 소속을 모를 때 넣는 값)면 명단의 소속으로 고친다
@@ -78,6 +81,7 @@ class Pool:
     people: list[Person] = field(default_factory=list)
     read_at: str = ""        # 시트에서 마지막으로 읽은 때('YYYY-MM-DD HH:MM') — 비었으면 아직 못 읽음
     gid: str = ""            # 시트의 '외부참석자' 탭 번호([명단 열기])
+    added: list[Person] = field(default_factory=list)   # 앱에서 더했는데 시트에 아직 없는 사람(엑셀 · 지정 창) — 시트에 적으면 비운다
 
 
 def load() -> Pool:
@@ -87,26 +91,128 @@ def load() -> Pool:
         return Pool()
     if not isinstance(data, dict):
         return Pool()
-    return Pool(people_of(data.get("people") or []), str(data.get("read_at") or ""), str(data.get("gid") or ""))
+    return Pool(people_of(data.get("people") or []), str(data.get("read_at") or ""), str(data.get("gid") or ""),
+                people_of(data.get("added") or []))
 
 
 def save(pool: Pool) -> None:
     target = settings.external_people_path()
     temp = target.with_name(target.name + ".tmp")
-    data = {"people": [[p.name, p.org] for p in pool.people], "read_at": pool.read_at, "gid": pool.gid}
+    data = {"people": [[p.name, p.org] for p in pool.people], "read_at": pool.read_at, "gid": pool.gid,
+            "added": [[p.name, p.org] for p in pool.added]}
     with _LOCK:
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         temp.replace(target)
 
 
 def remember(rows, gid: str = "") -> Pool:
-    """시트에서 읽은 명단을 사본으로."""
+    """시트에서 읽은 명단을 사본으로 — 앱에서 더했는데 시트에 아직 없는 사람(added)은 뒤에 남긴다(시트에 적지 못했어도 창에서 고르게)."""
     pool = load()
-    pool.people = people_of(rows)
+    sheet = people_of(rows)
+    keys = {p.key for p in sheet}
+    pool.added = [p for p in pool.added if p.key not in keys]
+    pool.people = sheet + pool.added
     pool.read_at = time.strftime("%Y-%m-%d %H:%M")
     pool.gid = gid or pool.gid
     save(pool)
     return pool
+
+
+def add(people) -> int:
+    """앱에서 사람을 더한다(엑셀 · 지정 창) — 사본에 바로 넣고, 시트에 적을 때까지 added 로 둔다. 이미 있는 사람(이름 · 소속이 같음)은 건너뛴다."""
+    pool = load()
+    keys = {p.key for p in pool.people}
+    new = [p for p in people_of([[p.name, p.org] for p in people or []]) if p.key not in keys]
+    if new:
+        pool.people += new
+        pool.added += [p for p in new if p.key not in {q.key for q in pool.added}]
+        save(pool)
+    return len(new)
+
+
+# ── 엑셀에서 명단 불러오기 ───────────────────────────────────────────────────
+NAME_HEADS = ("이름", "성명", "참석자명", "외부참석자")     # 머리글 글자에 이 말이 들면 이름 칸
+ORG_HEADS = ("소속", "기관", "회사", "직장", "단체")          # 소속 칸
+HEAD_ROWS = 15                                               # 머리글을 찾을 위쪽 줄 수
+SHEET_HINTS = ("외부", "명단", "참석자")                     # 시트가 여럿이면 이름에 이 말이 든 시트부터
+
+
+@dataclass
+class FileRead:
+    people: list[Person] = field(default_factory=list)      # 외부참석자로 넣을 수 있는 사람(소속이 학교 밖)
+    skipped: int = 0                                         # 소속이 비었거나 학교 안이라 뺀 사람 수
+    sheet: str = ""                                          # 읽은 시트 이름
+    note: str = ""                                           # 못 읽었을 때 까닭
+
+
+def _head_cols(row) -> tuple[int, int]:
+    """머리글 줄 → (이름 칸, 소속 칸) — 둘 다 있어야 머리글로 본다. 없으면 (-1, -1)."""
+    heads = [_squash(c) for c in row]
+    name = next((i for i, h in enumerate(heads) if h and any(w in h for w in NAME_HEADS) and "회의" not in h), -1)
+    org = next((i for i, h in enumerate(heads) if h and i != name and any(w in h for w in ORG_HEADS)), -1)
+    return (name, org) if name >= 0 and org >= 0 else (-1, -1)
+
+
+def _from_rows(rows) -> tuple[list[Person], int] | None:
+    """한 시트의 줄들 → (사람들, 뺀 수). 머리글이 없으면 None."""
+    rows = [list(r) for r in rows]
+    for at, row in enumerate(rows[:HEAD_ROWS]):
+        name, org = _head_cols(row)
+        if name < 0:
+            continue
+        found, skipped = [], 0
+        for r in rows[at + 1:]:
+            cells = r + [None] * (max(name, org) + 1 - len(r))
+            who = re.sub(r"\s+", " ", str(cells[name] if cells[name] is not None else "")).strip()
+            where = re.sub(r"\s+", " ", str(cells[org] if cells[org] is not None else "")).strip()
+            if not who or re.match(r"^(합\s*계|총\s*계|소\s*계|계)$", who) or _head_cols(r)[0] >= 0:
+                continue
+            person = Person(who, where)
+            if is_outside(person):
+                found.append(person)
+            else:
+                skipped += 1
+        return people_of([[p.name, p.org] for p in found]), skipped
+    return None
+
+
+def read_file(path) -> FileRead:
+    """이름 · 소속 칸이 있는 엑셀(.xlsx · .xlsm) · CSV 를 읽는다 — 칸은 머리글 글자로 찾는다(연번 · 참석 횟수 같은 칸이 있어도).
+    시트가 여럿이면 이름에 외부 · 명단 · 참석자가 든 시트부터, 머리글이 있는 첫 시트를 읽는다."""
+    path = str(path)
+    sheets: list[tuple[str, list]] = []
+    try:
+        if path.lower().endswith((".csv", ".txt")):
+            import csv
+
+            raw = open(path, "rb").read()
+            for enc in ("utf-8-sig", "cp949"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                return FileRead(note="글자를 읽지 못했습니다(UTF-8 · CP949 가 아님)")
+            sheets = [("", list(csv.reader(text.splitlines())))]
+        else:
+            import openpyxl
+
+            book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            try:
+                sheets = [(ws.title, list(ws.iter_rows(values_only=True))) for ws in book.worksheets]
+            finally:
+                book.close()
+    except ImportError:
+        return FileRead(note="엑셀을 읽는 도구(openpyxl)가 없습니다 — 앱을 다시 설치하세요")
+    except Exception as error:                     # 깨진 파일 · 열려 있는 파일 · 엑셀이 아닌 파일
+        return FileRead(note=f"파일을 읽지 못했습니다 — {type(error).__name__}")
+    order = sorted(range(len(sheets)), key=lambda i: (not any(h in sheets[i][0] for h in SHEET_HINTS), i))
+    for i in order:
+        got = _from_rows(sheets[i][1])
+        if got is not None:
+            return FileRead(got[0], got[1], sheets[i][0])
+    return FileRead(note="'이름' 과 '소속' 머리글이 있는 표를 찾지 못했습니다 — 첫 줄에 이름 · 소속을 적은 엑셀을 고르세요")
 
 
 def _attendees(data: dict) -> list[dict]:

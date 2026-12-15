@@ -17,7 +17,8 @@ ui/ai_status.py 의 상태를 ② 에 보여 주기만 한다. Claude Code 가 �
 여러개의 폴더의 경우 여러개의 폴더의 외부참석자를 지정하고 연속으로 회의록 제작"): [작업 시작] 을 누르면 아직 정하지 않은 회의 폴더마다 '외부참석자 지정'
 창(ui/external_pick.py)이 차례로 떠 담당자가 실제로 참석한 사람을 구글 시트 '외부참석자' 탭(이름 · 소속)의 명단에서 고르거나 적고(회의 자료에 이미 있으면
 '지정 안 함'), 다 정하면 회의록을 멈추지 않고 이어 만든다. 미리 정하려면 표에서 회의를 골라 [외부참석자 지정](여럿이면 같은 사람으로) · 표의 '외부참석자'
-칸 두 번 누르기. 앱이 명단에서 스스로 넣지 않는다(minutes/externals.py). ② 에 명단 수 · [명단 열기] · [다시 읽기].
+칸 두 번 누르기. 앱이 명단에서 스스로 넣지 않는다(minutes/externals.py). ② 에 명단 수 · [명단 열기] · [다시 읽기] · [엑셀에서 불러오기]
+(시트 탭이 비었거나 스크립트가 옛 판이어도 이 PC 의 명단에 바로 넣어 지정 창에 보인다 — 2026-12-15).
 """
 from __future__ import annotations
 
@@ -50,7 +51,7 @@ from ...minutes import rules
 from ...minutes.backends import claude_cli
 from .. import ai_status
 from ..art import Art
-from ..external_pick import ExternalPickDialog
+from ..external_pick import ExternalPickDialog, import_people, pick_file
 from ..log_button import LogSendButton, warn
 from ..flow import CURRENT, HIDDEN, FlowArea, FlowStep, RestartButton
 from ..flowlogic import MINUTES_ORDER, flow_states, minutes_stage
@@ -287,6 +288,11 @@ class MinutesPage(QWidget):
         self.ext_reload.setToolTip("구글 시트 '외부참석자' 탭을 다시 읽습니다 — [작업 시작] 때도 저절로 다시 읽습니다")
         self.ext_reload.clicked.connect(self._reload_pool)
         row.addWidget(self.ext_reload)
+        self.ext_import = QPushButton("엑셀에서 불러오기")
+        self.ext_import.setObjectName("ghost")
+        self.ext_import.setToolTip("이름 · 소속 칸이 있는 엑셀을 골라 외부참석자 명단에 넣습니다 — 이 PC 에 바로 넣고 구글 시트 '외부참석자' 탭에도 적습니다")
+        self.ext_import.clicked.connect(self._import_pool)
+        row.addWidget(self.ext_import)
         self.ext_assign = QPushButton("외부참석자 지정")
         self.ext_assign.setToolTip("표에서 고른 회의(여럿이면 같은 사람)의 외부참석자를 정합니다 — 고르지 않았으면 아직 정하지 않은 회의를 차례로 묻습니다.\n"
                                    "[작업 시작] 때도 정하지 않은 회의를 먼저 묻습니다")
@@ -297,22 +303,24 @@ class MinutesPage(QWidget):
     @staticmethod
     def _cached_pool() -> PoolInfo:
         pool, config = minutes_externals.load(), parking_sheet.load_config()
-        return PoolInfo(len(pool.people), pool.read_at, pool.gid, config.sheet_url, "", config.connected)
+        return PoolInfo(len(pool.people), pool.read_at, pool.gid, config.sheet_url, "", config.connected, len(pool.added))
 
     def _show_pool(self, info: PoolInfo) -> None:
         self._pool_info = info
         if not info.connected:
             pill = ("시트 연결 안 됨", "warning")
             text = ("구글 시트가 연결돼 있지 않아 외부참석자 명단을 읽지 못합니다 — [설정 열기] → '구글 시트 연동'"
-                    + (f" (지난번 사본 {info.count}명을 씁니다)" if info.count else ""))
+                    + (f" (이 PC 의 명단 {info.count}명을 씁니다)" if info.count else ""))
         elif info.count:
             pill = (f"명단 {info.count}명", "success")
             text = ("회의록을 만들기 전에 회의마다 실제로 참석한 외부참석자를 이 명단에서 고르거나 적습니다"
-                    + (f" · {info.read_at[5:]} 읽음" if info.read_at else "") + (f" · ⚠ {info.note}" if info.note else ""))
+                    + (f" · {info.read_at[5:]} 읽음" if info.read_at else "")
+                    + (f" · 시트에 아직 적지 못한 {info.pending}명은 이 PC 에만 있습니다" if info.pending else "")
+                    + (f" · ⚠ {info.note}" if info.note else ""))
         else:
             pill = ("명단 없음", "warning")
-            text = info.note or ("구글 시트 '외부참석자' 탭에 이름 · 소속을 적은 뒤 [다시 읽기] 를 누르세요 — "
-                                 "명단이 없어도 '외부참석자 지정' 창에서 이름 · 소속을 적을 수 있습니다")
+            text = ((info.note + " — ") if info.note else "") + (
+                "[엑셀에서 불러오기] 로 이름 · 소속이 든 엑셀을 고르거나 구글 시트 '외부참석자' 탭에 적은 뒤 [다시 읽기] 를 누르세요")
         self.ext_pill.set_status(*pill)
         self.ext_note.setText(text)
         self.ext_note.setToolTip(text)
@@ -320,6 +328,7 @@ class MinutesPage(QWidget):
         self.ext_open.setToolTip("구글 시트의 '외부참석자' 탭을 엽니다 — 한 줄에 한 사람, 이름 · 소속" if info.connected
                                  else "설정의 '구글 시트 연동' 칸으로 갑니다")
         self.ext_reload.setEnabled(not self._running)
+        self.ext_import.setEnabled(not self._running)
 
     def _open_pool(self) -> None:
         info = self._pool_info
@@ -335,6 +344,21 @@ class MinutesPage(QWidget):
         self.ext_pill.set_status("읽는 중", "info")
         self.ext_reload.setEnabled(False)
         self.worker.refresh_pool()
+
+    def _import_pool(self, path: str = "") -> None:
+        """[엑셀에서 불러오기] — 이름 · 소속 칸이 있는 엑셀을 명단에 넣고(이 PC) 시트에도 적는다."""
+        if self._running:
+            return
+        path = path or pick_file(self)
+        if not path:
+            return
+        added, text = import_people(path)
+        self._show_pool(self._cached_pool())
+        self.ext_note.setText(text)
+        self.ext_note.setToolTip(text)
+        if added:
+            self._reload_pool()                    # 시트에 적고 다시 읽는다(뒤 스레드)
+        QMessageBox.information(self, "외부참석자 명단", text)
 
     def _build_result(self) -> FlowStep:
         """③ 결과 — 한 번 돌고 끝나면. 회의록은 ② 의 표에서 더블클릭으로 연다."""
@@ -685,6 +709,9 @@ class MinutesPage(QWidget):
         dialog = ExternalPickDialog([os.path.basename(self._dirs[r]) for r in rows], minutes_externals.load().people,
                                     current, step, self)
         dialog.exec()
+        if getattr(dialog, "changed", False):      # 엑셀 · 적은 사람을 명단에 더했다 — 시트에 적고 다시 읽는다
+            self._show_pool(self._cached_pool())
+            self._reload_pool()
         if dialog.outcome == "cancel":
             return False
         for r in rows:
