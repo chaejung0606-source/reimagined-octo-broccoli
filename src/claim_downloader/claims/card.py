@@ -99,6 +99,9 @@ NOT_RECEIPT_WORDS = ("회의록", "서명부", "공문", "계획", "결과", "�
 STRONG_AMOUNT_WORDS = ("승인금액", "결제금액", "합계", "총액", "총금액", "총결제", "청구금액", "받을금액", "결제요청금액")
 WEAK_AMOUNT_WORDS = ("금액", "total", "amount")
 PAID_AMOUNT_WORDS = ("승인금액", "결제금액", "받을금액", "결제요청금액", "실결제", "최종결제")
+# 외화 금액 — 통화 기호 · 이름 바로 곁의 숫자
+FOREIGN_RE = re.compile(r"(?:US\s*\$|\$|€|£|¥|\b(?:USD|EUR|JPY|GBP|CNY)\b)\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:USD|EUR|JPY|GBP|CNY)\b",
+                        re.IGNORECASE)
 MONEY_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*원|(?<![\d.,])(\d{1,3}(?:,\d{3})+)(?![\d,])")
 DATE_RE = re.compile(r"(20\d{2})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})")
 CARD_NO_RE = re.compile(r"카\s*드\s*번\s*호\s*[:：]?\s*([0-9*Xx×\-\s]{8,30})")
@@ -482,6 +485,7 @@ class Receipt:
     used: dt.date | None = None
     address: str = ""           # 가맹점 주소 — 회의비는 회의 장소와 같은 도 · 시여야 한다(region_conflict)
     page: int = 0               # 다른 서류(회의록 · 공문 PDF)의 몇째 쪽에서 읽었나 — 0 이면 영수증 파일 자체
+    foreign: str = ""           # 외화 영수증의 금액('USD 550.00') — 원화 금액은 카드 결제 건에서(금액으로 쓰지 않는다)
 
 
 def _money_in(line: str) -> list[int]:
@@ -507,6 +511,11 @@ def read_receipt(text: str, path: str = "") -> Receipt:
         bucket = (paid if any(w in flat for w in PAID_AMOUNT_WORDS) else strong if any(w in flat for w in STRONG_AMOUNT_WORDS)
                   else weak if any(w in flat for w in WEAK_AMOUNT_WORDS) else None)
         if bucket is None or any(w in flat for w in ("공급가", "부가세", "세액", "봉사료", "면세")) and bucket is weak:
+            continue
+        hit = FOREIGN_RE.search(line)
+        if hit and "원" not in line:
+            # 외화 금액 줄 — '$1,234.56' 의 1,234 를 원으로 읽지 않는다. 원화 금액은 카드 결제 건에서(가맹점 · 날짜로 고른다)
+            out.foreign = out.foreign or hit.group(0).strip()
             continue
         values = _money_in(line)
         if not values and i + 1 < len(lines):
@@ -726,14 +735,24 @@ def _hhmm(text: str) -> str:
     return f"{int(hit.group(1)):02d}:{hit.group(2) or '00'}"
 
 
+# 원화 카드 결제로 보기 어려운 금액 — AI 가 외화 영수증($550.00)의 금액을 원으로 적은 것일 수 있다(2026-12-15 실제: 클로드 구독 영수증을
+# 550원으로 읽어 그날 결제 738,906원을 못 골랐다). 이보다 적으면 금액으로 쓰지 않고 가맹점 · 날짜로 고른다
+KRW_MIN = 1_000
+
+
 def _ai_receipts(ai: dict | None, folder: str) -> list[Receipt]:
     out = []
     for raw in (ai or {}).get("receipts") or []:
         if not isinstance(raw, dict):
             continue
-        out.append(Receipt(path=_ai_path(folder, str(raw.get("file") or "")), amount=raw.get("amount") if isinstance(raw.get("amount"), int) else None,
+        amount = raw.get("amount") if isinstance(raw.get("amount"), int) else None
+        foreign = str(raw.get("foreign") or "")
+        if amount is not None and amount < KRW_MIN and not foreign:
+            foreign, amount = f"{amount:,}(원화가 아닐 수 있음)", None
+        out.append(Receipt(path=_ai_path(folder, str(raw.get("file") or "")), amount=amount,
                            card_last=str(raw.get("cardLast4") or ""), approval=re.sub(r"\D", "", str(raw.get("approvalNo") or "")),
-                           merchant=str(raw.get("merchant") or ""), used=_iso_day(raw.get("date")), address=str(raw.get("address") or "")))
+                           merchant=str(raw.get("merchant") or ""), used=_iso_day(raw.get("date")), address=str(raw.get("address") or ""),
+                           foreign=foreign))
     return out
 
 
@@ -1048,7 +1067,8 @@ def read_conference(item: "CardItem", read_text=pdf_text) -> Conference:
 def ai_found_text(ai: dict) -> str:
     """AI 가 찾은 것 한 줄 — 값(이름 · 금액)은 적지 않는다(기록 · 자세히 칸)."""
     receipts = ai.get("receipts") or []
-    parts = [f"영수증 {len(receipts)}장" + (" · 금액 있음" if any(r.get("amount") for r in receipts) else " · 금액 못 읽음")
+    parts = [f"영수증 {len(receipts)}장" + (" · 금액 있음" if any(r.get("amount") for r in receipts)
+                                           else " · 외화 영수증" if any(r.get("foreign") for r in receipts) else " · 금액 못 읽음")
              if receipts else "영수증 없음"]
     meeting = ai.get("meeting")
     parts.append(f"회의록(참석자 {len(meeting.get('attendees') or [])}명" + (" · 내용 있음" if meeting.get("content") else "") + ")"
@@ -1693,8 +1713,12 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
             item.notes.append("금액이 서로 다름: " + " · ".join(f"{w} {v:,}" for w, v in known))
     if notice is not None and notice.amount:
         item.plan_amount = notice.amount        # 참고로만 — 결제 건 고르기에 쓰지 않는다
+    foreign = next((r.foreign for r in receipts if r.foreign), "")
     if item.amount_from == "물품 표" and item.picture_pages:
         item.notes.append("금액을 물품 표 합계에서 읽음(구매 계획일 수 있음) — 영수증 금액과 같은지 확인" + _picture_hint(item, ai))
+    elif item.amount is None and foreign:
+        item.notes.append(f"영수증 금액이 외화({foreign})라 원화 금액을 모름 — 넣을 때 미청구 카드내역에서 사용일 · 가맹점이 맞는 줄을 "
+                          "앱이 고르고(못 고르면 직접) 그 결제 금액으로 넣습니다")
     elif item.amount is None:
         item.notes.append("금액을 모름 — 영수증 · 회의록 · 결과보고에서 쓴 금액을 못 읽음"
                           + (f"(공문의 계획 금액 {item.plan_amount:,}원은 쓰지 않음)" if item.plan_amount else "")
@@ -1985,9 +2009,21 @@ def _shop_key(text: str) -> str:
     return normnm(text).lower()
 
 
+# 영문 상호의 낱말 중 가맹점을 가리지 못하는 말 — 'ANTHROPIC* CLAUDE TEAM' 과 'Anthropic, PBC' 는 'anthropic' 으로 같다(2026-12-15 실제)
+SHOP_WORDS_GENERIC = {"corp", "corporation", "company", "korea", "store", "shop", "team", "online", "service", "services", "group",
+                      "limited", "global", "international", "payment", "payments", "the", "and", "inc", "llc", "ltd", "pbc"}
+
+
+def _shop_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]{4,}", str(text or "").lower()) if w not in SHOP_WORDS_GENERIC}
+
+
 def shop_match(ours: str, theirs: str) -> bool:
+    """가맹점이 같은지 — 한쪽이 다른 쪽을 품거나(띄어쓰기 · (주) 무시), 영문 상호는 가맹점을 가리는 낱말(4자 이상)이 같으면."""
     a, b = _shop_key(ours), _shop_key(theirs)
-    return len(a) >= 2 and len(b) >= 2 and (a in b or b in a)
+    if len(a) >= 2 and len(b) >= 2 and (a in b or b in a):
+        return True
+    return bool(_shop_words(ours) & _shop_words(theirs))
 
 
 def _approval_key(value) -> str:
@@ -1998,6 +2034,11 @@ def _approval_key(value) -> str:
 def _paid(payment: Payment) -> int | None:
     """목록 줄의 아직 청구하지 않은 금액 — 남은 금액이 없으면 사용금액."""
     return payment.balance if payment.balance is not None else payment.amount
+
+
+NEAR_DAYS = 3                    # 그날 결제가 없을 때 같은 금액 줄을 찾아보는 사용일 앞뒤 날 수
+# 행사 전체의 쓴 금액일 수 있는 출처 — 그날 결제는 그보다 적을 수 있다(pick)
+DOC_TOTAL_SOURCES = ("결과보고", "회의록")
 
 
 def pick(item: CardItem, payments: list[Payment], taken=(), guess: bool = True) -> tuple[int | None, str]:
@@ -2020,15 +2061,36 @@ def pick(item: CardItem, payments: list[Payment], taken=(), guess: bool = True) 
     if not item.used:
         return None, "사용일을 몰라 고르지 않음"
     day = [p for p in pool if p.used == item.used]
+
+    def fits(p: Payment) -> bool:
+        """짐작해도 될 줄 — 영수증의 카드 뒷자리 · 승인번호와 다른 줄은 아니다."""
+        return ((not item.card_last or not p.card_last or p.card_last == item.card_last)
+                and (not mine or not _approval_key(p.approval) or _approval_key(p.approval) == mine))
+
+    def near_same() -> list[Payment]:
+        """사용일 앞뒤 며칠(NEAR_DAYS) 안의 같은 금액 줄 — 폴더 이름의 날짜가 행사한 날이고 결제는 다음 날인 때가 있다."""
+        if item.amount is None:
+            return []
+        return [p for p in pool if p.used and p.used != item.used and abs((p.used - item.used).days) <= NEAR_DAYS
+                and item.amount in (p.balance, p.amount) and fits(p)]
+
+    def other_days() -> str:
+        """그날 말고 같은 금액이 있는 줄 — 사람이 어디를 볼지(목록 전체에서)."""
+        if item.amount is None:
+            return ""
+        same = [p for p in pool if p.used != item.used and item.amount in (p.balance, p.amount)]
+        return (" · 같은 금액은 다른 날에: " + ", ".join(p.label() for p in same[:4])) if same else ""
+
     if not day:
-        return None, f"{item.used:%m-%d} 에 쓴 미청구 결제 건이 목록에 없음"
+        near = near_same()
+        if guess and len(near) == 1:
+            return near[0].index, (f"{near[0].used:%m-%d} 의 같은 금액 줄 하나 — 사용일이 폴더({item.used:%m-%d})와 다름(확인)")
+        return None, f"{item.used:%m-%d} 에 쓴 미청구 결제 건이 목록에 없음" + other_days()
     cands = day
     if item.amount is not None:
         cands = [p for p in day if item.amount in (p.balance, p.amount)]
         if not cands:
-            # 짐작해도 될 줄 — 영수증의 카드 뒷자리 · 승인번호와 다른 줄은 빼고
-            loose = [p for p in day if (not item.card_last or not p.card_last or p.card_last == item.card_last)
-                     and (not mine or not _approval_key(p.approval) or _approval_key(p.approval) == mine)]
+            loose = [p for p in day if fits(p)]
             # 그날 그 금액이 없어도 가맹점이 맞는 줄이 하나면 그 줄 — 읽은 금액(공문 · 회의록 · AI)이 틀린 때가 있다(2026-12-14 실제:
             # 폴더 셋이 모두 30,000원으로 읽혀 그날의 150,000원 결제 건을 못 고르고 사람에게 물었다). 금액은 확인할 것으로 남긴다
             shops = [p for p in loose if item.merchant and shop_match(item.merchant, p.shop)]
@@ -2037,9 +2099,24 @@ def pick(item: CardItem, payments: list[Payment], taken=(), guess: bool = True) 
                 return found.index, (f"사용일 · 가맹점이 맞는 줄 하나 — 금액은 폴더 {item.amount:,}원"
                                      + (f"({item.amount_from})" if item.amount_from else "")
                                      + f" · 목록 {(_paid(found) or 0):,}원으로 다름(확인)")
+            # 사용일 앞뒤 며칠 안에 같은 금액 줄이 하나면 그 줄 — 폴더 이름의 날짜는 행사한 날이라 결제한 날과 다를 수 있다
+            # (2026-12-15 실제: 특강 결과보고 폴더 11-20 의 회의비가 그날 목록에 없었다)
+            near = near_same()
+            if guess and len(near) == 1:
+                found = near[0]
+                return found.index, (f"{found.used:%m-%d} 의 같은 금액 줄 하나 — 사용일이 폴더({item.used:%m-%d})와 다름(확인)")
+            # 금액이 결과보고 · 회의록에 적힌 행사 전체의 쓴 금액이면 그날 결제가 그보다 적을 수 있다 — 그날 그 금액 안에 드는 줄이 하나면 그 줄
+            # (2026-12-15 실제: 특강 결과보고의 456,000원으로 그날 결제 노천민물장어 150,000원 하나를 못 골랐다). 영수증 · 사람이 적은 금액은
+            # 결제 금액 그대로라 이렇게 짐작하지 않는다
+            if guess and item.amount_from.startswith(DOC_TOTAL_SOURCES):
+                under = [p for p in loose if (_paid(p) or 0) and (_paid(p) or 0) <= item.amount]
+                if len(under) == 1:
+                    found = under[0]
+                    return found.index, (f"그날 {item.amount_from}의 금액 {item.amount:,}원 안에 드는 줄 하나 — "
+                                         f"목록 {(_paid(found) or 0):,}원으로 다름(확인)")
             why = (f"{item.used:%m-%d} 에 {item.amount:,}원" + (f"({item.amount_from}에서 읽음)" if item.amount_from else "")
                    + "인 결제 건이 없음")
-            return None, why + " — 그날: " + ", ".join(p.label() for p in day[:5])
+            return None, why + " — 그날: " + ", ".join(p.label() for p in day[:5]) + other_days()
     if len(cands) > 1 and item.card_last:
         narrowed = [p for p in cands if p.card_last == item.card_last]
         cands = narrowed or cands

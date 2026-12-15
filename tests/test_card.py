@@ -393,7 +393,9 @@ def test_pick_by_date_and_amount_then_narrow():
                     ("2026-09-15", "편의점", "3000", "3000", "****4321", "2"),
                     ("2026-09-16", "가나다식당", "45000", "45000", "****4321", "3"))
     assert card.pick(item(), rows)[0] == 0
-    assert card.pick(item(used=D(2026, 9, 17)), rows) == (None, "09-17 에 쓴 미청구 결제 건이 목록에 없음")
+    index, why = card.pick(item(used=D(2026, 9, 17)), rows)
+    # 앞뒤 날의 같은 금액 줄이 둘이라 짐작하지 않고, 어디를 볼지 알린다(2026-12-15)
+    assert index is None and why.startswith("09-17 에 쓴 미청구 결제 건이 목록에 없음") and "같은 금액은 다른 날에: 09-15" in why
     index, why = card.pick(item(amount=46000), rows)
     assert index is None and "그날" in why and "편의점" in why
     # 금액을 모르면 고르지 않는다 — 가맹점까지 맞으면 고른다

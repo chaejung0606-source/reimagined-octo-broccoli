@@ -182,7 +182,7 @@ def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str,
         "{\n"
         '  "receipts": [{"file": "영수증이 든 파일 이름", "amount": 45000, "date": "YYYY-MM-DD", "time": "HH:MM", '
         '"merchant": "가맹점 상호", "address": "가맹점 주소", "cardLast4": "카드번호 끝 4자리", "approvalNo": "승인번호", '
-        '"items": "주문 품목 요약(예: 아메리카노 4, 케이크 2)"}],\n'
+        '"items": "주문 품목 요약(예: 아메리카노 4, 케이크 2)", "currency": "KRW", "foreignAmount": ""}],\n'
         '  "meeting": {"file": "회의록 파일 이름", "date": "YYYY-MM-DD", "start": "HH:MM", "end": "HH:MM", "place": "회의장소", '
         '"agenda": "회의 안건(목적) 한 줄", "content": ["회의내용 1문단", "2문단"], "attendees": [{"org": "소속", "name": "이름", "no": "학번 또는 사번"}]},\n'
         '  "spent": {"file": "금액이 적힌 회의록 · 결과보고 파일 이름", "amount": 50000},\n'
@@ -192,6 +192,8 @@ def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str,
         "[규칙]\n"
         "- receipts 는 이 결제의 카드 영수증 · 카드매출전표 · 결제 화면만 담으세요. 같은 결제를 찍은 증빙이 여럿이면 하나로 담으세요. "
         "amount 는 실제로 결제된 합계 금액(원, 숫자만)입니다. 보이지 않는 값은 빈 문자열로 두세요. 영수증이 없으면 [] 입니다. "
+        "달러($ · USD) · 유로 같은 외화 영수증(해외 결제 · 구독 영수증)이면 amount 는 빈 문자열로 두고 currency 에 'USD' 처럼 통화를, "
+        "foreignAmount 에 그 금액(예: 550.00)을 적으세요 — 외화 금액을 원으로 적지 마세요(원화 영수증은 currency 'KRW'). "
         "공문 · 계획(안) · 구매의뢰서에 적힌 예정 금액은 영수증이 아닙니다. "
         "cardLast4 는 카드번호 맨 끝 4자리입니다 — 끝자리가 * 로 가려져 있으면 빈 문자열로 두세요(가운데 보이는 숫자를 적지 마세요).\n"
         "- meeting 은 회의록(회의 결과 보고 · 회의 기록)에 적힌 것만 옮기세요. 지어내지 마세요.\n"
@@ -223,9 +225,14 @@ def clean(data: dict) -> dict:
         if not isinstance(raw, dict):
             continue
         amount = parse_amount(raw.get("amount"))
-        receipt = {"file": _text(raw.get("file")), "amount": amount if amount and amount > 0 else None}
+        currency = _text(raw.get("currency")).upper()[:8]
+        foreign = currency not in ("", "KRW", "WON", "원", "₩")
+        receipt = {"file": _text(raw.get("file")), "amount": amount if amount and amount > 0 and not foreign else None}
         for key in ("date", "time", "merchant", "address", "approvalNo", "items"):
             receipt[key] = _text(raw.get(key))[:200]
+        if foreign:
+            # 외화 영수증 — 원화 금액은 카드 결제 건(ERP 미청구 카드내역)에서. 가맹점 · 날짜로 고른다(card.pick)
+            receipt["foreign"] = (currency + " " + _text(raw.get("foreignAmount") or raw.get("amount"))).strip()[:40]
         last = "".join(ch for ch in _text(raw.get("cardLast4")) if ch.isdigit())
         receipt["cardLast4"] = last[-4:] if len(last) >= 4 else ""
         out["receipts"].append(receipt)

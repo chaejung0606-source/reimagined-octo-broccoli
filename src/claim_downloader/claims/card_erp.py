@@ -751,12 +751,13 @@ def _is_selected(state: dict) -> bool:
     return bool(state.get("EXP_DT") and state.get("REQ_AMT") and (state.get("LNK_REQ_SEQ_NO") or state.get("BUY_WHERE")))
 
 
-def _selection_matches(item: card.CardItem, state: dict, by_approval: bool = False) -> tuple[bool, str]:
-    """고른 결제 건이 폴더와 맞는지. 승인번호로 고른 줄이면(by_approval) 금액이 달라도 그 줄이 맞다 — 금액은 확인할 것으로 남긴다."""
+def _selection_matches(item: card.CardItem, state: dict, by_approval: bool = False, any_day: bool = False) -> tuple[bool, str]:
+    """고른 결제 건이 폴더와 맞는지. 승인번호로 고른 줄이면(by_approval) 금액이 달라도 그 줄이 맞다 — 금액은 확인할 것으로 남긴다.
+    any_day 면 사용일이 달라도 된다(앞뒤 며칠 안의 같은 금액 줄로 고른 것 — card.pick)."""
     used = _day(state.get("EXP_DT", ""))
     amount = parse_amount(state.get("REQ_AMT"))
     bad = []
-    if item.used and used and used != item.used:
+    if item.used and used and used != item.used and not any_day:
         bad.append(f"사용일이 폴더({item.used:%m-%d})와 다름({used:%m-%d})")
     if item.amount is not None and amount is not None and amount != item.amount and not by_approval:
         bad.append(f"청구액이 폴더({item.amount:,}원)와 다름({amount:,}원)")
@@ -912,7 +913,8 @@ def _settle_choice(frame, item: card.CardItem, key, why: str, ask: Ask, wait, re
     """고른 결제 건을 정한다 — 앱이 고른 줄(key)이 폴더와 안 맞으면 한 번 묻고, 사람이 고른 줄은 그대로 믿고 그 결제 금액으로 넣는다."""
     if key is not None:
         loose = "다름(확인)" in why           # 승인번호 · 가맹점으로 고른 줄 — 금액이 달라도 그 줄이 맞다(확인할 것으로 남김)
-        ok, bad = _selection_matches(item, _selected(frame), loose)
+        any_day = loose and "사용일이 폴더(" in why   # 앞뒤 며칠 안의 같은 금액 줄 — 사용일이 달라도 그 줄
+        ok, bad = _selection_matches(item, _selected(frame), loose, any_day)
         if not ok:
             if not ask(f"{item.name}: 앱이 고른 줄이 폴더와 맞지 않습니다 — {bad}. 미청구 카드내역에서 맞는 줄의 라디오를 고른 뒤 [계속] — "
                        "고르신 줄의 결제 금액으로 넣습니다."):
@@ -946,6 +948,9 @@ def _settle_choice(frame, item: card.CardItem, key, why: str, ask: Ask, wait, re
     day_note = next((part for part in differ.split(" · ") if part.startswith("사용일")), "")
     if key is None and day_note:
         result.review.append(f"직접 고르신 결제 건의 {day_note} — 맞는 결제 건인지 확인하세요")
+    elif key is not None and "다름(확인)" in why:
+        # 앱이 짐작으로 고른 줄(가맹점 · 앞뒤 날의 같은 금액 · 결과보고 금액 안) — 왜 그 줄인지 신청 전 확인으로
+        result.review.append(f"앱이 짐작으로 고른 결제 건입니다({why.replace('(확인)', '')}) — 맞는 결제 건인지 확인하세요")
     result.lines.append(f"결제 건: {chosen.get('EXP_DT')} · {chosen.get('BUY_WHERE')} · {chosen.get('REQ_AMT')}원")
     return True, ""
 

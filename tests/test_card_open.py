@@ -112,3 +112,46 @@ def test_the_band_shows_why_and_continue_alone_lets_the_app_try_again(monkeypatc
     # 띠에 못 띄운 까닭 · '그냥 [계속]' 안내 — [계속] 하자 앱이 다시 띄워 넣기로 갔다
     assert len(asked) == 1 and "결의서 목록(과제정보 → 청구서)이 열려 있지 않아" in asked[0] and "그냥 [계속]" in asked[0]
     assert ran == [frame] and found["n"] == 2
+
+
+def _typed_screen(monkeypatch, s, frame, link, owners):
+    """새 카드청구 화면에 사람이 하던 줄(저장하지 않은 입력 · 붙은 증빙)이 남아 있어 앱이 [카드청구] 를 못 누른 때."""
+    monkeypatch.setattr(s, "card_members", lambda j, p="": [], raising=False)
+    monkeypatch.setattr(s, "_duplicate_check", lambda *a, **k: "", raising=False)
+    monkeypatch.setattr(navigate, "frame_project", lambda f: "202408470003")
+    monkeypatch.setattr(card_erp, "wait_for_card_form", lambda c, w, tries=12: (s.page, frame))
+    monkeypatch.setattr(card_erp, "_link", lambda f, element_id: link)
+    monkeypatch.setattr(card_erp, "sheet_owner", lambda f, sheet, summary: owners.pop(0) if owners else (True, "새 카드청구서"))
+    monkeypatch.setattr(s, "watch_screens", lambda *_a: None, raising=False)
+    s.should_stop = lambda: False
+
+
+def test_a_leftover_line_on_the_new_card_screen_is_asked_once_and_stop_stops(monkeypatch):
+    s, logs = _session(monkeypatch)
+    frame, asked, ran = object(), [], []
+    _typed_screen(monkeypatch, s, frame, "회의일자:20261120 회의장소:가나", [(True, "새 카드청구서")])
+    monkeypatch.setattr(s, "_fresh_card_sheet",
+                        lambda page, frm, project: (page, frm, "카드청구 화면에 저장하지 않은 입력(청구액 · 청구내역)이 있어 새 카드청구 화면을 띄우지 않았습니다"),
+                        raising=False)
+    monkeypatch.setattr(card_erp, "run", lambda page, frm, *a, **k: ran.append(frm) or card_erp.CardReport(dry_run=False))
+    report = s.fill_card(_sheet(), 0, dry_run=False, ask=lambda m: asked.append(m) or False, project_no="202408470003")
+    assert len(asked) == 1 and "[저장] 하지 않은 줄" in asked[0] and not ran
+    assert "[저장] 하지 않은 줄이 있어 멈춤" in report.blocked
+
+
+def test_after_the_person_saves_that_line_the_app_opens_a_fresh_card_screen(monkeypatch):
+    s, logs = _session(monkeypatch)
+    frame, fresh_frame, ran, calls = object(), object(), [], []
+    _typed_screen(monkeypatch, s, frame, "회의일자:20261120",
+                  [(True, "새 카드청구서"), (False, "카드청구 화면이 이미 저장된 다른 청구서입니다")])
+
+    def fresh(page, frm, project):
+        calls.append(frm)
+        if len(calls) == 1:
+            return page, frm, "카드청구 화면에 저장하지 않은 입력(청구액 · 청구내역)이 있어 새 카드청구 화면을 띄우지 않았습니다"
+        return page, fresh_frame, ""
+
+    monkeypatch.setattr(s, "_fresh_card_sheet", fresh, raising=False)
+    monkeypatch.setattr(card_erp, "run", lambda page, frm, *a, **k: ran.append(frm) or card_erp.CardReport(dry_run=False))
+    s.fill_card(_sheet(), 0, dry_run=False, ask=lambda m: True, project_no="202408470003")
+    assert len(calls) == 2 and ran == [fresh_frame]

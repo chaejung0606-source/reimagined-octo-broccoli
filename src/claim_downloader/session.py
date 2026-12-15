@@ -1369,6 +1369,21 @@ class ErpSession:
                 return report
             if auto:
                 page, frame, note = self._fresh_card_sheet(page, frame, project)
+                if frame is not None and "저장하지 않은 입력" in note and not self._warn_unsaved_line(frame, sheet, ask):
+                    report.blocked = "카드청구 화면에 [저장] 하지 않은 줄이 있어 멈춤 — 그 줄을 ERP 에서 [저장] 하거나 지운 뒤 다시 누르세요"
+                    self.log("카드청구 멈춤 — " + report.blocked)
+                    return report
+                if frame is not None and "저장하지 않은 입력" in note:
+                    # 사람이 그 줄을 [저장] 했으면 화면이 다시 열려 다른 청구서가 된다 — 이제 저장하지 않은 입력이 없으니 새 카드청구 화면을 앱이 띄운다
+                    found_page, found = card_erp.wait_for_card_form(context, self._wait, tries=4)
+                    if found is not None:
+                        page, frame = found_page, found
+                    try:
+                        mine = card_erp.sheet_owner(frame, sheet, summary)[0]
+                    except Exception:  # noqa: BLE001 — 화면이 다시 열리는 중이면 한 번 더 띄워 본다
+                        mine = False
+                    if not mine:
+                        page, frame, note = self._fresh_card_sheet(page, frame, project)
         if frame is None:
             # 앱이 못 띄웠거나(설정에서 끔 · 저장하지 않은 입력 · 로그인 화면) — 결의서 목록까지는 앱이 가고, [카드청구] 는 사람이.
             # 띠에 못 띄운 까닭을 적고, 사람이 띄우지 않고 [계속] 만 눌러도 앱이 한 번 더 띄워 본다(로그인한 뒤 · ERP 가 느렸을 때)
@@ -1431,6 +1446,20 @@ class ErpSession:
             except Exception as error:  # noqa: BLE001 — 기록을 못 남겨도 넣은 것은 그대로
                 self.log("카드청구 기록을 남기지 못했습니다: %s" % (str(error).splitlines()[0] if str(error) else type(error).__name__))
         return report
+
+    def _warn_unsaved_line(self, frame, sheet, ask) -> bool:
+        """새 카드청구 화면에 [저장] 하지 않은 줄(증빙까지 붙은)이 남아 있으면 한 번 알린다 — 사람이 그 화면에서 하던 줄일 수 있다
+        (2026-12-15 실제: 담당자가 회의록등록까지 저장해 둔 줄이 남은 화면에 앱이 다른 청구서를 넣기 시작했다). 앱이 이 청구서를 넣다 멈춘
+        자리면(결제 건이 '멈춤') 앱이 하던 줄이라 묻지 않는다. [계속] 이면 그 화면에 넣는다 — 앱이 결제 건을 고르면 그 입력은 바뀐다."""
+        from .claims import card_erp
+        if any(item.status == "stopped" for item in sheet.items):
+            return True
+        link = card_erp._link(frame, "REQ_DIV_LNK")
+        if not link:
+            return True
+        self.log("카드청구 화면에 [저장] 하지 않은 줄이 있음 — 증빙이 붙어 있음")
+        return ask(f"카드청구 화면에 아직 [저장] 하지 않은 줄이 있습니다(붙은 증빙: '{link[:40]}'). 그 줄을 마저 넣으려면 ERP 에서 [저장] 한 뒤, "
+            "버리려면 그대로 [계속] — 앱이 이 화면에 이 청구서의 결제 건을 넣습니다(남은 줄 입력은 바뀝니다).")
 
     def _open_own_card_sheet(self, frame, sheet, summary: str, project: str):
         """멈춘 이 카드청구서를 결의서내역에서 골라 [상세조회/변경] 으로 띄운다 — ((창, 프레임) 또는 None, 결의서내역에 없음).
