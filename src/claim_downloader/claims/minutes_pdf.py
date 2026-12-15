@@ -615,3 +615,146 @@ def shape(text: str, limit: int = 40) -> list[str]:
         line = re.sub(r"[A-Za-z]{2,}", lambda m: "a" * len(m.group(0)), line)
         out.append(re.sub(r"\d{7,}", lambda m: "#" * len(m.group(0)), line)[:140])
     return out
+
+
+# ── 실제로 쓴 금액 — 회의록 · 결과보고(담당자 2026-12-15) ─────────────────────────────────────────
+# "계획안 금액은 무시하고 회의록이나 결과보고에 있는 금액을 중심으로 찾아서 카드 내역을 선택해주세요" — 공문 · 계획(안)의 금액은 지원 한도라
+# 결제한 금액이 아니다(그날 결제는 그보다 적었다). 회의록 · 결과보고의 글에서 쓴 돈을 뜻하는 말(집행 · 사용 · 결제 · 회의비 · 식비 …) 바로 뒤의
+# 금액만 읽고, 예산 · 계획 · 1인당 · 한도 · 지원 같은 말 뒤의 금액은 읽지 않는다. 표 머리글이 '예산 | 집행액' 이면 집행액 열.
+# 실제 학생 회의록 · 결과보고의 글자 배치는 아직 못 봤다 — 애매하면 읽지 않는다(사람이 고른다).
+SPENT_WORDS = ("집행", "사용", "결제", "지출", "실적", "정산", "회의비", "식비", "식대", "다과", "간식", "음료", "경비", "금액", "영수")
+PLAN_WORDS = ("예산", "계획", "예정", "소요", "신청금", "신청액", "한도", "인당", "단가", "기준", "이내", "이하", "최대", "잔액", "잔여",
+              "남은", "지원", "배정", "편성", "사업비")
+TOTAL_WORDS = ("합계", "총액", "총계", "총")
+# 표 머리글의 열 — 계획 쪽 · 쓴 쪽(‘집행률’ 같은 비율 열은 뺀다)
+HEAD_PLAN = ("예산", "계획", "예정", "신청금", "신청액", "배정", "지원", "편성")
+HEAD_SPENT = ("집행", "사용", "결제", "지출", "실적", "정산", "실제")
+HEAD_OTHER = ("잔액", "잔여", "차액", "남은금액")
+SPENT_AMOUNT_RE = re.compile(r"(?<![\d,.\-])(?:금\s*)?(?:₩\s*)?(\d{1,3}(?:,\d{3})+|\d{4,8})(?![\d,]|\.\d)(\s*원)?"
+                             r"|(?<![\d.])(\d{1,4})\s*만\s*(?:(\d)\s*천\s*)?원")
+SPENT_CONTEXT = 24              # 금액 앞 몇 글자를 칸 이름으로 보나
+SPENT_MIN, SPENT_MAX = 1_000, 20_000_000
+TABLE_ROWS = 15                 # 머리글 아래 몇 줄을 표의 줄로 보나
+
+
+@dataclass
+class Spent:
+    amount: int | None = None
+    why: str = ""                  # 기록용 — 찾은 칸 이름(값 · 이름 없이) · 못 정한 까닭
+
+
+def _amounts(line: str) -> list[tuple[int, int, int]]:
+    """줄의 금액 (시작, 끝, 값) — 콤마 묶음 · '…원' · 'N만 N천원'. 날짜 · 학번 · 전화 · 비율은 아니다."""
+    out = []
+    for m in SPENT_AMOUNT_RE.finditer(line):
+        if m.group(3):
+            value = int(m.group(3)) * 10000 + int(m.group(4) or 0) * 1000
+        else:
+            digits = m.group(1)
+            if "," not in digits and not m.group(2):
+                continue                                   # 콤마도 '원' 도 없는 숫자(연도 · 시각 · 번호)
+            after = line[m.end():m.end() + 2].strip()[:1]
+            if not m.group(2) and after and after in "%명년월일시분개건회쪽":
+                continue
+            value = int(digits.replace(",", ""))
+        if SPENT_MIN <= value <= SPENT_MAX:
+            out.append((m.start(), m.end(), value))
+    return out
+
+
+def _has(words, text: str) -> str:
+    flat = _squash(text)
+    return next((w for w in words if w in flat), "")
+
+
+def _head_kinds(line: str) -> list[str]:
+    """표 머리글의 열 — 'plan' · 'spent' 차례. 계획 · 쓴 쪽이 다 있어야 표로 본다."""
+    found = []
+    for word, kind in [(w, "plan") for w in HEAD_PLAN] + [(w, "spent") for w in HEAD_SPENT] + [(w, "other") for w in HEAD_OTHER]:
+        for m in re.finditer(_word_re(word), line):
+            if re.match(r"\s*(?:률|율|비율|대비)", line[m.end():]):
+                continue
+            found.append((m.start(), m.end(), kind))
+    found.sort()
+    kinds: list[str] = []
+    last_end = -1
+    for start, end, kind in found:
+        # 한 열의 머리글이 두 낱말('실제 사용 금액')이면 한 열 — 같은 쪽 낱말이 띄어쓰기 · '금액' 만 사이에 두고 이어지면 합친다
+        if kinds and kinds[-1] == kind and not re.sub(r"\s|금액|액", "", line[last_end:start]):
+            last_end = end
+            continue
+        kinds.append(kind)
+        last_end = end
+    return kinds if "plan" in kinds and "spent" in kinds else []
+
+
+def _total(context: str) -> bool:
+    flat = _squash(context)
+    return any(w in flat for w in TOTAL_WORDS[:3]) or flat.startswith("총") or flat in ("계", "계:")
+
+
+def spent_amount(text: str) -> Spent:
+    """회의록 · 결과보고의 글에서 실제로 쓴 금액 하나 — 확실하지 않으면 Spent(None, 까닭)."""
+    lines = [line for line in normalize(text).splitlines() if line.strip()]
+    table_lines: set[int] = set()
+    rows: list[tuple[int, bool]] = []
+    for n, line in enumerate(lines):
+        if _amounts(line):
+            continue
+        kinds = _head_kinds(line)
+        if not kinds:
+            continue
+        spent_at = kinds.index("spent")
+        for k in range(n + 1, min(len(lines), n + 1 + TABLE_ROWS)):
+            if k in table_lines:
+                continue
+            got = _amounts(lines[k])
+            if not got:
+                continue
+            table_lines.add(k)
+            if len(got) == len(kinds):
+                rows.append((got[spent_at][2], _total(lines[k][:got[0][0]])))
+    if rows:
+        totals = sorted({v for v, t in rows if t})
+        if len(totals) == 1:
+            return Spent(totals[0], "표의 합계 줄 · 집행(사용) 열")
+        values = sorted({v for v, _t in rows})
+        if len(values) == 1:
+            return Spent(values[0], "표의 집행(사용) 열")
+        return Spent(None, f"표의 집행(사용) 열에 금액이 여럿({len(values)}개)이고 합계 줄이 없음")
+    cands: list[tuple[int, bool, str]] = []
+    for n, line in enumerate(lines):
+        if n in table_lines:
+            continue
+        prev_end = 0
+        for i, (start, end, value) in enumerate(_amounts(line)):
+            context = line[prev_end:start][-SPENT_CONTEXT:]
+            prev_end = end
+            if _has(PLAN_WORDS, context):
+                continue
+            word = _has(SPENT_WORDS, context)
+            if word:
+                cands.append((value, _total(context), word))
+                continue
+            nearby = " ".join(lines[max(0, n - 2):n]) + " " + line[:start]
+            if _total(context) and _has(SPENT_WORDS, nearby) and not _has(PLAN_WORDS, nearby):
+                cands.append((value, True, "합계"))
+                continue
+            if i == 0 and not re.sub(r"[\s:：|·\-()\[\]]", "", context) and n and not _amounts(lines[n - 1]):
+                label = lines[n - 1][-SPENT_CONTEXT:]           # 칸 이름이 윗줄에(표의 칸이 줄로 나뉨)
+                word = _has(SPENT_WORDS, label)
+                if word and not _has(PLAN_WORDS, label):
+                    cands.append((value, _total(label), word))
+    if not cands:
+        return Spent(None, "쓴 금액을 뜻하는 칸이 없음")
+    words = "·".join(dict.fromkeys(w for _v, _t, w in cands))
+    totals = sorted({v for v, t, _w in cands if t})
+    if len(totals) == 1:
+        return Spent(totals[0], f"합계({words})")
+    values = sorted({v for v, _t, _w in cands})
+    if len(values) == 1:
+        return Spent(values[0], words)
+    parts = sorted((v for v, t, _w in cands if not t), reverse=True)
+    if len(parts) >= 3 and parts[0] == sum(parts[1:]):
+        return Spent(parts[0], f"합계({words})")            # 식비 + 다과 = 합계(합계라는 말 없이)
+    return Spent(None, f"쓴 금액이 여럿({len(values)}개)")

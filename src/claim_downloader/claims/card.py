@@ -407,7 +407,8 @@ RECEIPT_PAGE_FILES = 8          # 쪽마다 볼 PDF 수(결제 건 폴더 하나
 # 그림이 든 쪽 — 로고 같은 작은 그림은 빼고 영수증 · 결제 화면 캡처 · 사진만(픽셀)
 PICTURE_MIN_SIDE = 150
 PICTURE_MIN_AREA = 120_000
-# 결제 금액이 아니라 계획 금액일 수 있는 출처 — 이 금액이면 영수증을 AI 로 한 번 더 본다(card_ai.needs)
+# 결제 금액이 아니라 계획 금액일 수 있는 출처 — 이 금액이면 영수증을 AI 로 한 번 더 본다(card_ai.needs). 공문 · 계획(안)의 금액은 아예
+# 금액으로 쓰지 않는다(plan_amount — 담당자 2026-12-15 "계획안 금액은 무시하고"). '공문' 은 그 전에 읽은 결과 · 고친 값을 알아보려고 남긴다
 PLAN_SOURCES = ("공문", "물품 표")
 
 
@@ -818,7 +819,11 @@ def pdf_minutes(pdfs: list[str], read_text=pdf_text) -> tuple[Minutes | None, li
             if no:
                 out.numbers[_squash(who)], out.number_from[_squash(who)] = no, name
         mark_sources(out, "pdf")
-        log.append(f"회의록 PDF 글자로 읽음: {name} — " + " · ".join(parsed.found) + "".join(f" · {n}" for n in parsed.notes))
+        # 회의록에 적힌 쓴 금액(회의비 · 사용 금액 …) — 공문의 계획 금액이 아니라 이것으로 결제 건을 고른다(담당자 2026-12-15)
+        spent = minutes_pdf.spent_amount(text)
+        out.amount = spent.amount
+        log.append(f"회의록 PDF 글자로 읽음: {name} — " + " · ".join(parsed.found) + "".join(f" · {n}" for n in parsed.notes)
+                   + (f" · 쓴 금액({spent.why})" if spent.amount else ""))
         return out, log
     return None, log
 
@@ -906,6 +911,33 @@ def event_minutes(files: list[str], skip=(), read_text=pdf_text) -> tuple[Minute
     if not used:
         return None, log, seen
     return out, log, used
+
+
+def report_spent(files: list[str], skip=(), read_text=pdf_text) -> tuple[int | None, str, list[str]]:
+    """결과보고(이름이나 제목에 '결과')에 적힌 실제로 쓴 금액 — (금액, 출처 글, 기록 줄 — 값 없이). 담당자 2026-12-15 "계획안 금액은 무시하고
+    회의록이나 결과보고에 있는 금액을 중심으로 찾아서 카드 내역을 선택". 계획(안) · 공문은 보지 않는다."""
+    log: list[str] = []
+    for path, text in event_docs(files, skip, read_text):
+        name = os.path.basename(path)
+        if "결과" not in re.sub(r"\s+", "", name) and "결과" not in re.sub(r"\s+", "", minutes_pdf.normalize(text)[:200]):
+            continue
+        if not text.strip():
+            continue
+        got = minutes_pdf.spent_amount(text)
+        if got.amount:
+            log.append(f"결과보고의 쓴 금액: {name} — {got.why}")
+            return got.amount, f"결과보고({name})", log
+        log.append(f"결과보고에서 쓴 금액을 못 읽음: {name} — {got.why}")
+    return None, "", log
+
+
+def _ai_spent(ai: dict | None) -> tuple[int | None, str]:
+    """AI 가 회의록 · 결과보고에서 읽은 쓴 금액(card_ai 4판 — 계획 · 예산이 아닌 것)과 출처 글."""
+    raw = (ai or {}).get("spent")
+    if not isinstance(raw, dict) or not isinstance(raw.get("amount"), int) or raw["amount"] <= 0:
+        return None, ""
+    name = os.path.basename(str(raw.get("file") or ""))
+    return raw["amount"], ("결과보고" if "결과" in name.replace(" ", "") else "회의록") + "(AI 로 읽음)"
 
 
 # ── (97) 학회참가 — 증빙 [등록] 의 학회 정보 · 참여자(참여인력만) ─────────────────────────────
@@ -1021,6 +1053,8 @@ def ai_found_text(ai: dict) -> str:
     meeting = ai.get("meeting")
     parts.append(f"회의록(참석자 {len(meeting.get('attendees') or [])}명" + (" · 내용 있음" if meeting.get("content") else "") + ")"
                  if meeting else "회의록 없음")
+    if isinstance(ai.get("spent"), dict) and ai["spent"].get("amount"):
+        parts.append("회의록 · 결과보고의 쓴 금액 있음")
     return " · ".join(parts)
 
 
@@ -1262,7 +1296,8 @@ class CardItem:
     used: dt.date | None = None    # 사용일
     title: str = ""                # 건명 — (90) 줄의 적요가 된다
     amount: int | None = None
-    amount_from: str = ""          # 폴더 이름 · 영수증 · 회의록 · 물품 표 · 공문
+    amount_from: str = ""          # 폴더 이름 · 영수증 · 회의록 · 결과보고 · 물품 표(공문의 계획 금액은 쓰지 않는다 — plan_amount)
+    plan_amount: int | None = None  # 공문 · 계획(안)에 적힌 금액 — 결제 건 고르기에 쓰지 않고 참고로만 보인다(담당자 2026-12-15)
     merchant: str = ""
     card_last: str = ""
     approval: str = ""
@@ -1313,14 +1348,13 @@ class CardItem:
         return f"{self.line_code}_{text}"
 
     def blocking(self) -> list[str]:
-        """넣기를 막을 것 — 비목 · 사용일 · 금액 중 하나라도 모르면 ERP 목록에서 결제 건을 고를 수 없다."""
+        """넣기를 막을 것 — 비목 · 사용일을 모르면 ERP 에 넣을 수 없다. 금액은 막지 않는다 — 모르면 넣을 때 사람이 미청구 카드내역에서 맞는 줄을
+        고르고 그 결제 금액으로 넣는다(card_erp._settle_choice). 공문(계획안) 금액을 쓰지 않게 한 뒤로(2026-12-15) 금액을 모르는 건이 늘었다."""
         out = []
         if not self.code:
             out.append("비목을 모름")
         if not self.used:
             out.append("사용일을 모름")
-        if self.amount is None:
-            out.append("금액을 모름")
         return out
 
 
@@ -1580,6 +1614,8 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
             minutes = from_pdf
         else:
             _fill_minutes(minutes, from_pdf, "pdf")   # 회의록 생성의 .hwpx 가 먼저 — 빈 칸만
+            if minutes.amount is None and from_pdf.amount:
+                minutes.amount = from_pdf.amount
         if from_pdf.path not in minutes_files:
             minutes_files.append(from_pdf.path)
     # 회의록 그림(이름에 '회의록' 이 든 사진 · 스캔)이 있으면 그것이 회의록 — AI 가 읽는다
@@ -1630,7 +1666,12 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
         item.code = notice.code
         item.notes.append(f"비목은 공문에서: {notice.category}")
 
-    # 금액 — 폴더 이름(사람이 적은 것) → 영수증 → 회의록 → 물품 표 → 공문(계획 금액일 수 있어 약함)
+    # 금액 — 폴더 이름(사람이 적은 것) → 영수증 → 회의록 → 결과보고 → (AI 가 읽은 회의록 · 결과보고) → 물품 표.
+    # 공문 · 계획(안)의 금액은 쓰지 않는다 — 지원 한도라 결제 금액이 아니다(담당자 2026-12-15 "계획안 금액은 무시하고 회의록이나 결과보고에 있는
+    # 금액을 중심으로 찾아서 카드 내역을 선택해주세요" — 소학회 회의비 공문의 180,000원으로 그날 결제 240,000원 · 122,000원 중 하나를 못 골랐다)
+    report, report_from, report_log = report_spent(item.files, skip=item.receipts, read_text=read_text)
+    item.read_log += report_log
+    ai_spent, ai_spent_from = _ai_spent(ai)
     receipt_amounts = sorted({r.amount for r in receipts if r.amount})
     from_ai = bool(receipts) and receipts is ai_receipts
     if len(receipt_amounts) > 1:
@@ -1638,24 +1679,26 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
     sources = [("폴더 이름", parsed.amount),
                ("영수증(AI 로 읽음)" if from_ai else f"영수증({item.receipt_pages[0]})" if item.receipt_pages else "영수증",
                 receipt_amounts[0] if len(receipt_amounts) == 1 else None),
-               ("회의록", minutes.amount if minutes else None), ("물품 표", item.goods.total if item.goods else None)]
+               ("회의록", minutes.amount if minutes else None), (report_from, report), (ai_spent_from, ai_spent),
+               ("물품 표", item.goods.total if item.goods else None)]
     known = [(where, value) for where, value in sources if value]
     if known:
         item.amount_from, item.amount = known[0]
-        if item.amount_from in ("폴더 이름", "회의록"):
+        if item.amount_from == "폴더 이름" or item.amount_from.startswith(("회의록", "결과보고")):
             # 사람이 적은 금액 · 회의록의 금액이 있으면 그림 영수증을 못 읽은 것은 알릴 일이 아니다 — 확인할 것이 그것에 묻혔다(2026-11-11).
             # 물품 표 합계는 구매 계획이라 결제 금액과 다를 수 있어 그대로 알린다
             item.notes = [n for n in item.notes if not n.startswith("글자를 못 읽는 영수증")]
         differ = {value for _w, value in known}
         if len(differ) > 1:
             item.notes.append("금액이 서로 다름: " + " · ".join(f"{w} {v:,}" for w, v in known))
-    elif notice is not None and notice.amount:
-        item.amount, item.amount_from = notice.amount, "공문"
-        item.notes.append("금액을 공문에서 읽음(계획 금액일 수 있음) — 영수증 금액과 같은지 확인" + _picture_hint(item, ai))
+    if notice is not None and notice.amount:
+        item.plan_amount = notice.amount        # 참고로만 — 결제 건 고르기에 쓰지 않는다
     if item.amount_from == "물품 표" and item.picture_pages:
         item.notes.append("금액을 물품 표 합계에서 읽음(구매 계획일 수 있음) — 영수증 금액과 같은지 확인" + _picture_hint(item, ai))
-    elif item.amount is None and item.picture_pages:
-        item.notes.append("영수증 금액을 글자로 못 읽음" + _picture_hint(item, ai))
+    elif item.amount is None:
+        item.notes.append("금액을 모름 — 영수증 · 회의록 · 결과보고에서 쓴 금액을 못 읽음"
+                          + (f"(공문의 계획 금액 {item.plan_amount:,}원은 쓰지 않음)" if item.plan_amount else "")
+                          + ". 넣을 때 미청구 카드내역에서 맞는 줄을 직접 고르시면 그 결제 금액으로 넣습니다" + _picture_hint(item, ai))
     if ai is not None and ai.get("stale") and (item.amount is None or item.amount_from in PLAN_SOURCES):
         item.ai_read = False                    # 그 전 판은 회의록 · 공문 PDF 의 뒤쪽 그림까지 보라고 하지 않았다 — 한 번 다시 읽는다(card_ai.lookup)
 
@@ -1961,7 +2004,8 @@ def pick(item: CardItem, payments: list[Payment], taken=(), guess: bool = True) 
     """결제 건 폴더 하나에 맞는 목록 줄 — 하나로 확실할 때만 그 index, 아니면 (None, 까닭).
     승인번호가 같은 줄 → 아니면 사용일이 같고 남은 금액(또는 사용금액)이 같은 줄 → 여럿이면 카드 뒷자리 · 가맹점으로 좁힌다.
     금액을 모르면 고르지 않는다(그날 결제가 하나뿐이어도 다른 카드 · 다른 건일 수 있다) — 가맹점까지 맞을 때만.
-    guess 면 그날 그 금액이 없을 때 짐작으로도 고른다(가맹점이 맞는 줄 하나 · 계획 금액 이하인 줄 하나 — 이유 끝에 '다름(확인)').
+    guess 면 그날 그 금액이 없을 때 짐작으로도 고른다(가맹점이 맞는 줄 하나 — 이유 끝에 '다름(확인)'). 공문 · 계획(안)의 금액으로는 고르지 않는다
+    (read_item 이 금액으로 쓰지 않는다 — 담당자 2026-12-15 "계획안 금액은 무시하고 회의록이나 결과보고에 있는 금액을 중심으로").
     assign 은 먼저 짐작 없이 고르고 남은 폴더만 짐작한다 — 금액이 맞는 다른 폴더의 줄을 짐작이 가로채지 않게."""
     pool = [p for p in payments if p.index not in taken and (p.balance is None or p.balance > 0)]
     mine = _approval_key(item.approval)
@@ -1993,19 +2037,8 @@ def pick(item: CardItem, payments: list[Payment], taken=(), guess: bool = True) 
                 return found.index, (f"사용일 · 가맹점이 맞는 줄 하나 — 금액은 폴더 {item.amount:,}원"
                                      + (f"({item.amount_from})" if item.amount_from else "")
                                      + f" · 목록 {(_paid(found) or 0):,}원으로 다름(확인)")
-            # 금액을 공문 · 물품 표(계획)에서만 읽었으면 결제한 금액이 아니다 — 계획 금액은 지원 한도라 결제는 보통 그 이하다. 그날 그 이하인
-            # 결제 건이 하나면 그 줄(2026-12-15 실제: 소학회 회의비 공문의 180,000원만 읽었는데 그날 결제는 240,000원 · 122,000원 둘 — 영수증은
-            # 회의록 PDF 2쪽의 그림이라 글자로 못 읽었고 122,000원이었다. 둘 다 금액이 달라 사람에게 물었다, 담당자 "왜 못고르죠?")
-            planned = item.amount_from in PLAN_SOURCES
-            fit = [p for p in loose if _paid(p) and _paid(p) <= item.amount] if planned else []
-            if guess and len(fit) == 1:
-                found = fit[0]
-                return found.index, (f"영수증 금액을 못 읽어 {item.amount_from}의 계획 금액 {item.amount:,}원 이하인 그날 결제 건 하나"
-                                     f"({found.shop or '?'}) — 목록 {_paid(found):,}원으로 다름(확인)")
             why = (f"{item.used:%m-%d} 에 {item.amount:,}원" + (f"({item.amount_from}에서 읽음)" if item.amount_from else "")
                    + "인 결제 건이 없음")
-            if planned and guess:
-                why += (f" · 계획 금액 이하인 결제 건이 {len(fit)}개" if fit else " · 그날 결제가 모두 계획 금액보다 큼")
             return None, why + " — 그날: " + ", ".join(p.label() for p in day[:5])
     if len(cands) > 1 and item.card_last:
         narrowed = [p for p in cands if p.card_last == item.card_last]
@@ -2032,7 +2065,7 @@ def pick(item: CardItem, payments: list[Payment], taken=(), guess: bool = True) 
 def assign(items: list[CardItem], payments: list[Payment]) -> list[tuple[int | None, str]]:
     """청구서의 결제 건들을 목록 줄에 짝짓는다. 두 폴더가 같은 줄을 고르면 둘 다 사람에게.
     한 번 짝지은 뒤 남은 폴더는 이미 짝지은 줄을 빼고 다시 본다(같은 날 같은 금액 둘 중 하나가 승인번호로 정해진 경우).
-    짐작(가맹점 · 계획 금액 — pick 의 guess)은 금액 · 승인번호로 맞는 줄이 다 정해진 뒤에만 한다 — 짐작이 금액이 맞는 다른 폴더의 줄을
+    짐작(가맹점 — pick 의 guess)은 금액 · 승인번호로 맞는 줄이 다 정해진 뒤에만 한다 — 짐작이 금액이 맞는 다른 폴더의 줄을
     가로채면 두 폴더가 같은 줄을 가리켜 둘 다 사람에게 갔다. 짐작끼리는 같은 남은 줄을 두고 한꺼번에 골라 둘이 같은 줄이면 둘 다 사람에게."""
     result = [pick(item, payments, guess=False) for item in items]
     for guess in (False, True):
@@ -2054,7 +2087,7 @@ def assign(items: list[CardItem], payments: list[Payment]) -> list[tuple[int | N
                     result[i] = again
                     changed = True
                 elif guess:
-                    result[i] = again           # 짐작까지 해 본 까닭(계획 금액 이하인 결제 건이 몇 개인지)
+                    result[i] = again           # 짐작까지 해 본 까닭
             if not changed:
                 break
     return result

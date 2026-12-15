@@ -45,7 +45,9 @@ MEETING_KEYS = ("start", "end", "place", "agenda", "content", "attendees")
 # 결과는 한 번 다시 읽는다(lookup) — 회의 내용이 있는 결과는 그대로 쓴다(다시 읽는 동안 칸이 비어 보이지 않게, 2026-11-12)
 # 3: PDF 는 모든 쪽 — 영수증이 회의록 · 공문 · 결과보고 PDF 의 뒤쪽에 그림으로 붙어 있기도 하다(2026-12-14). 그 전 판이 영수증 금액을 못 읽은 결과는
 # 금액이 계획(공문 · 물품 표)뿐인 결제 건만 한 번 다시 읽는다(stale — card.read_item 이 정한다)
-PROMPT_V = 3
+# 4: 회의록 · 결과보고에 적힌 실제로 쓴 금액(spent — 예산 · 계획 · 지원 한도가 아닌 것)도 받는다(담당자 2026-12-15 "계획안 금액은 무시하고
+# 회의록이나 결과보고에 있는 금액을 중심으로"). 그 전 판이 영수증 금액을 못 읽은 결과는 금액을 아직 모르는 결제 건만 한 번 다시 읽는다
+PROMPT_V = 4
 
 
 def cache_path():
@@ -90,9 +92,9 @@ def lookup(folder: str, files: list[str]) -> dict | None:
     if isinstance(data, dict) and data.get("meeting") is None and int(entry.get("pv") or 1) < 2 \
             and card_mod.parse_item_name(os.path.basename(os.path.normpath(folder))).req_div == "17":
         return None                             # 회의비인데 행사 문서로 회의 내용을 채우기 전의 판 — 다시 읽는다(needs). 다른 청구구분은 그대로
-    if isinstance(data, dict) and int(entry.get("pv") or 1) < 3 \
+    if isinstance(data, dict) and int(entry.get("pv") or 1) < PROMPT_V \
             and not any(isinstance(r, dict) and r.get("amount") for r in data.get("receipts") or []):
-        data = dict(data, stale=True)           # 영수증 금액을 못 읽은 옛 판 — 그대로 보이되 금액이 계획뿐이면 다시 읽는다(card.read_item)
+        data = dict(data, stale=True)           # 영수증 금액을 못 읽은 옛 판 — 그대로 보이되 금액을 모르면 다시 읽는다(card.read_item)
     # 학번 칸(no)이 없던 판(2026-11-11 전)의 결과도 그대로 쓴다 — 한때 다시 읽게 했더니 다시 읽는 동안 회의 시각 · 장소 · 참석자가 모두 비어 보였다
     # (담당자 2026-11-12 "아직 못읽는 것 같습니다"). 학번은 회의록 PDF 글자 · 서명부 · 신청 엑셀에서 앱이 읽는다(card.pdf_minutes · attendee_numbers)
     return data if isinstance(data, dict) else None
@@ -134,7 +136,7 @@ def needs(item: card_mod.CardItem) -> list[str]:
     if item.status == "saved" or not media_files(item.files):
         return []
     out = []
-    # 금액을 공문 · 물품 표(계획 금액)에서만 읽었으면 결제한 금액이 아닐 수 있다 — 영수증을 AI 로 본다. 처음(2026-11-16)에는 이름이 영수증인
+    # 금액을 모르거나 물품 표(계획일 수 있는 금액)에서만 읽었으면 영수증 · 회의록 · 결과보고를 AI 로 본다(공문 · 계획(안)의 금액은 쓰지 않는다 — 2026-12-15). 처음(2026-11-16)에는 이름이 영수증인
     # 그림이 있을 때만 맡겼는데, 학생이 낸 회의록 PDF 2쪽에 그림으로 붙은 영수증은 영수증 파일이 아니라 맡기지 않아 공문의 계획 금액 180,000원으로
     # 넣으려 했다(2026-12-14 담당자 "이걸 못읽어?" · "너무 대충하는거같아")
     planned = item.amount_from in card_mod.PLAN_SOURCES
@@ -183,6 +185,7 @@ def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str,
         '"items": "주문 품목 요약(예: 아메리카노 4, 케이크 2)"}],\n'
         '  "meeting": {"file": "회의록 파일 이름", "date": "YYYY-MM-DD", "start": "HH:MM", "end": "HH:MM", "place": "회의장소", '
         '"agenda": "회의 안건(목적) 한 줄", "content": ["회의내용 1문단", "2문단"], "attendees": [{"org": "소속", "name": "이름", "no": "학번 또는 사번"}]},\n'
+        '  "spent": {"file": "금액이 적힌 회의록 · 결과보고 파일 이름", "amount": 50000},\n'
         '  "snack": true,\n'
         '  "notes": "확인이 필요한 점(없으면 빈 문자열)"\n'
         "}\n"
@@ -201,6 +204,9 @@ def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str,
         "  attendees 는 회의록 · 서명부에서 이름을 확인할 수 있는 사람만, 소속은 적힌 그대로(없으면 빈 문자열) 담으세요. "
         "no 는 그 사람의 학번 · 사번(숫자만)입니다 — 이름 옆이 아니어도 같은 줄(표의 다른 열 · 비고 · 서명부)에 적혀 있으면 읽고, "
         "적혀 있지 않거나 누구 것인지 분명하지 않으면 빈 문자열입니다 — 지어내지 마세요.\n"
+        "- spent 는 회의록 · 결과보고(행사 결과)에 적힌, 이 회의 · 행사에 실제로 쓴(집행 · 사용 · 결제한) 회의비 금액(원, 숫자만)입니다. "
+        "예산 · 계획(안) · 지원 금액 · 지원 한도 · 1인당 금액 · 공문에 적힌 금액은 쓴 금액이 아니니 넣지 마세요. "
+        "금액이 여럿이면 합계, 적혀 있지 않으면 null 입니다 — 지어내지 마세요.\n"
         "- snack 은 이 결제가 식사가 아니라 다과(커피 · 음료 · 빵 · 과자)면 true, 식사면 false, 모르면 null 입니다.\n"
         "위 JSON 파일 하나만 저장하고 폴더 안의 파일은 고치거나 지우지 마세요. 반드시 한국어로 작성하세요.\n"
     )
@@ -236,6 +242,11 @@ def clean(data: dict) -> dict:
                                        "no": idnums.clean(person.get("no"))})
         if any(m[key] for key in ("date", "start", "place", "agenda", "content", "attendees")):
             out["meeting"] = m
+    spent = data.get("spent")
+    if isinstance(spent, dict):
+        amount = parse_amount(spent.get("amount"))
+        if amount and amount > 0:
+            out["spent"] = {"file": _text(spent.get("file"))[:200], "amount": amount}
     snack = data.get("snack")
     out["snack"] = snack if isinstance(snack, bool) else None
     return out

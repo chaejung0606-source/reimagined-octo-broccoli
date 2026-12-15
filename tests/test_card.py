@@ -338,7 +338,8 @@ def test_amount_conflicts_and_missing_values_are_reported(tmp_path):
     assert any("금액이 서로 다름" in n and "영수증 45,000" in n for n in first.notes)
     assert any("사용일이 다름" in n for n in first.notes)
     problems = job.problems()
-    assert any("사업단 0916 뭔가" in p and "비목을 모름" in p and "금액을 모름" in p for p in problems)
+    # 금액을 모르는 것은 넣기를 막지 않는다 — 넣을 때 사람이 미청구 카드내역에서 고르고 그 결제 금액으로(2026-12-15)
+    assert any("사업단 0916 뭔가" in p and "비목을 모름" in p and "금액을 모름" not in p for p in problems)
 
 
 def test_unknown_period_is_a_problem_but_items_still_show(tmp_path):

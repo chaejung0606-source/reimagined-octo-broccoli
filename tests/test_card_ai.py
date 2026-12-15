@@ -174,7 +174,7 @@ def test_reading_failed_and_in_progress_are_shown_not_repeated(tmp_path):
     failed = card.load_job(str(claim), read_text=lambda p: "", ai_lookup=lambda f, files: {"failed": "Claude 로그인이 풀림"})
     item = failed.items[0]
     assert item.ai_read and card_ai.pending(failed) == []
-    assert any(n == "AI 로 읽지 못함: Claude 로그인이 풀림" for n in item.notes) and "금액을 모름" in item.blocking()
+    assert any(n == "AI 로 읽지 못함: Claude 로그인이 풀림" for n in item.notes) and item.amount is None and item.blocking() == []
     assert any("AI 로도" not in n and "글자를 못 읽는 영수증" in n for n in item.notes)
     reading = card.load_job(str(claim), read_text=lambda p: "", ai_lookup=lambda f, files: {"reading": True})
     assert card.AI_READING_NOTE in reading.items[0].notes and card_ai.pending(reading) == []

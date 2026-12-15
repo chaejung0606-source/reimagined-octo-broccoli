@@ -92,11 +92,13 @@ def test_a_picture_only_receipt_page_sends_the_item_to_ai_and_says_where_to_look
     monkeypatch.setattr(card, "pdf_pictures", lambda p: [2] if os.path.basename(p) == MINUTES else [])
     job = card.load_job(str(claim), read_text=reader(""))
     item = job.items[0]
-    assert (item.amount, item.amount_from) == (180000, "공문")
+    # 공문(계획안)의 금액은 금액으로 쓰지 않는다 — 참고로만(담당자 2026-12-15 "계획안 금액은 무시하고")
+    assert (item.amount, item.amount_from, item.plan_amount) == (None, "", 180000)
     assert item.picture_pages == [f"{MINUTES} 2쪽"]
-    note = next(n for n in item.notes if "공문에서 읽음" in n)
+    note = next(n for n in item.notes if n.startswith("금액을 모름"))
+    assert "공문의 계획 금액 180,000원은 쓰지 않음" in note
     assert f"영수증일 수 있는 그림: {MINUTES} 2쪽" in note and "AI 로 읽습니다" in note
-    # 계획 금액뿐이면 이름이 영수증인 파일이 없어도 AI 가 읽는다(전에는 '글자를 못 읽는 영수증' 알림이 있을 때만)
+    # 금액을 모르면 이름이 영수증인 파일이 없어도 AI 가 읽는다(전에는 '글자를 못 읽는 영수증' 알림이 있을 때만)
     assert card_ai.needs(item) == ["금액"] and card_ai.pending(job) == [item]
 
 
@@ -112,11 +114,11 @@ def test_the_ai_receipt_amount_replaces_the_planned_amount(tmp_path, monkeypatch
     # AI 도 못 읽었으면 사람에게 그 쪽을 보고 고치라고
     empty = {"receipts": [], "meeting": None, "snack": None, "notes": ""}
     again = card.load_job(str(claim), read_text=reader(""), ai_lookup=lambda f, files: empty).items[0]
-    note = next(n for n in again.notes if "공문에서 읽음" in n)
+    note = next(n for n in again.notes if n.startswith("금액을 모름"))
     assert "AI 도 그 그림에서 금액을 못 읽음" in note and "[이 결제 건 고치기]" in note
     assert card_ai.needs(again) == ["금액"] and again.ai_read            # 이미 읽었으니 다시 맡기지는 않는다(pending)
     failed = card.load_job(str(claim), read_text=reader(""), ai_lookup=lambda f, files: {"failed": "로그인 풀림"}).items[0]
-    assert "AI 로 읽지 못함, 그 쪽의 영수증을 보고" in next(n for n in failed.notes if "공문에서 읽음" in n)
+    assert "AI 로 읽지 못함, 그 쪽의 영수증을 보고" in next(n for n in failed.notes if n.startswith("금액을 모름"))
 
 
 def test_an_older_ai_reading_without_a_receipt_is_read_once_more_only_when_the_amount_is_planned(tmp_path, monkeypatch):

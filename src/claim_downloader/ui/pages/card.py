@@ -49,7 +49,8 @@ def item_detail(item: card.CardItem, base: str = "", plan: card_erp.ItemResult |
     """한 결제 건의 자세한 내용 — 패널 아래 칸 · 미리 보기 창의 '자세히' 칸. plan 이 있으면 ERP 에 넣을 값(card_erp.plan_item)도."""
     lines = [f"{item.name}" + (" — ERP 에 임시저장함" if item.status == "saved" else ""),
              f"사용일 {item.used:%Y-%m-%d}" if item.used else "사용일 모름",
-             f"금액 {_money(item.amount) or '모름'}원" + (f" (출처: {item.amount_from})" if item.amount_from else ""),
+             f"금액 {_money(item.amount) or '모름'}원" + (f" (출처: {item.amount_from})" if item.amount_from else "")
+             + (f" · 공문 계획 {item.plan_amount:,}원은 쓰지 않음" if item.plan_amount else ""),
              f"청구구분 {item.req_div_name} — {item.req_div_from}"]
     if plan is not None:
         lines.append("ERP 에 넣을 것:" if plan.status == "planned" else "ERP 에 넣은 것:" if plan.lines else "")
@@ -130,6 +131,8 @@ def item_html(item: card.CardItem, base: str = "", plan: card_erp.ItemResult | N
         out.append(f'<p style="color:{c["text_muted"]};">[미리 보기] 를 누르면 ERP 에 넣을 값(회의록등록 창 · 참석자 · 첨부)이 칸마다 보입니다.</p>')
 
     facts = [f"금액: {_money(item.amount) or '모름'}원" + (f" — {item.amount_from}" if item.amount_from else "")]
+    if item.plan_amount:
+        facts.append(f"공문(계획) 금액: {item.plan_amount:,}원 — 결제 건 고르기에는 쓰지 않음(영수증 · 회의록 · 결과보고의 금액으로 고름)")
     found = [f"가맹점 {item.merchant}" if item.merchant else "", f"카드 …{item.card_last}" if item.card_last else "",
              f"승인번호 {item.approval}" if item.approval else ""]
     if any(found):

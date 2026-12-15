@@ -453,8 +453,11 @@ def plan_item(item: card.CardItem, index: int, members: list[part_mod.Member] | 
     result = ItemResult(index=index, name=item.name, status="planned")
     lines = result.lines
     entries = result.entries
-    pick_check = " · ".join(item.blocking())
-    entries.append(Entry("결제 건", f"{item.used:%Y-%m-%d} · {item.amount:,}원" if item.used and item.amount is not None else "?",
+    pick_check = " · ".join(item.blocking() + (["금액을 모름 — 넣을 때 미청구 카드내역에서 맞는 줄을 직접 고르시면 그 결제 금액으로 넣음"
+                                                  + (f"(공문의 계획 금액 {item.plan_amount:,}원은 쓰지 않음)" if item.plan_amount else "")]
+                                                 if item.amount is None else []))
+    entries.append(Entry("결제 건", (f"{item.used:%Y-%m-%d} · " if item.used else "") + (f"{item.amount:,}원" if item.amount is not None else "금액 모름")
+                         if item.used or item.amount is not None else "?",
                          "미청구 카드내역에서 사용일 · 금액이 같은 줄을 고름" + (f" — 금액은 {item.amount_from}" if item.amount_from else ""),
                          pick_check))
     entries.append(Entry("비목", CATEGORY_CODES.get(item.code, "?"), f"청구서 폴더 이름 '{item.code}_'" if item.code else "",
@@ -934,6 +937,12 @@ def _settle_choice(frame, item: card.CardItem, key, why: str, ask: Ask, wait, re
                              + f"과 다릅니다 — 결제 금액 {paid:,}원으로 넣었습니다. 일부만 청구할 것이면 작성 화면의 청구액을 고치세요")
         log(f"결제 금액 {paid:,}원으로 넣습니다 — 폴더에서 읽은 금액 {item.amount:,}원과 다름")
         item.amount, item.amount_from = paid, "ERP 결제 건"
+    elif paid is not None and item.amount is None:
+        # 폴더에서 금액을 못 읽은 건 — 고른 결제 건의 금액으로(다과비 · 1인 한도 셈도 이 값으로). 공문의 계획 금액은 쓰지 않는다(2026-12-15)
+        result.review.append(f"영수증 · 회의록 · 결과보고에서 금액을 못 읽어 {'직접 고르신' if key is None else '고른'} 결제 건의 금액 {paid:,}원으로 "
+                             "넣었습니다 — 맞는 결제 건인지 확인하세요")
+        log(f"결제 금액 {paid:,}원으로 넣습니다 — 폴더에서 금액을 못 읽음")
+        item.amount, item.amount_from = paid, "ERP 결제 건"
     day_note = next((part for part in differ.split(" · ") if part.startswith("사용일")), "")
     if key is None and day_note:
         result.review.append(f"직접 고르신 결제 건의 {day_note} — 맞는 결제 건인지 확인하세요")
@@ -947,11 +956,14 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
                                           f"{item.amount:,}" if item.amount is not None else "?", item.req_div_name))
     if item.blocking():
         return False, "폴더에서 " + " · ".join(item.blocking()) + " — 폴더 이름이나 파일을 고친 뒤 [다시 읽기]"
-    if item.amount_from in card.PLAN_SOURCES:
-        # 결제 금액을 영수증에서 못 읽은 까닭을 기록으로 보게 — AI 가 읽었는지 · 무엇을 찾았는지(값 없이)
-        log("금액은 %s의 계획 금액 — AI 읽기: %s%s" % (
-            item.amount_from, item.ai_found or ("읽었지만 결과 없음" if item.ai_read else "읽지 않음"),
-            " · 영수증일 수 있는 그림 %d곳" % len(item.picture_pages) if item.picture_pages else " · 그림이 든 쪽 못 찾음"))
+    if item.amount is None or item.amount_from in card.PLAN_SOURCES:
+        # 결제 금액을 영수증 · 회의록 · 결과보고에서 못 읽은 까닭을 기록으로 보게 — AI 가 읽었는지 · 무엇을 찾았는지(값 없이).
+        # 공문 · 계획(안)의 금액은 쓰지 않는다(담당자 2026-12-15) — 있으면 있다고만
+        log("%s — AI 읽기: %s%s%s" % (
+            "금액을 모름" if item.amount is None else f"금액은 {item.amount_from}의 합계",
+            item.ai_found or ("읽었지만 결과 없음" if item.ai_read else "읽지 않음"),
+            " · 영수증일 수 있는 그림 %d곳" % len(item.picture_pages) if item.picture_pages else " · 그림이 든 쪽 못 찾음",
+            " · 공문 계획 금액은 쓰지 않음" if item.plan_amount else ""))
 
     # 1. 결제 건 — 맞는 줄이 하나면 앱이, 아니면 사람이 라디오를 누른다
     key, why = planned
@@ -966,7 +978,7 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
     taken = {p.index for p in payments if card._approval_key(p.approval) and card._approval_key(p.approval) in others}
     again, again_why = card.pick(item, payments, taken, guess=False)
     if again is None:
-        # 짐작(가맹점 · 계획 금액)은 같은 청구서의 다른 결제 건이 금액으로 맞는 줄을 뺀 뒤에 — assign 과 같게(2026-12-15)
+        # 짐작(가맹점)은 같은 청구서의 다른 결제 건이 금액으로 맞는 줄을 뺀 뒤에 — assign 과 같게(2026-12-15)
         for other in sheet.items:
             if other is not item and other.status != "saved":
                 found, _w = card.pick(other, payments, taken, guess=False)
