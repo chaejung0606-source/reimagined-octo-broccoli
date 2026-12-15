@@ -338,6 +338,38 @@ def test_card_presses_only_inquiry_payment_category_evidence_and_saves():
             assert word not in line, line
 
 
+def test_conference_presses_only_the_measured_steps_and_never_registers_or_deletes():
+    """(97) 학회참가 증빙(claims/conference.py, 실측 2026-12-15 · 담당자 2026-12-14 의 등록 방법) — 누르는 것은 증빙 [등록] · 행사명 돋보기 ·
+    학술행사조회 [검색] · 고른 줄의 체크(attendees._check) · [확인] · [등록](등록 칸을 펼치기만) · 참여자 [행 추가] · 사람 찾기 창 [확인] · '국외' ·
+    학술행사참가 [저장] 뿐. 부실학회여부확인완료 체크와 등록 칸의 [저장] 은 사람이(담당자가 학회를 확인했다는 표시). [수정] · [삭제] · [초기화] · 행 삭제 ·
+    첨부는 없다. 값을 넣는 칸은 개최기간 · 검색 칸 · 등록 칸 넷 · 참여기간뿐."""
+    from claim_downloader.claims import conference
+    text = (SRC / "claims" / "conference.py").read_text(encoding="utf-8")
+    assert ".click(" not in text                                              # 체크는 attendees._check(그쪽 안전 테스트) — 여기서는 id 로만
+    assert conference.ALLOWED_IDS == {"btn_addEvid", "btnConfSearch", "btn_search", "btn_reg", "btn_cfrm", "btnRowAdd", "btnItem", "DAF_CD2", "btn_save"}
+    assert "assert element_id in ALLOWED_IDS" in text and re.findall(r"evaluate\(CLICK_ID_JS, ([A-Za-z_]+)\)", text) == ["element_id"]
+    clicks = re.findall(r"_click\((\w+), ([A-Z_]+)\)", text)
+    assert set(clicks) == {("popup", "SEARCH_ID"), ("popup", "REGISTER_ID"), ("popup", "CONFIRM_ID"), ("popup", "PART_CONFIRM_ID"),
+                           ("entry", "FOREIGN_ID"), ("entry", "SAVE_ID")}, clicks              # 등록 칸의 [저장](popup 의 btn_save)은 없다
+    assert re.findall(r"open_popup\((\w+), (\w+), ([A-Z_]+),", text) == [("entry", "entry", "CONF_SEARCH_ID"), ("entry", "entry", "PART_ADD_ID"),
+                                                                        ("page", "frame", "EVIDENCE_ID")]
+    assert re.findall(r"evaluate\(CLICK_TEXT_JS, ([A-Z_]+)\)", text) == ["CONFIRM_TEXT"] and conference.CONFIRM_TEXT == "확인"
+    for line in [ln for ln in text.splitlines() if "evaluate(" in ln or "_click(" in ln or "_set(" in ln]:
+        for word in conference.FORBIDDEN_IDS + ("btn_mod", "btn_del", "INSF_SCTY"):
+            assert word not in line, line
+    sets = set(re.findall(r'_set\((?:popup|entry), "(?:text|select)", "([A-Z_]+)"', text))
+    assert sets == {"SEARCH_NM", "START_DATE", "END_DATE", "CONF_ENT_ST_DT", "CONF_ENT_ED_DT", "CONF_ENT_ST_HOUR", "CONF_ENT_ST_MIN",
+                    "CONF_ENT_ED_HOUR", "CONF_ENT_ED_MIN"}, sets
+    values, _missing, _review = conference.register_values(conference.card.Conference(name="가", org="나", place="다",
+                                                                                      start=__import__("datetime").date(2026, 1, 1)))
+    assert set(values) <= set(conference.REGISTER_FIELDS) and "_set(popup, \"text\", k, v)" in text
+    body = text.split("def _choose(", 1)[1].split("\ndef ", 1)[0]
+    assert body.index("index, note = match_events(") < body.index("_pick_and_confirm(")       # 줄은 하나로 정한 뒤에만
+    pick = text.split("def _pick_and_confirm(", 1)[1].split("\ndef ", 1)[0]
+    assert pick.index("attendees._check(") < pick.index("_click(popup, CONFIRM_ID)")
+    assert "playwright" not in text.lower()
+
+
 def test_attendees_press_only_row_add_search_row_check_and_confirm():
     """회의록등록 창의 참석자(claims/attendees.py, 실측 2026-11-11 · 담당자 허락 2026-10-20 의 카드청구 창들) — 누르는 것은 참여인력 · 내부참석자 [행 추가]
     (그 창을 여는 것) · 두 사람 찾기 창의 [검색] · 하나로 정한 줄의 체크 · 인적정보조회의 ⬇ · [확인](참여인력선택 #btnItem · 인적정보조회 글자 '확인') 뿐.

@@ -967,6 +967,10 @@ CONFERENCE_TAIL_RE = re.compile(r"\s*(?:학회\s*)?(?:등록비|참가비|참가
 SHORT_DAY_RE = re.compile(r"(?<![\d.])(\d{1,2})\s*[.월/]\s*(\d{1,2})\s*[.일]?(?![\d])")
 CONFERENCE_TEXT_CHARS = 40000
 CONFERENCE_LABEL_RE = re.compile(r"(?:^|\n)[^\n]{0,6}?(?:학\s*술\s*대\s*회\s*명|학\s*회\s*명|대\s*회\s*명|행\s*사\s*명)\s*[:：]?\s*([^\n]{2,100})")
+# 주관단체 — 학회 등록 창의 '주관단체명*'(실측 2026-12-15 rcomm_0145_02). 공문 · 참가확인서 · 안내문의 '주관 · 주최' 칸
+ORGANIZER_LABEL_RE = re.compile(r"(?:^|\n)[^\n]{0,6}?(?:주\s*관\s*(?:단\s*체|기\s*관)?|주\s*최\s*(?:\s*[·/,및]\s*주\s*관)?(?:\s*기\s*관)?)(?![가-힣])"
+                                r"\s*[:：)]?\s*([^\n]{2,60})")
+SOCIETY_RE = re.compile(r"학회|협회|학술원|연구회|society|association|institute|ieee|acm|kiise|kips", re.I)
 
 
 @dataclass
@@ -978,6 +982,8 @@ class Conference:
     period_from: str = ""
     place: str = ""
     place_from: str = ""
+    org: str = ""                  # 주관단체 — 학회를 새로 등록할 때 '주관단체명*'
+    org_from: str = ""
     docs: list[str] = field(default_factory=list)
     text: str = ""                 # 참여인력 이름을 찾을 글 — 파일 이름 + 문서 글(공문 · 참가확인서 · 영수증). 화면에 보이지 않는다
 
@@ -1031,6 +1037,18 @@ def conference_name(title: str) -> str:
     return name
 
 
+def organizer(text: str) -> str:
+    """글의 '주관 : 한국정보처리학회' · '주최/주관: …' 칸 — 여럿이면 첫째(쉼표 · 가운뎃점 앞). 날짜 · 금액 같은 값이면 ''."""
+    found = ORGANIZER_LABEL_RE.search(minutes_pdf.normalize(text or ""))
+    if not found:
+        return ""
+    value = re.sub(r"^(?:\(\s*[사재주]\s*\)|사단법인|재단법인)\s*", "", found.group(1).strip())
+    value = re.split(r"\s*(?:[,·/]|\s및\s|\s{2,})\s*", value)[0].strip(" :-()[]")
+    if len(_squash(value)) < 2 or re.search(r"\d{4}|\d원|일시|장소|기간", value):
+        return ""
+    return value[:60]
+
+
 def read_conference(item: "CardItem", read_text=pdf_text) -> Conference:
     """(97) 학회참가 결제 건 — 학회명(공문 · 참가확인서의 학회명 칸, 없으면 폴더 건명) · 기간 · 장소, 참여인력을 찾을 글."""
     out = Conference()
@@ -1055,6 +1073,10 @@ def read_conference(item: "CardItem", read_text=pdf_text) -> Conference:
                 out.period_from = name
         if parsed.place and not out.place:
             out.place, out.place_from = parsed.place[:100], name
+        if not out.org:
+            org = organizer(text)
+            if org:
+                out.org, out.org_from = org, name
         if (parsed.topic or parsed.when or parsed.place) and path not in out.docs:
             out.docs.append(path)
     if not out.name:

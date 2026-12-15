@@ -31,7 +31,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from . import attach, attendees, card, participants as part_mod
+from . import attach, attendees, card, conference, participants as part_mod
 from .form import DB_ERROR, FRAME_VISIBLE_JS, SAVE_AGAIN, SAVE_AGAIN_WAIT, SET_SELECT_JS, SET_TEXT_JS, read_state, save_draft
 from .payee import CLICK_ID_JS, ROWS_JS, close_stale, find_popup, open_popup, wait_closed, wait_until
 from .schema import CATEGORY_CODES, parse_amount
@@ -64,6 +64,8 @@ CUT_RE = re.compile(r"(?<=[.!?。])\s+|\s+(?=(?:\d{1,2}[.)]|[-•·▪○◦※]
 # 다시 넣는다(빠진 자리는 참여인력 임의로). 확인 창은 한 사람 이름만 대므로('외 N명') 한 번에 한 사람씩, TRIP_ROUNDS 번까지
 TRIP_RE = re.compile(r"([^\s,]+?)\s*외\s*(\d+)\s*명이\s*회의\s*일자.{0,24}?출장\s*중")
 TRIP_ROUNDS = 4
+# 회의록등록 [저장] 때 '동일 시간에 등록되어있는 회의 내역이 있습니다. 그래도 회의를 등록하시겠습니까?'(2026-12-15 실제) — [확인] 하고 신청 전 확인에 남긴다
+SAME_TIME_RE = re.compile(r"동일\s*시간에\s*등록")
 WATCH_NOTE = "(그동안 앱이 이 창들의 화면 구조를 저절로 남깁니다 — 끝나고 [로그 보내기] 를 누르면 다음부터 앱이 합니다)"
 DEFAULT_LIMIT = 50000                    # 회의비 1인 한도 — 회의록등록 창의 숨은 #CFRC_LIMITED_AMT(실측 50000). 미리 보기에서만 이 값을 쓴다
 
@@ -1040,7 +1042,7 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
     # 3. 청구구분마다 증빙 · 청구내역
     needs_evidence = item.req_div in ("17", "85")
     if item.req_div == "17":
-        ok, why = _minutes(page, frame, item, log, ask, wait, messages, result, members)
+        ok, why = _minutes(page, frame, item, log, ask, wait, messages, result, members, goers=conference_goers(job, members))
         if not ok:
             return False, why
     elif item.req_div == "85":
@@ -1050,11 +1052,11 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
             return False, why
     elif item.req_div == "97":
         with _watching(watch, f"카드청구 (97) 학회참가 증빙 창 — {item.name}"):
-            ok, why, needs_evidence = _conference_by_person(frame, item, ask, wait, members)
+            ok, why, needs_evidence, by_person = _conference(page, frame, item, log, ask, wait, messages, result, members)
         if not ok:
             return False, why
-        if needs_evidence:
-            result.review.append("학회참가 증빙(학회 · 참여자)은 사람이 작성함 — 신청 전에 학회 · 참여자(참여인력만)를 확인")
+        if needs_evidence and by_person:
+            result.review.append("학회참가 증빙(학회 · 참여자)의 일부를 사람이 작성함 — 신청 전에 학회 · 참여자(참여인력만)를 확인")
     elif item.req_div != "90":
         with _watching(watch, f"카드청구 {item.req_div_name} 증빙 창 — {item.name}"):
             ok, why, needs_evidence = _evidence_by_person(frame, item, ask, wait)
@@ -1206,6 +1208,33 @@ def _watching(watch: Callable[[str], None] | None, label: str):
                 pass
 
 
+def _conference(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: list[str], result, members) -> tuple[bool, str, bool, bool]:
+    """(97) 학회참가 — 증빙 [등록] 의 학술행사참가 창을 앱이 작성한다(conference.fill, 실측 2026-12-15). 그 창을 못 열면 전처럼 사람에게
+    (_conference_by_person). 돌려주는 것: (됐는지, 까닭, 증빙이 필요한 청구구분인지, 사람이 작성한 단계가 있었는지)."""
+    wait(0.3)
+    try:
+        shown = bool(frame.evaluate(EVIDENCE_BUTTONS_JS))
+    except Exception:  # noqa: BLE001
+        shown = False
+    if not shown:
+        return True, "", False, False
+    people, _how = conference_people(item, members or [])
+    shop = _state(frame, ["BUY_WHERE"])["BUY_WHERE"]
+    done = conference.fill(page, frame, item, people, log, ask, wait, messages, shop=shop)
+    result.lines.extend(done.lines)
+    result.review.extend(done.review)
+    if done.fallback:
+        log("  " + done.why + " — 사람에게 넘깁니다")
+        ok, why, needs = _conference_by_person(frame, item, ask, wait, members)
+        return ok, why, needs, True
+    if not done.ok:
+        return False, done.why, True, done.by_person
+    wait_until(lambda: bool(_link(frame, "REQ_DIV_LNK")), wait, tries=12, step=0.5)
+    ok, why = _ask_until(lambda: (bool(_link(frame, "REQ_DIV_LNK")), "증빙이 아직 없음"), ask,
+                         lambda w: f"{item.name}: 학술행사참가를 저장했는데 작성 화면에 {w}. 확인한 뒤 [계속].", wait)
+    return ok, why, True, done.by_person
+
+
 def _conference_by_person(frame, item: card.CardItem, ask: Ask, wait, members) -> tuple[bool, str, bool]:
     """(97) 학회참가 — 앱은 청구구분을 골랐다. 증빙 [등록] 창(학회 검색 · 학회 등록 · 참여자)은 미실측이라 사람이 넣는다 — 넣을 값(학회명 · 기간 · 장소 ·
     참여인력)을 노란 띠에 보인다. 증빙 단추가 안 보이면 (90) 처럼 증빙 없이 간다. 다 됐는지는 #REQ_DIV_LNK(붙은 증빙)로 본다."""
@@ -1304,8 +1333,30 @@ class _OnTrip(Exception):
         self.name, self.more = name, more
 
 
+def conference_goers(job, members) -> list[tuple[dt.date, dt.date, list[str]]]:
+    """같은 카드 폴더의 (97) 학회참가 결제 건마다 (학회 시작, 끝, 참여인력 이름) — 학회 기간을 아는 것만. 회의비에 참여인력을 임의로 채울 때
+    그날 학회에 간 사람은 피한다(2026-12-15 실제 기록 18:26: 임의로 고른 참여인력 넷이 차례로 '회의일자에 출장중' 이라 회의록등록 창을 네 번
+    새로 열었고, 그때마다 내부참석자 39명을 다시 넣어 한 건에 14분이 걸렸다 — 같은 날 학회 결제 건이 같은 폴더에 있었다)."""
+    out = []
+    for other in getattr(job, "items", None) or []:
+        conf = getattr(other, "conference", None)
+        if getattr(other, "req_div", "") != "97" or conf is None or not conf.start:
+            continue
+        people, _how = conference_people(other, members or [])
+        if people:
+            out.append((conf.start, conf.end or conf.start, [p.name for p in people]))
+    return out
+
+
+def busy_on(goers, day: dt.date | None) -> list[str]:
+    """그날 학회 기간에 든 참여인력 이름(conference_goers)."""
+    if not day:
+        return []
+    return [name for start, end, names in goers if start <= day <= end for name in names]
+
+
 def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: list[str], result: ItemResult,
-             members) -> tuple[bool, str]:
+             members, goers=()) -> tuple[bool, str]:
     """(17) 회의비 — 증빙 [신규등록] → 회의록등록 창(실측 ②)에 회의록 값 · 외부참석자를 넣고 그 창의 [저장].
     [저장] 때 ERP 가 회의일자에 출장중인 사람을 알리면 그 사람을 빼고 창을 새로 열어 다시 넣는다(빠진 자리는 참여인력 임의로 — 담당자 2026-12-14)."""
     away: list[str] = []
@@ -1314,7 +1365,7 @@ def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: li
         keep = len(result.lines), len(result.review)
         try:
             return _minutes_once(page, frame, item, log, ask, wait, messages, result, members, away=away,
-                                 swap=round_no < TRIP_ROUNDS and not stuck)
+                                 swap=round_no < TRIP_ROUNDS and not stuck, goers=goers)
         except _OnTrip as trip:
             del result.lines[keep[0]:]
             del result.review[keep[1]:]
@@ -1329,7 +1380,7 @@ def _minutes(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: li
 
 
 def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, messages: list[str], result: ItemResult,
-                  members, away: list[str] | None = None, swap: bool = False) -> tuple[bool, str]:
+                  members, away: list[str] | None = None, swap: bool = False, goers=()) -> tuple[bool, str]:
     """_minutes 의 한 번 — away 는 출장중이라 뺄 사람. swap 이면 [저장] 때 출장중 확인 창을 '취소' 하고 _OnTrip 을 던진다."""
     values, people, missing = meeting_plan(item, members)
     away = list(away or [])
@@ -1428,7 +1479,10 @@ def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, message
         # 출장중이라 뺀 사람(dropped)의 자리는 참여인력 임의로 채운다(담당자 2026-12-14 "가능한 참여인력 중 아무나 선택해서 넣고 검토필요로 표시하기")
         target = max(need, heads + len(left) + len(dropped), 1)      # 아무도 없으면 저장되지 않는다
         arbitrary: list[str] = []
-        avoid = [p.name for p in left] + list(_external_names(popup)) + away
+        busy = [n for n in busy_on(goers, day) if _squash(n) not in {_squash(p.name) for p in people}]
+        if busy:
+            log(f"  그날 학회에 간 참여인력 {len(busy)}명은 임의로 고르지 않습니다(같은 폴더의 학회참가 결제 건)")
+        avoid = [p.name for p in left] + list(_external_names(popup)) + away + busy
         no_part = not any(x.get("kind") == "part" for x in _inside_names(popup))
         if no_part:
             # ERP 는 참여인력이 한 명도 없으면 회의록을 저장하지 않는다(담당자 PC 2026-11-12 14:47 — '참여인력은 필수입력값 입니다. 추가해주시기 바랍니다.'
@@ -1533,6 +1587,7 @@ def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, message
         return True
 
     closed = False
+    first_heard = len(messages)
     with _collect(popup, messages, log, decide=decide):
         for again in range(SAVE_AGAIN + 1):
             if again and popup.is_closed():
@@ -1556,6 +1611,10 @@ def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, message
     if trip and not closed:
         close_stale(popup, lambda _m: None)
         raise _OnTrip(trip["name"], trip.get("more", 0))
+    if closed and any(SAME_TIME_RE.search(t) for t in messages[first_heard:]):
+        # 2026-12-15 실제(담당자 기록 18:26): 담당자가 먼저 회의록등록만 저장해 둔 회의(카드청구 줄은 저장 전)가 있어 ERP 가 물었고 앱이 [확인] 했다
+        result.review.append("ERP 가 '동일 시간에 등록되어있는 회의 내역이 있습니다' 라고 알려 그대로 등록했습니다 — 같은 회의를 두 번 넣지 않았는지 "
+                             "회의록등록 · 결의서내역을 확인하세요")
     if trip and closed:
         # '취소' 했는데도 ERP 가 저장했다 — 그 사람이 그대로 들어갔다
         result.review.append(f"ERP 가 회의일자에 출장중이라고 알린 사람({trip['name']} 외 {trip.get('more', 0)}명)이 회의록등록에 그대로 들어갔습니다 "
