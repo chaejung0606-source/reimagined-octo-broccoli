@@ -73,13 +73,17 @@ PERIOD_FULL_RE = re.compile(          # 26-09(09.09. ~ 10.08.)
     r"(?P<yy>\d{4}|\d{2})\s*-\s*(?P<ym>\d{1,2})\s*\(\s*(?P<m1>\d{1,2})\s*\.\s*(?P<d1>\d{1,2})\s*\.?\s*[~∼-]\s*"
     r"(?P<m2>\d{1,2})\s*\.\s*(?P<d2>\d{1,2})\s*\.?\s*\)")
 PERIOD_DOTS_RE = re.compile(          # 26.09.09. ~ 10.08. · 26.09.09.~26.10.08. · 2026.09.09 ~ 2026.10.08
-    r"(?P<yy>\d{4}|\d{2})\s*\.\s*(?P<m1>\d{1,2})\s*\.\s*(?P<d1>\d{1,2})\s*\.?\s*[~∼]\s*"
+    r"(?P<yy>\d{4}|\d{2})\s*\.\s*(?P<m1>\d{1,2})\s*\.\s*(?P<d1>\d{1,2})\s*\.?\s*[~∼\-–—]\s*"
     r"(?:(?P<yy2>\d{4}|\d{2})\s*\.\s*)?(?P<m2>\d{1,2})\s*\.\s*(?P<d2>\d{1,2})\s*\.?")
 PERIOD_MONTH_RE = re.compile(r"^\s*(?P<yy>\d{4}|\d{2})\s*-\s*(?P<ym>\d{1,2})\s*(?:카드.*)?$")     # '26-09' 만
 # 청구서 폴더 — 이름이 대표적요 그대로(담당자 2026-11-11): '03_[교육연구프로그램개발운영비] 카드 결제 건(26.10.09.~26.11.08.)' ·
 # '07_[기업지원협력활동비] 2026학년도 2학기 WE-Meet 회의비 1차 지원 (10.09~10.27.)'. 그 안이 결제 건 폴더 'YYMMDD_(NN)_건명'.
 CLAIM_NAME_RE = re.compile(r"^\s*(\d{2})\s*[_.]\s*\[([^\]]{2,40})\]\s*\S")
-PERIOD_SHORT_RE = re.compile(r"\(\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*[~∼-]\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*\)")   # (10.09~10.27.)
+PERIOD_SHORT_RE = re.compile(r"\(\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*[~∼\-–—]\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.?\s*\)")   # (10.09~10.27.)
+# 대괄호 없이 번호만 앞에 둔 청구서 폴더 — '03_SK프로젝트 카드 결제 건(26.11.09.-12.08.)'(담당자 2026-12-16 "비목은 폴더 앞에 숫자만 보고 판단"):
+# 비목은 앞 번호로 정한다. 옛 모양의 비목 폴더('09_기타운영경비') · 결제 건 폴더와 가리려고 이름에 기간이 있거나 안에 결제 건 폴더('YYMMDD_…')가 있을 때만.
+CLAIM_CODE_RE = re.compile(r"^\s*(\d{2})\s*[_.]\s*(\S.*)$")
+ITEM_FOLDER_RE = re.compile(r"^\s*\d{4}(?:\d{2}|\d{4})?\s*_")
 
 RECEIPT_NAME_WORDS = ("영수증", "매출전표", "전표", "카드", "결제", "receipt", "invoice")
 # 회의비가 식비가 아니라 다과비인지(담당자 2026-11-11 — 다과비는 회의록등록 창에서 식비청구 '아니오' · 회의비(다과) 칸에 금액).
@@ -167,11 +171,14 @@ class ClaimName:
     note: str = ""        # 대괄호 안 이름이 번호의 비목과 다르면
 
 
-def claim_name(name: str) -> ClaimName | None:
-    """청구서 폴더 이름(= 대표적요) '03_[비목명] …' → 비목 번호. 청구서 폴더가 아니면 None.
-    대괄호 안 이름이 번호와 다른 비목이거나 읽히지 않으면(오타 등) 알린다 — 폴더 이름이 그대로 ERP 대표적요가 된다."""
+def claim_name(name: str, folder: str = "") -> ClaimName | None:
+    """청구서 폴더 이름(= 대표적요) '03_[비목명] …' · '03_SK프로젝트 카드 결제 건(…)' → 비목 번호(앞 번호). 청구서 폴더가 아니면 None.
+    대괄호 안 이름이 번호와 다른 비목이거나 읽히지 않으면(오타 등) 알린다 — 폴더 이름이 그대로 ERP 대표적요가 된다.
+    대괄호가 없으면 앞 번호만 보되, 이름에 기간이 있거나 안(folder)에 결제 건 폴더가 있을 때만 청구서 폴더로 본다."""
     hit = CLAIM_NAME_RE.match(name or "")
-    if not hit or hit.group(1) not in CATEGORY_CODES:
+    if not hit:
+        return _numbered_claim(name or "", folder)
+    if hit.group(1) not in CATEGORY_CODES:
         return None
     code, bracket = hit.group(1), hit.group(2).strip()
     named = category_code(bracket)
@@ -184,6 +191,24 @@ def claim_name(name: str) -> ClaimName | None:
         note = (f"대표적요의 [{bracket}] 가 {code} 비목 이름({known})과 다름 — 폴더 이름이 그대로 ERP 대표적요가 되니 오타인지 확인"
                 if not named else f"대표적요의 번호 {code} 와 [{bracket}]({named}) 의 비목이 다름 — 폴더 이름을 확인")
     return ClaimName(code, bracket, note)
+
+
+def _numbered_claim(name: str, folder: str) -> ClaimName | None:
+    hit = CLAIM_CODE_RE.match(name)
+    if not hit or hit.group(1) not in CATEGORY_CODES or is_category_folder(name):
+        return None                                   # '09_기타운영경비' 는 옛 모양의 비목 폴더
+    if claim_period(name, None) or _has_item_folders(folder):
+        return ClaimName(hit.group(1), "")
+    return None
+
+
+def _has_item_folders(folder: str) -> bool:
+    if not folder:
+        return False
+    try:
+        return any(ITEM_FOLDER_RE.match(n) and os.path.isdir(os.path.join(folder, n)) for n in os.listdir(folder))
+    except OSError:
+        return False
 
 
 def claim_period(name: str, parent: tuple[dt.date, dt.date] | None = None) -> tuple[dt.date, dt.date] | None:
@@ -1850,7 +1875,8 @@ def snack_of(folder_name: str, minutes: Minutes | None, merchant: str, ai_snack:
 def load_job(folder: str, read_text=pdf_text, ai_lookup=None) -> CardJob:
     """카드 폴더 → 비목마다 청구서 · 결제 건.
 
-    - **청구서 폴더**(담당자 2026-11-11): 이름이 대표적요 그대로인 '03_[비목명] 카드 결제 건(26.10.09.~26.11.08.)' — 그 폴더 하나가 청구서 하나,
+    - **청구서 폴더**(담당자 2026-11-11): 이름이 대표적요 그대로인 '03_[비목명] 카드 결제 건(26.10.09.~26.11.08.)' · '03_SK프로젝트 카드 결제 건(26.11.09.-12.08.)'
+      (비목은 앞 번호 — 대괄호는 없어도 된다, 2026-12-16) — 그 폴더 하나가 청구서 하나,
       안의 'YYMMDD_(NN)_건명' 폴더가 결제 건(NN = 청구종류 번호, 'MMDD_…' 도). 청구서 폴더 바로 아래 파일은 보지 않는다. 결제 기간 폴더를 고르면 그 안의 청구서 폴더마다 청구서 하나.
     - 옛 모양: 결제 기간 폴더 안의 '<비목명> MMDD <건명>' 결제 건 폴더 · 비목 이름만 있는 폴더 — 비목마다 청구서 하나로 모은다.
     """
@@ -1858,7 +1884,7 @@ def load_job(folder: str, read_text=pdf_text, ai_lookup=None) -> CardJob:
     job = CardJob(folder=folder)
     name = os.path.basename(folder)
     parent = parse_period(os.path.basename(os.path.dirname(folder)))
-    own = claim_name(name)
+    own = claim_name(name, folder)
     if own is not None:
         period = claim_period(name, parent)
         if period:
@@ -1882,7 +1908,7 @@ def load_job(folder: str, read_text=pdf_text, ai_lookup=None) -> CardJob:
         if not os.path.isdir(path):
             job.skipped.append(f"{name} (기간 폴더 바로 아래 파일 — 결제 건 폴더에 넣어야 붙습니다)")
             continue
-        sub_claim = claim_name(name)
+        sub_claim = claim_name(name, path)
         if sub_claim is not None:
             claims.append(_claim_sheet(path, sub_claim, claim_period(name, period), job, read_text, prefix=name + "\\", ai_lookup=ai_lookup))
         elif parse_item_name(name, period).mmdd:
