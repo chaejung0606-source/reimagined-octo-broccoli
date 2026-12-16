@@ -55,6 +55,7 @@ from ...claims import participants as part_mod
 from ...claims import kinds
 from ...claims import reattach as reattach_mod
 from ...claims import scholarship as sch
+from ...claims import skip as skip_mod
 from .. import ai_status, folder_picker, project_box
 from ..art import Art
 from ..log_button import LogSendButton, warn
@@ -117,7 +118,7 @@ REATTACH_STATUS = {"planned": ("할 것", "neutral"), "saved": ("저장", "succe
                    "skipped": ("건너뜀", "warning"), "failed": ("실패", "danger"),
                    "stopped": ("멈춤", "warning"), "waiting": ("대기", "neutral"), "erp": ("넣는 중", "info")}
 SCH_STATUS = {"planned": ("넣을 것", "neutral"), "saved": ("임시저장", "success"), "review": ("저장·확인", "warning"),
-              "present": ("이미 있음", "neutral"), "stopped": ("멈춤", "warning"),
+              "present": ("이미 있음", "neutral"), "stopped": ("멈춤", "warning"), "skipped": ("넘김", "warning"),
               "failed": ("실패", "danger"), "waiting": ("대기", "neutral")}
 
 
@@ -380,10 +381,17 @@ class ClaimPage(QWidget):
         self.continue_button = QPushButton("ERP 에서 했어요 · 계속")
         self.continue_button.setObjectName("primary")
         self.continue_button.clicked.connect(lambda: self._answer(True))
+        # 여러 건(카드 결제 건 · 명단의 사람)을 넣다 이 건은 나중에 — 다음 건부터(담당자 2026-12-16 "그냥 다음 건 먼저 입력할 수 있게 넘기는 기능").
+        # 묻는 글에 skip.SKIP_CHOICE 가 들 때만 — 그 건의 첨부 · 증빙이 작성 화면에 아직 없을 때(claims/skip.py)
+        self.skip_button = QPushButton("이 건 넘기기 · 다음 건 먼저")
+        self.skip_button.setToolTip("이 건은 저장하지 않고 넘겨 다음 건부터 넣습니다.\n다시 [ERP 에 넣기] 를 누르면 넘긴 건을 넣습니다(넘긴 결제 건 폴더는 다시 읽습니다).")
+        self.skip_button.clicked.connect(self._answer_skip)
+        self.skip_button.hide()
         self.halt_button = QPushButton("여기서 멈추기")
         self.halt_button.clicked.connect(lambda: self._answer(False))
         row.addWidget(self.reattach_now_button)
         row.addWidget(self.continue_button)
+        row.addWidget(self.skip_button)
         row.addWidget(self.halt_button)
         self.ask_banner.hide()
         return self.ask_banner
@@ -1497,12 +1505,13 @@ class ClaimPage(QWidget):
     def _reread_stopped(self, row: int, job, sheet) -> bool:
         """멈춘 결제 건 폴더만 다시 읽는다 — 바뀐 파일을 쓰게(담당자 2026-12-14 "이어서 시작할 때는 멈춘 폴더의 파일만 다시 읽고 변경된 파일을 사용하기").
         다른 결제 건은 읽어 둔 그대로. 바뀐 파일을 AI 로 읽어야 하면 맡기고 True — 다 읽으면 _on_card_ai_done 이 이어서 _fill_card 를 부른다."""
-        stopped = [k for k, it in enumerate(sheet.items) if it.status == "stopped"]
+        # 넘긴 결제 건([이 건 넘기기])도 — 넘긴 사이 폴더를 고쳤을 수 있다
+        stopped = [k for k, it in enumerate(sheet.items) if it.status in ("stopped", "skipped")]
         for k in stopped:
             old = sheet.items[k]
             item = card_mod.reread_item(sheet, k, ai_lookup=self._ai_lookup)
             changed = card_mod.files_changed(old, item)
-            self._append_log(f"멈춘 결제 건 폴더만 다시 읽음: {item.name} — "
+            self._append_log(f"{'넘긴' if old.status == 'skipped' else '멈춘'} 결제 건 폴더만 다시 읽음: {item.name} — "
                              + (f"바뀐 파일 {len(changed)}개: " + ", ".join(changed[:6]) + (" 외" if len(changed) > 6 else "")
                                 if changed else "바뀐 파일 없음"))
             for line in item.read_log:
@@ -1624,6 +1633,9 @@ class ClaimPage(QWidget):
         more = [s for s in (job.sheets if job else []) if any(i.status != "saved" for i in s.items)]
         nxt = (f" 남은 청구서 {len(more)}개 — 다음 것은 ERP 에서 새 카드청구 화면을 띄운 뒤 '넣을 청구서' 를 고르고 다시 누르세요."
                if more and not left else "")
+        passed = [r for r in report.results if r.status == "skipped" and r.note == skip_mod.SKIPPED_NOTE]
+        if passed:
+            check = f" 넘긴 결제 건 {len(passed)}건 — 다시 누르면 넣습니다." + check
         if report.stopped:
             self._set_state("멈춤", "warning", f"결제 {report.saved}건을 임시저장했습니다. 고친 뒤 다시 누르면 남은 건만 넣습니다." + check)
         elif review:
@@ -1844,10 +1856,21 @@ class ClaimPage(QWidget):
     def _answer(self, ok: bool) -> None:
         self.ask_banner.hide()
         self.reattach_now_button.hide()
+        self.skip_button.hide()
         self.browser.answer_relogin(ok)
         self._sync_buttons()
         if ok:
             self._set_state("넣는 중", "info", "이어서 넣습니다.")
+
+    def _answer_skip(self) -> None:
+        """노란 띠의 [이 건 넘기기] — 이 건은 저장하지 않고 다음 건부터(claims/skip.py). 넘긴 건은 다시 누르면 넣는다."""
+        self.ask_banner.hide()
+        self.reattach_now_button.hide()
+        self.skip_button.hide()
+        self._append_log("노란 띠의 [이 건 넘기기] — 이 건은 넘기고 다음 건부터 넣습니다")
+        self.browser.answer_skip()
+        self._sync_buttons()
+        self._set_state("넣는 중", "info", "이 건은 넘기고 다음 건부터 넣습니다 — 넘긴 건은 다시 누르면 넣습니다.")
 
     def _answer_reattach(self) -> None:
         """중복 확인 띠의 [첨부만 다시 올리기](담당자 2026-10-23 "보완요청 와서 첨부문서 수정해야 한다고 … 그냥 장학금 청구하는 것처럼 파일만 다시 올려달라고") —
@@ -1861,6 +1884,7 @@ class ClaimPage(QWidget):
 
     def _on_sch_ask(self, message: str) -> None:
         self.ask_text.setText(message)
+        self.skip_button.setVisible(skip_mod.SKIP_CHOICE in message)
         # 명단 청구(장학금 · 혁신인재지원금)의 중복 확인 띠에서만 — 카드 넣기는 이 길을 잇지 않는다
         self.reattach_now_button.setVisible(reattach_mod.REATTACH_CHOICE in message and self._reattach_possible(self._erp_row)
                                             and 0 <= self._erp_row < len(self._jobs) and self._jobs[self._erp_row] is not None)
@@ -1924,7 +1948,8 @@ class ClaimPage(QWidget):
             # 다 넣었으면(멈추지 않았으면) 남은 명단 폴더로 이어 간다 — 담당자 요청(2026-10-14) '하나를 끝내고 다음으로'
             nxt = self._next_roster_row(row) if saved and not report.stopped else None
             if 0 <= row < len(self._status):
-                self._set_status(row, "partial" if report.stopped and done else "saved" if done else "read")
+                # 넘긴 사람이 있으면 다 넣은 것이 아니다 — '일부' (다시 누르면 넘긴 사람을 넣는다)
+                self._set_status(row, "partial" if (report.stopped or report.skipped) and done else "saved" if done else "read")
             if self._current == row:
                 for r in report.results:
                     self.scholarship_panel.set_person_status(r.index, "review" if r.review else r.status, r.note)
@@ -1945,6 +1970,8 @@ class ClaimPage(QWidget):
             all_present = bool(report.present) and not saved and not report.stopped
             if report.present and not all_present:
                 check = f" 이미 청구내역에 있던 {report.present}명은 넣지 않았습니다." + check
+            if report.skipped:
+                check = f" 넘긴 {report.skipped}명은 체크가 남아 있어 다시 누르면 넣습니다." + check
             if all_present:
                 self._set_state("이미 있음", "info", "넣을 사람이 모두 이 청구서의 청구내역에 이미 있어 넣지 않았습니다." + check)
             elif report.stopped:

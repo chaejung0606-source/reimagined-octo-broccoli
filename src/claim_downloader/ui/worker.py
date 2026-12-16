@@ -19,6 +19,7 @@ import traceback
 from PySide6.QtCore import QObject, Signal
 
 from .. import erp, navigate, settings
+from ..claims import skip
 from ..session import BrowserClosed, ErpSession, ListNotFound, file_logger
 
 
@@ -69,6 +70,7 @@ class SessionWorker(QObject):
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume_ok = False
+        self._resume_skip = False               # 노란 띠의 [이 건 넘기기] — _ask_person 이 SkipItem 을 일으킨다(claims/skip.py)
         self._waiting_relogin = False
         self._capture_now = threading.Event()   # 띠에서 기다리는 중에 누른 [화면 구조 저장]
         self._capture_owner = "download"
@@ -201,6 +203,13 @@ class SessionWorker(QObject):
 
     def answer_relogin(self, ok: bool) -> None:
         self._resume_ok = ok
+        self._resume.set()
+
+    def answer_skip(self) -> None:
+        """노란 띠의 [이 건 넘기기](담당자 2026-12-16 "그냥 다음 건 먼저 입력할 수 있게 넘기는 기능") — 기다리던 물음이 SkipItem 을 일으켜
+        건마다 도는 고리(card_erp._run · scholarship.run)가 그 건을 넘기고 다음 건으로 간다."""
+        self._resume_skip = True
+        self._resume_ok = True
         self._resume.set()
 
     def shutdown(self, timeout: float = 8.0) -> None:
@@ -403,10 +412,14 @@ class SessionWorker(QObject):
         if self._stop.is_set():
             return False
         self._resume.clear()
+        self._resume_skip = False
         self._waiting_relogin = True
         self.scholarship_ask.emit(message)
         self._wait_resume()
         self._waiting_relogin = False
+        skipped, self._resume_skip = self._resume_skip, False
+        if skipped and skip.SKIP_CHOICE in message and not self._stop.is_set():
+            raise skip.SkipItem()          # 그 물음을 낸 건마다의 고리가 받는다 — 띠는 SKIP_CHOICE 가 든 물음에서만 그 단추를 보인다
         return self._resume_ok and not self._stop.is_set()
 
     def _do_fill_scholarship(self, session: ErpSession, job, dry_run: bool) -> None:

@@ -41,6 +41,7 @@ PERSON_STATUS = {
     "review": ("저장·확인", "warning"),     # 임시저장은 했지만 [신청] 전에 ERP 에서 볼 것이 있다
     "present": ("이미 있음", "neutral"),    # 이 폴더의 청구서 청구내역에 이미 있어 넣지 않음
     "stopped": ("멈춤", "warning"),
+    "skipped": ("넘김", "warning"),       # 노란 띠의 [이 건 넘기기] — 체크가 남아 다시 누르면 넣는다
     "failed": ("실패", "danger"),
 }
 

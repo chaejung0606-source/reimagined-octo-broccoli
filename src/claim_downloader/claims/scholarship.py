@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from .. import settings
 from ..minutes.logbook import log as file_log
 from ..minutes.textfile import _read_text
-from . import attach, idnums, kinds, nation as nation_mod, person, roster as roster_mod
+from . import attach, idnums, kinds, nation as nation_mod, person, roster as roster_mod, skip
 from .checks import CHECK, FIX, INFO, Note
 from .schema import CATEGORY_CODES
 from .nation import same_country  # noqa: F401 — 테스트 · 화면이 scholarship.same_country 로 부른다
@@ -700,13 +700,19 @@ class ScholarshipReport:
     def present(self) -> int:
         return sum(1 for r in self.results if r.status == "present")
 
+    @property
+    def skipped(self) -> int:
+        """노란 띠의 [이 건 넘기기] 로 넘긴 사람 — 체크가 남아 다시 누르면 넣는다."""
+        return sum(1 for r in self.results if r.status == "skipped")
+
     def review_items(self) -> list[str]:
         """[신청] 전에 ERP 에서 확인할 것 — 결과 창 · 진행 기록 · 로그에 그대로 보인다."""
         return [f"{r.index + 1}. {r.name} — {item}" for r in self.results for item in r.review]
 
     def lines(self) -> list[str]:
         out = ["미리 보기 (ERP 에 넣지 않음)" if self.dry_run else f"ERP 임시저장 {self.saved}명"
-               + (f" · 이미 청구내역에 있어 건너뜀 {self.present}명" if self.present else "") + (" — 멈춤" if self.stopped else "")]
+               + (f" · 이미 청구내역에 있어 건너뜀 {self.present}명" if self.present else "")
+               + (f" · 넘김 {self.skipped}명" if self.skipped else "") + (" — 멈춤" if self.stopped else "")]
         if self.blocked:
             out.append("✗ " + self.blocked)
         review = self.review_items()
@@ -717,7 +723,7 @@ class ScholarshipReport:
             out.append("신청 전 대조: " + self.check.heading())
             out.extend("  ! " + item for item in self.check.problems)
         for r in self.results:
-            mark = {"saved": "✓", "present": "=", "planned": "·", "stopped": "■", "failed": "✗"}.get(r.status, "·")
+            mark = {"saved": "✓", "present": "=", "planned": "·", "stopped": "■", "failed": "✗", "skipped": "–"}.get(r.status, "·")
             out.append(f"{mark} {r.index + 1}. {r.name}" + (f" — {r.note}" if r.note else ""))
             out.extend("    " + line for line in r.lines)
         if not self.dry_run:
@@ -920,6 +926,8 @@ def run(page, frame, job: Job, log: Callable[[str], None], ask: Ask, wait: Calla
         log("%s 청구 멈춤 — %s" % (job.spec.name, why))
         return report
     already = _already_on_sheet(frame, job, chosen, log) if why != "새 청구서" else {}
+    # 노란 띠에 [이 건 넘기기](담당자 2026-12-16 — claims/skip.py) — 그 사람의 첨부가 작성 화면에 아직 없고 국적을 바꾸지 않았을 때만
+    person_ask = skip.offering(ask, lambda: _clean_person(frame))
     for index in chosen:
         if index in already:
             result = new_result(job, index)
@@ -937,17 +945,22 @@ def run(page, frame, job: Job, log: Callable[[str], None], ask: Ask, wait: Calla
         result = new_result(job, index)
         live.clear()
         try:
-            ok, note = _run_person(page, frame, job, index, log, ask, wait, live, result, auto_pick,
+            ok, note = _run_person(page, frame, job, index, log, person_ask, wait, live, result, auto_pick,
                                    first=not any(r.status == "saved" for r in report.results))
+        except skip.SkipItem:
+            ok, note = _after_skip(page, frame, p.name, log)
+            result.lines.append(note)
         except Exception as error:  # noqa: BLE001 — 한 사람에서 터져도 어디까지 됐는지는 알려 준다
             log("%s 청구 오류(%s)\n%s" % (job.spec.name, p.name, traceback.format_exc()))
             ok, note = False, "오류: " + (str(error).splitlines()[0][:100] if str(error) else type(error).__name__)
         report.messages.extend(live)
         live.clear()
         result.note = note
-        result.status = "saved" if ok else "stopped"
+        result.status = "skipped" if ok == "skipped" else "saved" if ok else "stopped"
         report.results.append(result)
-        notify(index, "review" if ok and result.review else result.status, note)     # 저장했지만 신청 전 확인할 것이 있다
+        notify(index, "review" if result.status == "saved" and result.review else result.status, note)     # 저장했지만 신청 전 확인할 것이 있다
+        if result.status == "skipped":
+            continue
         if not ok:
             report.stopped = True
             log("%s 청구 멈춤 — %d. %s: %s" % (job.spec.name, index + 1, p.name, note))
@@ -956,8 +969,34 @@ def run(page, frame, job: Job, log: Callable[[str], None], ask: Ask, wait: Calla
     for item in report.review_items():
         log("  신청 전 확인: " + item)
     if report.saved or report.present:
-        report.check = check_sheet(frame, job, log, wait, partial=report.stopped)
+        report.check = check_sheet(frame, job, log, wait, partial=report.stopped or bool(report.skipped))
     return report
+
+
+def _clean_person(frame) -> bool:
+    """작성 화면에 [저장] 하지 않은 그 사람의 첨부가 없고 국적도 기본(KR)인가 — 아니면 넘기지 않는다(다음 사람의 [저장] 에 첨부가 함께 들어가고,
+    다음 사람이 내국인이면 앱은 국적을 되돌리지 않는다)."""
+    return attach.file_count(frame) == 0 and _state(frame, ["NATION_CD"])["NATION_CD"] in ("", "KR")
+
+
+def _after_skip(page, frame, name: str, log) -> tuple[object, str]:
+    """[이 건 넘기기] 뒤 — 그 사람에서 앱이 연 창(소득자 · 국적 · 파일등록)을 닫고(창 닫기) 첨부가 작성 화면에 없으면 넘긴다. 다음 사람은 탭 · 비목 ·
+    소득구분 · 소득자부터 다시 넣으므로 넘긴 사람의 칸은 덮인다."""
+    from .payee import close_stale, find_popup
+    if page is not None:
+        for probe, what in ((person.POPUP_PROBE_JS, "소득자 창"), (nation_mod.POPUP_PROBE_JS, "국적조회 창"), (attach.POPUP_PROBE_JS, "파일등록 창")):
+            popup = find_popup(page.context, probe)
+            if popup is not None:
+                close_stale(popup, lambda _m: None, what)
+    try:
+        clean = _clean_person(frame)
+    except Exception:  # noqa: BLE001 — 화면을 못 읽으면 넘기지 않는다
+        clean = False
+    if not clean:
+        log(f"[이 건 넘기기] — {name}: 작성 화면에 이 사람의 첨부가 이미 들어가(또는 국적을 바꿔) 넘기지 않고 멈춥니다")
+        return False, "넘기려 했지만 작성 화면에 이 사람의 첨부가 이미 들어가(또는 국적을 바꿔) 멈춤 — 이 사람을 마저 넣고 [저장] 하거나 그 입력을 지운 뒤 다시 누르세요"
+    log(f"[이 건 넘기기] — {name}: 넘기고 다음 사람부터 넣습니다")
+    return "skipped", skip.SKIPPED_NOTE
 
 
 def _already_on_sheet(frame, job: Job, chosen: list[int], log) -> dict[int, list[int]]:

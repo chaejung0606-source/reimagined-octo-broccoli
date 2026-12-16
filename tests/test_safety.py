@@ -338,10 +338,11 @@ def test_card_presses_only_inquiry_payment_category_evidence_and_saves():
             assert word not in line, line
 
 
-def test_conference_presses_only_the_measured_steps_and_never_registers_or_deletes():
-    """(97) 학회참가 증빙(claims/conference.py, 실측 2026-12-15 · 담당자 2026-12-14 의 등록 방법) — 누르는 것은 증빙 [등록] · 행사명 돋보기 ·
-    학술행사조회 [검색] · 고른 줄의 체크(attendees._check) · [확인] · [등록](등록 칸을 펼치기만) · 참여자 [행 추가] · 사람 찾기 창 [확인] · '국외' ·
-    학술행사참가 [저장] 뿐. 부실학회여부확인완료 체크와 등록 칸의 [저장] 은 사람이(담당자가 학회를 확인했다는 표시). [수정] · [삭제] · [초기화] · 행 삭제 ·
+def test_conference_presses_only_the_measured_steps_and_never_checks_insolvent_or_deletes():
+    """(97) 학회참가 증빙(claims/conference.py, 실측 2026-12-15 · 12-16 · 담당자 2026-12-14 의 등록 방법) — 누르는 것은 증빙 [등록] · 행사명 돋보기 ·
+    학술행사조회 [검색] · 고른 줄의 체크(attendees._check) · [확인] · [등록](등록 칸을 펼침) · 등록 칸의 [저장](칸을 다 채웠을 때만 — 담당자 2026-12-16
+    "학회참가는 내가 했던대로 만들거나 검색해서 선택하면 됩니다") · 참여자 [행 추가] · 사람 찾기 창 [확인] · '국외' · 학술행사참가 [저장] 뿐.
+    부실학회여부확인완료 체크는 담당자도 하지 않았고 앱도 하지 않는다(학회를 확인했다는 표시). [수정] · [삭제] · [초기화] · 개최국 돋보기 · 행 삭제 ·
     첨부는 없다. 값을 넣는 칸은 개최기간 · 검색 칸 · 등록 칸 넷 · 참여기간뿐."""
     from claim_downloader.claims import conference
     text = (SRC / "claims" / "conference.py").read_text(encoding="utf-8")
@@ -350,7 +351,13 @@ def test_conference_presses_only_the_measured_steps_and_never_registers_or_delet
     assert "assert element_id in ALLOWED_IDS" in text and re.findall(r"evaluate\(CLICK_ID_JS, ([A-Za-z_]+)\)", text) == ["element_id"]
     clicks = re.findall(r"_click\((\w+), ([A-Z_]+)\)", text)
     assert set(clicks) == {("popup", "SEARCH_ID"), ("popup", "REGISTER_ID"), ("popup", "CONFIRM_ID"), ("popup", "PART_CONFIRM_ID"),
-                           ("entry", "FOREIGN_ID"), ("entry", "SAVE_ID")}, clicks              # 등록 칸의 [저장](popup 의 btn_save)은 없다
+                           ("popup", "REGISTER_SAVE_ID"), ("entry", "FOREIGN_ID"), ("entry", "SAVE_ID")}, clicks
+    assert conference.REGISTER_SAVE_ID == "btn_save" and ("entry", "REGISTER_SAVE_ID") not in clicks and ("popup", "SAVE_ID") not in clicks
+    # 등록 칸의 [저장] 은 칸을 다 채웠을 때만 — 빈 칸이 있으면 사람이 넣고 누른다
+    choose = text.split("def _choose(", 1)[1].split("\ndef ", 1)[0]
+    guard = "if opened.get(\"ok\") and not missing and len(filled) == len(values):"
+    assert guard in choose and choose.index(guard) < choose.index("_click(popup, REGISTER_SAVE_ID)")
+    assert choose.index("filled = [k for k, v in values.items() if _set(popup, \"text\", k, v)]") < choose.index("_click(popup, REGISTER_SAVE_ID)")
     assert re.findall(r"open_popup\((\w+), (\w+), ([A-Z_]+),", text) == [("entry", "entry", "CONF_SEARCH_ID"), ("entry", "entry", "PART_ADD_ID"),
                                                                         ("page", "frame", "EVIDENCE_ID")]
     assert re.findall(r"evaluate\(CLICK_TEXT_JS, ([A-Z_]+)\)", text) == ["CONFIRM_TEXT"] and conference.CONFIRM_TEXT == "확인"
@@ -516,3 +523,18 @@ def test_explore_presses_only_evidence_search_register_and_row_add_and_never_sav
     assert re.findall(r"_set\((\w+), \"(\w+)\", \"(\w+)\"", text) == [("frame", "select", "PAY_EXP_CD")]      # 비목 고르기뿐
     body = text.split("def explore_window(", 1)[1].split("\n    def ", 1)[0]
     assert 'if kind != "register" and depth < MAX_DEPTH:' in body          # [등록] 으로 뜬 창(등록 칸) 안은 누르지 않는다
+
+
+def test_skip_only_closes_windows_and_never_presses_anything():
+    """노란 띠의 [이 건 넘기기](claims/skip.py, 담당자 2026-12-16) — 넘길 때 앱은 그 건에서 연 창을 닫을 뿐(창 닫기) ERP 단추를 누르거나 값을 넣지 않는다.
+    작성 화면에 그 건의 첨부 · 증빙이 있으면 넘기지 않는다(다음 건의 [저장] 에 섞이지 않게)."""
+    skip_text = (SRC / "claims" / "skip.py").read_text(encoding="utf-8")
+    assert "evaluate(" not in skip_text and "click" not in skip_text.lower() and "playwright" not in skip_text.lower()
+    for name in ("card_erp.py", "scholarship.py"):
+        text = (SRC / "claims" / name).read_text(encoding="utf-8")
+        body = text.split("def _after_skip(", 1)[1].split("\ndef ", 1)[0]
+        for word in ("evaluate(", "_click(", ".click(", "_set(", "save_draft", "fill(", "CLICK_"):
+            assert word not in body, (name, word)
+        assert "close_stale(popup" in body and "return False," in body       # 깨끗하지 않으면 멈춘다
+    card_text = (SRC / "claims" / "card_erp.py").read_text(encoding="utf-8")
+    assert 'return attach.file_count(frame) == 0 and not _link(frame, "REQ_DIV_LNK")' in card_text

@@ -88,13 +88,13 @@ ENTRY = """<input type=hidden id=RTN_FUNC value=ctl.fn_evidCallback><input type=
 <select id=CONF_ENT_ED_MIN><option>00분</option><option>30분</option></select>
 <label><input type=radio name=DAF_CD id=DAF_CD1 checked>국내</label><label><input type=radio name=DAF_CD id=DAF_CD2>국외</label>
 <table id=partInfo><tr><th>학번(직번)</th><th>성명</th></tr></table>
-<input type=button id=btnRowAdd onclick="window.open('/rcomm_0071_02.act','part','width=500,height=400')">
+<input type=button id=btnRowAdd onclick="window.open('/rcomm_0029_01.act','part','width=500,height=400')">
 <input type=button id=btnRowDel onclick="window.opener.rowDel=true">
 <a id=btn_save href=# onclick="save(); return false;">저장</a>
 <script>
 window.uf_rcomm_0145_02Params = function(key, p) { CONF_SEQ_NO.value = p.CONF_SEQ_NO; CONF_NAME.value = p.CONF_NAME; CONF_ORG_NAME.value = p.CONF_ORG_NAME;
   CONF_ST_DT.value = p.CONF_ST_DT; CONF_ED_DT.value = p.CONF_ED_DT; CONF_LOC.value = p.CONF_LOC; };
-window.uf_rcomm_0071_02Params = function(list) { list.forEach(p => { const tr = document.createElement('tr'); tr.className = 'generated';
+window.uf_rcomm_0010_01Params = function(list) { list.forEach(p => { const tr = document.createElement('tr'); tr.className = 'generated';
   tr.innerHTML = '<td><input name=EMP_NO value="' + p.no + '"></td><td><input name=EMP_NM value="' + p.name + '"></td>'; partInfo.appendChild(tr); }); };
 function save() {
   if (!CONF_SEQ_NO.value) { alert('행사명을 입력하세요'); return; }
@@ -132,15 +132,21 @@ function cfrm() {
   if (i < 0) { alert('행사를 선택하여 주시기 바랍니다.'); return; }
   window.opener.uf_rcomm_0145_02Params(POP_KEY.value, window.shown[i]); window.close();
 }
+// 실측(2026-12-16): 담당자는 부실학회 체크 없이 [저장] → '저장하시겠습니까?' · '저장되었습니다.' → 목록에 그 학회 한 줄(부실학회확인 N)
 function regSave() {
-  if (!INSF_SCTY_CHK_YN.checked) { alert('부실학회여부를 확인하세요'); return; }
+  if (localStorage.getItem('coss_need_insf') && !INSF_SCTY_CHK_YN.checked) { alert('부실학회여부를 확인하세요'); return; }
+  if (!CONF_NAME.value || !CONF_ORG_NAME.value || !CONF_ST_DT.value || !CONF_ED_DT.value || !CONF_LOC.value) { alert('필수값을 입력하세요'); return; }
+  if (!confirm('저장하시겠습니까?')) return;
   const list = events(); list.push({CONF_SEQ_NO: 'C' + (list.length + 1), CONF_NAME: CONF_NAME.value, CONF_ORG_NAME: CONF_ORG_NAME.value,
     CONF_ST_DT: CONF_ST_DT.value, CONF_ED_DT: CONF_ED_DT.value, CONF_LOC: CONF_LOC.value});
   localStorage.setItem(KEY, JSON.stringify(list)); window.opener.opener.registered = (window.opener.opener.registered || 0) + 1;
+  window.opener.opener.registeredInsf = INSF_SCTY_CHK_YN.checked;
+  alert('저장되었습니다.'); find();
 }
 </script>"""
 
-PART = """<input type=hidden id=RTN_FUNC value=uf_rcomm_0071_02Params><input id=EMP_NM><input type=button id=btn_search>
+# 학회참가의 참여인력선택(rcomm_0029_01, 실측 2026-12-16) — 숨은 #CHK_GB=3(여럿) · #RTN_FUNC=uf_rcomm_0010_01Params
+PART = """<input type=hidden id=RTN_FUNC value=uf_rcomm_0010_01Params><input type=hidden id=CHK_GB value=3><input id=EMP_NM><input type=button id=btn_search>
 <a id=btnItem href=# onclick="ok(); return false;">확인</a><div class=jgrid-viewport id=plist></div>
 <script>
 const people = [['100001', '가나다'], ['100002', '라마바'], ['100003', '사아자']];
@@ -149,19 +155,19 @@ plist.innerHTML = people.map((p, i) => '<div class=jgrid-row r=' + i + '><input 
 function ok() {
   const picked = people.filter((p, i) => document.querySelectorAll('.jgrid-row input')[i].checked).map(p => ({no: p[0], name: p[1]}));
   if (!picked.length) { alert('선택된 내역이 없습니다'); return; }
-  window.opener.uf_rcomm_0071_02Params(picked); window.close();
+  window.opener.uf_rcomm_0010_01Params(picked); window.close();
 }
 </script>"""
 
 
 def _page(url: str) -> str:
-    for key, body in (("rcomm_0145_01", ENTRY), ("rcomm_0145_02", SEARCH), ("rcomm_0071_02", PART)):
+    for key, body in (("rcomm_0145_01", ENTRY), ("rcomm_0145_02", SEARCH), ("rcomm_0029_01", PART)):
         if key in url:
             return body
     return MAIN
 
 
-def _run(events: list[dict], person=None, conf=None, members=None):
+def _run(events: list[dict], person=None, conf=None, members=None, need_insf=False):
     sync_api = pytest.importorskip("playwright.sync_api")
     logs: list[str] = []
     asked: list[str] = []
@@ -175,6 +181,7 @@ def _run(events: list[dict], person=None, conf=None, members=None):
             main = context.new_page()
             main.goto(ERP + "/rexpe_0083_01.act")
             main.evaluate("(list) => localStorage.setItem('coss_conf_events', JSON.stringify(list))", events)
+            main.evaluate("(need) => need ? localStorage.setItem('coss_need_insf', '1') : localStorage.removeItem('coss_need_insf')", need_insf)
 
             def ask(message: str) -> bool:
                 asked.append(message)
@@ -190,7 +197,7 @@ def _run(events: list[dict], person=None, conf=None, members=None):
                                    messages, shop="한국가나학회")
             flags = main.evaluate("() => [window.applied, window.modified, window.deleted, window.rowDel].map(Boolean)")
             state = main.evaluate("() => [window.entryState, window.evidSeq, window.registered || 0,"
-                                  " document.querySelector('#REQ_DIV_LNK').textContent]")
+                                  " document.querySelector('#REQ_DIV_LNK').textContent, window.registeredInsf]")
             pages = len(context.pages)
             browser.close()
     except Exception as error:  # noqa: BLE001 — 브라우저가 없는 곳(CI)
@@ -210,7 +217,7 @@ def test_registered_conference_is_found_chosen_people_added_and_saved_without_as
     done, flags, state, pages, asked, logs, messages = _run(others + [EVENT])
     assert done.ok and not done.by_person and not asked, (done.why, asked, logs)
     assert flags == [False] * 4                                         # 신청 · 수정 · 삭제 · 행 삭제 — 하나도 안 눌림
-    entry_state, seq, registered, link = state
+    entry_state, seq, registered, link, _insf = state
     assert seq == "C9" and registered == 0 and link.startswith("학술행사명:AICompS 2026")
     assert entry_state == ["2026-11-18", "09시", "2026-11-20", "18시", False]
     assert pages == 1                                                   # 앱이 연 창은 모두 닫힘
@@ -219,26 +226,49 @@ def test_registered_conference_is_found_chosen_people_added_and_saved_without_as
     assert any("학술행사조회 [검색] 'AICompS' → 1줄" in line for line in logs), logs   # 이름 일부로 찾아 지난해 · 다른 학회는 거름
 
 
-def test_unregistered_conference_fills_the_register_form_and_person_saves_it_then_app_picks_it():
-    def person(context):
-        """사람이 부실학회 여부를 확인해 체크하고 등록 칸의 [저장] — 앱은 그 둘을 누르지 않는다."""
-        search = next(pg for pg in context.pages if "rcomm_0145_02" in pg.url)
-        form = search.evaluate("() => ['CONF_NAME', 'CONF_ORG_NAME', 'CONF_ST_DT', 'CONF_ED_DT', 'CONF_LOC'].map(id => document.getElementById(id).value)")
-        assert form == ["AICompS 2026", "한국가나학회", "2026-11-18", "2026-11-20", "제주 ICC"]
-        assert search.evaluate("() => !document.getElementById('INSF_SCTY_CHK_YN').checked && document.getElementById('obj_info').style.display === ''")
-        search.evaluate("() => { INSF_SCTY_CHK_YN.checked = true; regSave(); }")
-
-    done, flags, state, pages, asked, logs, _messages = _run([], person=person)
-    assert done.ok and done.by_person, (done.why, logs)
-    assert len(asked) == 1 and "부실학회" in asked[0] and "[등록] 칸을 채웠습니다" in asked[0]
-    assert flags == [False] * 4 and state[2] == 1 and state[1] == "C1" and pages == 1
+def test_unregistered_conference_is_registered_by_the_app_like_the_person_did_then_picked():
+    """담당자 2026-12-16 "학회참가는 내가 했던대로 만들거나 검색해서 선택하면 됩니다" — 실측대로 등록 칸을 채우고 [저장](부실학회 체크는 안 함) → 그 줄을 골라 넣는다."""
+    done, flags, state, pages, asked, logs, messages = _run([])
+    assert done.ok and not done.by_person and not asked, (done.why, asked, logs)
+    assert flags == [False] * 4 and pages == 1
+    entry_state, seq, registered, link, insf = state
+    assert registered == 1 and seq == "C1" and insf is False and link.startswith("학술행사명:AICompS 2026")
+    assert "저장되었습니다." in messages
+    assert any("앱이 학술행사조회에 새로 등록" in text and "부실학회여부확인완료" in text for text in done.review), done.review
     assert any("결제 가맹점" in text for text in done.review)            # 주관단체명을 가맹점으로 넣은 것은 신청 전 확인
+    assert any("등록 칸의 [저장] 누름" in line for line in logs)
+    assert any("참여자(참여인력) 자동 선택: 가나다, 사아자" in line for line in done.lines)
+
+
+def test_register_refused_by_erp_goes_to_the_person_then_app_picks_it():
+    def person(context):
+        """ERP 가 등록을 받지 않았다(부실학회 확인을 요구하는 경우) — 사람이 확인해 체크하고 [저장]. 앱은 체크하지 않는다."""
+        search = next(pg for pg in context.pages if "rcomm_0145_02" in pg.url)
+        assert search.evaluate("() => !document.getElementById('INSF_SCTY_CHK_YN').checked && document.getElementById('obj_info').style.display === ''")
+        search.evaluate("() => { INSF_SCTY_CHK_YN.checked = true; window.confirm = () => true; window.alert = () => {}; regSave(); }")
+
+    done, flags, state, pages, asked, logs, _messages = _run([], person=person, need_insf=True)
+    assert done.ok and done.by_person, (done.why, logs)
+    assert len(asked) == 1 and "등록되지 않았습니다" in asked[0] and "부실학회여부를 확인하세요" in asked[0], asked
+    assert flags == [False] * 4 and state[2] == 1 and state[1] == "C1" and state[4] is True and pages == 1
+
+
+def test_register_form_with_an_empty_field_is_left_for_the_person_to_save():
+    def person(context):
+        search = next(pg for pg in context.pages if "rcomm_0145_02" in pg.url)
+        assert search.evaluate("() => document.getElementById('CONF_LOC').value") == ""
+        search.evaluate("() => { CONF_LOC.value = '제주'; window.confirm = () => true; window.alert = () => {}; regSave(); }")
+
+    done, flags, state, pages, asked, logs, _messages = _run([], person=person, conf=_conf(org="", place=""))
+    assert done.ok and done.by_person, (done.why, logs)
+    assert len(asked) == 1 and "개최지" in asked[0] and "[등록] 칸을 채웠습니다" in asked[0], asked
+    assert state[2] == 1 and not any("등록 칸의 [저장] 누름" in line for line in logs)
 
 
 def test_people_not_on_the_list_are_left_to_the_person_and_nobody_means_ask():
     def person(context):
         entry = next(pg for pg in context.pages if "rcomm_0145_01" in pg.url)
-        entry.evaluate("() => window.uf_rcomm_0071_02Params([{no: '100002', name: '라마바'}])")
+        entry.evaluate("() => window.uf_rcomm_0010_01Params([{no: '100002', name: '라마바'}])")
 
     done, flags, state, pages, asked, logs, _ = _run([EVENT], person=person, members=[part_mod.Member("차카타", "")])
     assert done.ok and done.by_person and flags == [False] * 4

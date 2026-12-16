@@ -966,6 +966,8 @@ def _ai_spent(ai: dict | None) -> tuple[int | None, str]:
 CONFERENCE_TAIL_RE = re.compile(r"\s*(?:학회\s*)?(?:등록비|참가비|참가\s*등록|등록|참가|참석|발표|학회참가)\s*(?:\(\s*\d+\s*명\s*\))?\s*$")
 SHORT_DAY_RE = re.compile(r"(?<![\d.])(\d{1,2})\s*[.월/]\s*(\d{1,2})\s*[.일]?(?![\d])")
 CONFERENCE_TEXT_CHARS = 40000
+CONFERENCE_SHEETS = 4             # 참여인력 이름을 찾아볼 엑셀(지원명단 · 지원내역 · 참가명단) 수
+PEOPLE_DOC_WORDS = ("명단", "내역", "참가", "참석", "확인서", "지원", "신청서")
 CONFERENCE_LABEL_RE = re.compile(r"(?:^|\n)[^\n]{0,6}?(?:학\s*술\s*대\s*회\s*명|학\s*회\s*명|대\s*회\s*명|행\s*사\s*명)\s*[:：]?\s*([^\n]{2,100})")
 # 주관단체 — 학회 등록 창의 '주관단체명*'(실측 2026-12-15 rcomm_0145_02). 공문 · 참가확인서 · 안내문의 '주관 · 주최' 칸
 ORGANIZER_LABEL_RE = re.compile(r"(?:^|\n)[^\n]{0,6}?(?:주\s*관\s*(?:단\s*체|기\s*관)?|주\s*최\s*(?:\s*[·/,및]\s*주\s*관)?(?:\s*기\s*관)?)(?![가-힣])"
@@ -1054,7 +1056,9 @@ def read_conference(item: "CardItem", read_text=pdf_text) -> Conference:
     out = Conference()
     texts = []
     docs = [p for p in item.files if p.lower().endswith(EVENT_DOC_SUFFIXES) and p not in item.receipts]
-    docs.sort(key=lambda p: (p != item.notice, p))
+    # 공문 다음은 참여자가 적힌 문서 — 지원명단 · 지원내역 · 참가명단 · 참가확인서(담당자 2026-12-16 "지원명단,내역, 참가명단 등 파일에서 참여인력이 없다면
+    # 청구종류를 기타로") — 읽을 문서 수(EVENT_DOC_FILES)에 걸려 빠지지 않게
+    docs.sort(key=lambda p: (p != item.notice, not any(w in os.path.basename(p) for w in PEOPLE_DOC_WORDS), p))
     for path in docs[:EVENT_DOC_FILES]:
         text = _doc_text(path, read_text, pages=4)
         if not text.strip():
@@ -1081,6 +1085,13 @@ def read_conference(item: "CardItem", read_text=pdf_text) -> Conference:
             out.docs.append(path)
     if not out.name:
         out.name, out.name_from = conference_name(item.title), "폴더 건명"
+    # 엑셀 명단(지원명단 · 지원내역 · 참가명단)도 — 참여인력 이름을 찾을 글로만(학회명 · 기간은 문서에서)
+    sheets = [p for p in item.files if p.lower().endswith(EXCEL_SUFFIXES) and not os.path.basename(p).startswith("~$")]
+    sheets.sort(key=lambda p: (not any(w in os.path.basename(p) for w in PEOPLE_DOC_WORDS), p))
+    for path in sheets[:CONFERENCE_SHEETS]:
+        text = _texts_for_numbers(path, read_text)
+        if text.strip():
+            texts.append(text)
     names = " ".join(os.path.basename(p) for p in item.files)
     out.text = (names + "\n" + "\n".join(texts))[:CONFERENCE_TEXT_CHARS]
     return out

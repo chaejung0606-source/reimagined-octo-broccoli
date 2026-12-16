@@ -21,15 +21,24 @@
   등록 칸: 학술행사명* `#CONF_NAME` · 주관단체명* `#CONF_ORG_NAME` · 개최기간* `#CONF_ST_DT` ~ `#CONF_ED_DT` · 개최국* `#NATION_CD`/`#NATION_NM`(기본 KR 한국) +
   `#btnNation` · 개최지* `#CONF_LOC` · **부실학회여부확인완료(*) `#INSF_SCTY_CHK_YN`** · [초기화] `#btn_listInit` · [저장] `#btn_save`.
 
+실측 둘(2026-12-16 09:50 ~ 09:51 — 담당자가 학회를 직접 등록하는 동안 앱이 저절로 남긴 화면 구조 8장): 담당자는 [등록] 칸에 학술행사명 · 주관단체명 ·
+개최기간 · 개최지를 넣고(개최국은 기본값 그대로) **부실학회여부확인완료는 체크하지 않은 채**(그 체크 칸은 등록 칸을 펼쳐도 숨어 있었다) 등록 칸의 [저장] →
+ERP 확인 창 '저장하시겠습니까?' · '저장되었습니다.' → 목록에 그 학회 한 줄(부실학회확인 N) → 그 줄을 체크하고 [확인]. 참여자 [행 추가] 는 혁신법 과제가 아니면
+**참여인력선택** `rcomm_0029_01.act`(#EMP_NM · #btn_search · JGM 체크(여럿, #CHK_GB=3) · [확인] #btnItem · 숨은 #RTN_FUNC=uf_rcomm_0010_01Params ·
+#START_DATE/#END_DATE = 오늘 — 그날 참여 중인 사람만 보이는 것으로 보임) — 열 k_EMP_NO · k_EMP_NM · k_BLNG_DEPT_NM · k_PART_TRM_DT.
+
 앱이 하는 것: 증빙 [등록] → 돋보기 → 개최기간(학회 기간 앞뒤 한 달, 모르면 사용일 둘레) · 학술행사명으로 [검색] → 학회명(띄어쓰기 · 대소문자 무시, 영문 낱말)과
-개최기간이 맞는 줄이 **하나로 확실할 때만** 체크 → [확인]. 없으면 [등록] 칸을 펼쳐 학술행사명 · 주관단체명 · 개최기간 · 개최지를 채우고 **부실학회 여부 확인
-체크와 등록 [저장] 은 사람이**(그 체크는 담당자가 학회를 확인했다는 표시라 앱이 대신하지 않는다) → [계속] 뒤 다시 찾아 고른다. 그다음 참여기간(고른 행사의
-개최기간 · 09:00 ~ 18:00) · 국외 학회면 '국외' · 참여자 — 결제 건 폴더에 이름이 나오는 참여인력만(card_erp.conference_people) [행 추가] 창에서 하나로 확실한
-줄 · [확인] → 학술행사참가 [저장]. 확실하지 않은 단계는 그 창을 열어 둔 채 노란 띠로 사람에게(한 번 작성하면 화면 구조가 저절로 남는다).
+개최기간이 맞는 줄이 **하나로 확실할 때만** 체크 → [확인]. 없으면 **담당자가 한 대로 앱이 등록한다**(담당자 2026-12-16 "학회참가는 내가 했던대로 만들거나
+검색해서 선택하면 됩니다"): [등록] 칸을 펼쳐 학술행사명 · 주관단체명 · 개최기간 · 개최지를 채우고 그 칸의 [저장](확인 창은 [확인]) → 다시 찾아 고른다.
+부실학회여부확인완료는 담당자처럼 체크하지 않는다(체크는 학회를 확인했다는 표시라 앱이 대신하지 않는다 — 신청 전 확인에 남김). 칸이 비어 있으면(학회명 ·
+주관단체 · 기간 · 장소를 폴더에서 못 읽음) 저장하지 않고 사람이 넣어 [저장] 한다. 그다음 참여기간(고른 행사의 개최기간 · 09:00 ~ 18:00) · 국외 학회면 '국외' ·
+참여자 — 결제 건 폴더에 이름이 나오는 참여인력만(card_erp.conference_people) [행 추가] 창에서 하나로 확실한 줄 · [확인] → 학술행사참가 [저장].
+확실하지 않은 단계는 그 창을 열어 둔 채 노란 띠로 사람에게(한 번 작성하면 화면 구조가 저절로 남는다).
 
 누르는 것(tests/test_safety.py): 증빙 [등록] · 돋보기 · [검색] · 고른 줄의 체크 · [확인](학술행사조회 #btn_cfrm · 사람 찾기 창 #btnItem 이나 글자 '확인') ·
-[등록](등록 칸을 펼치기만) · 참여자 [행 추가] · 국외 라디오 · 학술행사참가 [저장]. 값을 넣는 칸은 개최기간 · 검색 칸 · 등록 칸 넷 · 참여기간 · 사람 찾기 창의 검색 칸.
-[수정] · [삭제] · [초기화] · 등록 칸의 [저장] · 부실학회 체크 · 행 삭제 · 첨부는 없다. 이 모듈은 브라우저 도구를 들여오지 않는다 — card_erp 가 넘겨준 창만 쓴다.
+[등록](등록 칸을 펼침) · 등록 칸의 [저장](칸을 다 채웠을 때만) · 참여자 [행 추가] · 국외 라디오 · 학술행사참가 [저장]. 값을 넣는 칸은 개최기간 · 검색 칸 ·
+등록 칸 넷 · 참여기간 · 사람 찾기 창의 검색 칸. [수정] · [삭제] · [초기화] · 부실학회 체크 · 개최국 돋보기 · 행 삭제 · 첨부는 없다. 이 모듈은 브라우저 도구를
+들여오지 않는다 — card_erp 가 넘겨준 창만 쓴다.
 """
 from __future__ import annotations
 
@@ -50,12 +59,13 @@ MAX_ASKS = 3
 EVIDENCE_ID = "btn_addEvid"          # 카드청구 작성 화면 증빙 [등록] → 학술행사참가
 CONF_SEARCH_ID = "btnConfSearch"     # 학술행사참가 행사명 돋보기 → 학술행사조회
 SEARCH_ID = "btn_search"             # 학술행사조회 [검색]
-REGISTER_ID = "btn_reg"              # 학술행사조회 [등록] — 등록 칸을 펼칠 뿐(저장은 등록 칸의 [저장], 사람이)
+REGISTER_ID = "btn_reg"              # 학술행사조회 [등록] — 등록 칸을 펼칠 뿐(저장은 등록 칸의 [저장])
 CONFIRM_ID = "btn_cfrm"              # 학술행사조회 [확인]
 PART_ADD_ID = "btnRowAdd"            # 학술행사참가 참여자 [행 추가]
 PART_CONFIRM_ID = "btnItem"          # 참여인력선택 [확인](실측 2026-11-11 — 같은 창이면)
 FOREIGN_ID = "DAF_CD2"               # 학술행사참가 '국외'
-SAVE_ID = "btn_save"                 # 학술행사참가 [저장](이 창에서만 — 학술행사조회 창의 같은 id 는 등록 칸의 [저장])
+SAVE_ID = "btn_save"                 # 학술행사참가 [저장] — 학술행사조회 창의 같은 id 는 등록 칸의 [저장](REGISTER_SAVE_ID)
+REGISTER_SAVE_ID = SAVE_ID           # 학술행사조회 등록 칸의 [저장] — 칸 넷을 다 채웠을 때만(담당자 2026-12-16 "내가 했던대로 만들거나")
 ALLOWED_IDS = frozenset({EVIDENCE_ID, CONF_SEARCH_ID, SEARCH_ID, REGISTER_ID, CONFIRM_ID, PART_ADD_ID, PART_CONFIRM_ID, FOREIGN_ID, SAVE_ID})
 FORBIDDEN_IDS = ("btn_mod", "btn_del", "btn_listInit", "btnRowDel", "INSF_SCTY_CHK_YN", "btnNation", "btnEmpNm", "appendFile", "appendFile1",
                  "delFile", "delFile1")
@@ -71,9 +81,12 @@ ENTRY_PROBE_JS = """() => !!(document.querySelector('#CONF_NAME') && document.qu
   && document.querySelector('#CONF_ENT_ST_DT') && document.querySelector('#btn_save'))"""
 SEARCH_PROBE_JS = """() => !!(document.querySelector('#SEARCH_NM') && document.querySelector('#btn_cfrm')
   && document.querySelector('#btn_reg') && document.querySelector('#START_DATE'))"""
-# 참여자 [행 추가] 로 뜬 사람 찾기 창 — 숨은 #RTN_FUNC 가 있고 학술행사 · 회의록 · 카드청구 화면이 아닌 창(그 창의 모양은 아직 못 봤다)
+# 참여자 [행 추가] 로 뜬 사람 찾기 창 — 숨은 #RTN_FUNC 가 있고 학술행사 · 회의록 · 카드청구 화면이 아닌 창(혁신법 과제가 아니면 참여인력선택 rcomm_0029_01)
 PERSON_PROBE_JS = """() => !!(document.querySelector('#RTN_FUNC') && !document.querySelector('#CONF_ENT_ST_DT')
   && !document.querySelector('#btn_cfrm') && !document.querySelector('#CFRC_PLCE') && !document.querySelector('#PROC_TYP_CD'))"""
+# 학회참가의 참여인력선택(rcomm_0029_01, 실측 2026-12-16) — 성명 검색 칸 · [확인] #btnItem · 고르기 방식 #CHK_GB
+PART29_PROBE_JS = """() => !!(document.querySelector('#EMP_NM') && document.querySelector('#btnItem') && document.querySelector('#CHK_GB')
+  && document.querySelector('#RTN_FUNC'))"""
 # 참여자 표의 이름들 — 본뜸 줄(숨김)은 값이 비어 있다
 PART_NAMES_JS = """() => Array.from(document.querySelectorAll('#partInfo input[name=EMP_NM], input[name=EMP_NM]'))
   .map(e => (e.value || '').trim()).filter(x => x)"""
@@ -353,7 +366,7 @@ def _chosen(entry) -> bool:
 
 def _choose(entry, item: card.CardItem, conf: card.Conference, shop: str, result: Result, log, ask: Ask, wait,
             messages: list[str]) -> tuple[bool, str]:
-    """학회를 찾아 고른다 — 있으면 앱이, 없으면 등록 칸을 채워 사람이 [저장] 한 뒤 다시 찾는다."""
+    """학회를 찾아 고른다 — 있으면 앱이, 없으면 등록 칸을 채워 [저장](칸을 다 채웠을 때 — 아니면 사람이) 한 뒤 다시 찾는다."""
     popup, why = open_popup(entry, entry, CONF_SEARCH_ID, SEARCH_PROBE_JS, log)   # 학술행사조회는 학술행사참가 창이 연다
     if popup is None or not wait_until(lambda: popup.evaluate(SEARCH_PROBE_JS) is True, wait, tries=40):
         return _ask_until(lambda: (_chosen(entry), "학회를 고르지 않음"), ask,
@@ -391,14 +404,44 @@ def _choose(entry, item: card.CardItem, conf: card.Conference, shop: str, result
             filled = [k for k, v in values.items() if _set(popup, "text", k, v)]
     log(f"  학술행사조회에 맞는 행사가 없어 [등록] 칸을 채움 — {len(filled)}칸" + (f" · 빈 칸 {', '.join(missing)}" if missing else ""))
     result.review.extend(review)
-    result.by_person = True
     shown = " · ".join(f"{label} '{values[k]}'" for k, label in (("CONF_NAME", "학술행사명"), ("CONF_ORG_NAME", "주관단체명"),
                                                                 ("CONF_LOC", "개최지")) if k in values)
     period = f"개최기간 {values['CONF_ST_DT']} ~ {values['CONF_ED_DT']}" if "CONF_ST_DT" in values else ""
-    gap = f" 비어 있는 칸({', '.join(missing)})을 공문 · 참가확인서를 보고 넣고," if missing else ""
-    asked = ask(f"{item.name}: 학술행사조회에 이 학회가 없어 앱이 [등록] 칸을 채웠습니다({' · '.join(x for x in (shown, period) if x)}).{gap} "
-                "부실학회가 아닌지 확인한 뒤 '부실학회여부확인완료' 를 체크하고 그 칸의 [저장] 을 누른 다음 [계속] — 앱이 등록된 학회를 찾아 고릅니다. "
-                "이미 다른 이름으로 등록돼 있으면 그 줄을 체크하고 [확인] 을 눌러도 됩니다.")
+    what = " · ".join(x for x in (shown, period) if x)
+    if opened.get("ok") and not missing and len(filled) == len(values):
+        # 담당자가 한 대로 — 칸을 채우고 등록 칸의 [저장](담당자 2026-12-16 "내가 했던대로 만들거나 검색해서 선택하면 됩니다").
+        # 부실학회여부확인완료는 담당자도 체크하지 않았다(실측 — 저장된 줄의 부실학회확인 N). 앱도 체크하지 않고 신청 전 확인에 남긴다
+        heard = len(messages)
+        with _listen(popup, messages, log, "학술행사조회 창"):
+            saved = _click(popup, REGISTER_SAVE_ID)
+            if saved.get("ok"):
+                log("  학술행사조회 등록 칸의 [저장] 누름 — 앱이 학회를 등록합니다")
+                # '저장하시겠습니까?' 뒤의 알림 — '저장되었습니다.' 이거나 ERP 의 검사 알림(필수값 · 부실학회 …)이 오면 더 기다리지 않는다
+                wait_until(lambda: any("저장하시겠" not in m for m in messages[heard:]) or popup.is_closed(), wait, tries=20, step=0.5)
+                wait(0.6)
+        said = " / ".join(messages[heard:][-3:])
+        if saved.get("ok") and any("저장되었" in m or "저장 되었" in m for m in messages[heard:]):
+            result.lines.append(f"학회: 학술행사조회에 없어 앱이 등록했습니다({what})")
+            result.review.append(f"학술행사 '{conf.name}'({what})을(를) 앱이 학술행사조회에 새로 등록했습니다 — '부실학회여부확인완료' 는 체크하지 "
+                                 "않았습니다(담당자가 등록할 때처럼). 학회 정보 · 부실학회 여부를 확인하세요")
+            if not popup.is_closed():
+                ok, note = find()
+                if ok:
+                    return True, note
+            return _ask_until(lambda: (_chosen(entry), "학회를 고르지 않음"), ask,
+                              lambda w: f"{item.name}: 앱이 학회를 등록했지만({what}) 목록에서 찾지 못했습니다({note}). 학술행사조회 창에서 그 학회를 체크하고 "
+                                        "[확인] 을 누른 뒤 [계속].", wait)
+        log("  학회 등록이 끝나지 않음 — " + (said or ("ERP 알림 없음" if saved.get("ok") else "[저장] 을 누르지 못함: " + str(saved.get("why", "")))))
+        result.by_person = True
+        asked = ask(f"{item.name}: 학술행사조회에 이 학회가 없어 앱이 [등록] 칸을 채우고({what}) [저장] 했지만 등록되지 않았습니다"
+                    f"(ERP: {said or '알림 없음'}). 등록 칸을 확인해 고치고 [저장] 한 다음 [계속] — 앱이 등록된 학회를 찾아 고릅니다. "
+                    "이미 다른 이름으로 등록돼 있으면 그 줄을 체크하고 [확인] 을 눌러도 됩니다.")
+    else:
+        result.by_person = True
+        gap = f" 비어 있는 칸({', '.join(missing)})을 공문 · 참가확인서를 보고 넣고," if missing else " 칸을 확인하고,"
+        asked = ask(f"{item.name}: 학술행사조회에 이 학회가 없어 앱이 [등록] 칸을 채웠습니다({what or '채운 칸 없음'}).{gap} "
+                    "그 칸의 [저장] 을 누른 다음 [계속] — 앱이 등록된 학회를 찾아 고릅니다. "
+                    "이미 다른 이름으로 등록돼 있으면 그 줄을 체크하고 [확인] 을 눌러도 됩니다.")
     if not asked:
         return False, "학회 등록을 기다리다 멈춤"
     if _chosen(entry):                                  # 사람이 직접 골라 [확인] 했다
@@ -433,12 +476,13 @@ def _participation(entry, conf: card.Conference, result: Result, log) -> None:
 
 
 def _person_rows(popup, wait) -> tuple[str, list[dict]]:
-    """뜬 사람 찾기 창의 종류와 줄 — 'part'(참여인력선택, 실측) · 'multi'(인적정보조회, 실측) · 'list'(사번 · 성명 열이 있는 목록) · ''(모름)."""
+    """뜬 사람 찾기 창의 종류와 줄 — 'part'(참여인력선택 — 회의록등록의 rcomm_0071_02 · 학회참가의 rcomm_0029_01, 실측) ·
+    'multi'(인적정보조회, 실측) · 'list'(사번 · 성명 열이 있는 목록) · ''(모름)."""
     kind = ""
 
     def ready() -> bool:
         nonlocal kind
-        if popup.evaluate(attendees.PART_PROBE_JS) is True:
+        if popup.evaluate(attendees.PART_PROBE_JS) is True or popup.evaluate(PART29_PROBE_JS) is True:
             kind = "part"
         elif popup.evaluate(attendees.MULTI_PROBE_JS) is True:
             kind = "multi"
@@ -511,7 +555,7 @@ def _add_people(entry, people: list[part_mod.Member], log, wait, result: Result)
 
 def fill(page, frame, item: card.CardItem, people: list[part_mod.Member], log: Callable[[str], None], ask: Ask, wait,
          messages: list[str], shop: str = "") -> Result:
-    """(97) 학회참가 증빙을 작성한다 — 학회 고르기(없으면 등록 칸을 채워 사람이 [저장]) → 참여기간 → 참여자(참여인력만) → [저장]."""
+    """(97) 학회참가 증빙을 작성한다 — 학회 고르기(없으면 앱이 등록 칸을 채워 [저장]) → 참여기간 → 참여자(참여인력만) → [저장]."""
     result = Result()
     conf = item.conference or card.Conference()
     _close_leftovers(page, log)

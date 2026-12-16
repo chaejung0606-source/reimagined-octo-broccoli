@@ -31,7 +31,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from . import attach, attendees, card, conference, participants as part_mod
+from . import attach, attendees, card, conference, participants as part_mod, skip
 from .form import DB_ERROR, FRAME_VISIBLE_JS, SAVE_AGAIN, SAVE_AGAIN_WAIT, SET_SELECT_JS, SET_TEXT_JS, read_state, save_draft
 from .payee import CLICK_ID_JS, ROWS_JS, close_stale, find_popup, open_popup, wait_closed, wait_until
 from .schema import CATEGORY_CODES, parse_amount
@@ -431,6 +431,21 @@ def conference_people(item: card.CardItem, members: list[part_mod.Member]) -> tu
     return out, "참여인력 명단에 있는 사람 가운데 결제 건 폴더의 파일 이름 · 문서에 이름이 나오는 사람"
 
 
+def conference_other(item: card.CardItem, members: list[part_mod.Member]) -> str:
+    """(97) 학회참가인데 결제 건 폴더의 파일(지원명단 · 지원내역 · 참가명단 · 참가확인서 · 공문 · 파일 이름)에 참여인력 이름이 하나도 없으면
+    (90) 기타로 넣을 까닭 — 아니면 ''. 담당자 2026-12-16 "내가 청구종류를 학회참가라고 적었는데 지원명단,내역, 참가명단 등 파일에서 참여인력이
+    없다면 청구종류를 기타로 선택하고 저장해주세요"(학회참가의 참여자는 참여인력만 넣을 수 있다 — 2026-12-14). 참여인력 명단(설정의 참여연구원 명단 ·
+    앱이 기억한 ERP 참여인력 목록)을 모르면 가리지 못해 '' — 학회참가 그대로. 미리 보기에서 사람이 청구구분을 고쳐 둔 건도 그대로."""
+    from . import card_edits
+    if item.req_div != "97" or not members or item.req_div_from == card_edits.FROM_TEXT:
+        return ""
+    people, _how = conference_people(item, members)
+    if people:
+        return ""
+    return (f"폴더 이름은 (97) 학회참가지만 결제 건 폴더의 파일(지원명단 · 지원내역 · 참가명단 · 참가확인서 · 공문)에 참여인력 {len(members)}명 "
+            "가운데 이름이 나오는 사람이 없어 (90) 기타로 넣음")
+
+
 def _conference_entries(item: card.CardItem, members: list[part_mod.Member]) -> list[Entry]:
     conf = item.conference or card.Conference()
     people, how = conference_people(item, members)
@@ -445,9 +460,10 @@ def _conference_entries(item: card.CardItem, members: list[part_mod.Member]) -> 
         out.append(Entry("참여자(참여인력)", f"{len(people)}명: " + ", ".join(p.name + (f"({p.emp_no})" if p.emp_no else "") for p in people)
                          if people else "0명", how,
                          "" if people else "폴더의 파일 이름 · 문서에 참여인력 이름이 없음 — 참가확인서 이름을 '이름_참가확인서' 꼴로 두면 찾음"))
-    out.append(Entry("증빙", "[등록] → 학회 검색(있으면 선택, 없으면 [등록] 으로 학회 정보를 넣고 등록) → 참여자(참여인력만)",
-                     "사람이 작성(창 미실측)",
-                     "노란 띠가 뜨면 위 값으로 직접 하고 [계속] — 그동안 앱이 그 창들의 화면 구조를 저절로 남깁니다([로그 보내기] 로 보내면 다음부터 앱이 함)"))
+    out.append(Entry("증빙", "[등록] → 학회 검색(있으면 고름, 없으면 위 값으로 학회를 등록한 뒤 고름) → 참여기간 · 참여자(참여인력만) → [저장]",
+                     "앱이 작성(학술행사참가 창)",
+                     "" if conf.name and conf.start and conf.place else
+                     "학회를 새로 등록해야 하면 비어 있는 칸(?)은 노란 띠에서 직접 넣고 등록 칸의 [저장]"))
     return out
 
 
@@ -464,11 +480,16 @@ def plan_item(item: card.CardItem, index: int, members: list[part_mod.Member] | 
                          pick_check))
     entries.append(Entry("비목", CATEGORY_CODES.get(item.code, "?"), f"청구서 폴더 이름 '{item.code}_'" if item.code else "",
                          "" if item.code else "비목을 모름 — 청구서 폴더 이름을 'NN_' 으로 시작하게"))
-    entries.append(Entry("청구구분", item.req_div_name or "?", item.req_div_from, "" if item.req_div else "청구구분을 모름"))
+    other = conference_other(item, members or [])
+    div = "90" if other else item.req_div
+    div_name = f"(90) {card.REQ_DIV_NAMES.get('90', '기타')}" if other else item.req_div_name
+    entries.append(Entry("청구구분", div_name or "?", other or item.req_div_from, "" if div else "청구구분을 모름"))
+    if other:
+        result.review.append(other + " — 학회참가로 넣을 것이면 참가확인서 · 명단 파일 이름에 참여인력 이름(예: '이름_참가확인서')을 넣고 [다시 읽기]")
     lines.append(f"결제 건: 사용일 {item.used:%Y-%m-%d} · {item.amount:,}원" if item.used and item.amount is not None
                  else "결제 건: " + " · ".join(item.blocking()))
-    lines.append(f"비목 {CATEGORY_CODES.get(item.code, '?')} → 청구구분 {item.req_div_name or '?'}")
-    if item.req_div == "90":
+    lines.append(f"비목 {CATEGORY_CODES.get(item.code, '?')} → 청구구분 {div_name or '?'}")
+    if div == "90":
         lines.append(f"청구내역: {item.summary}")
         entries.append(Entry("청구내역", item.summary, "건명"))
     elif item.req_div == "17":
@@ -509,7 +530,7 @@ def plan_item(item: card.CardItem, index: int, members: list[part_mod.Member] | 
         entries.extend(conf_entries)
         for e in conf_entries[:4]:
             lines.append(f"{e.label}: {e.value}")
-        lines.append("학회참가: 앱이 청구구분을 고르고, 증빙 [등록] 창은 사람이 위 값으로 작성 (창 미실측 — 앱이 화면 구조를 저절로 남김)")
+        lines.append("학회참가: 앱이 증빙 [등록] 창을 작성 — 학회를 찾아 고르고(없으면 등록) 참여기간 · 참여자(참여인력만)를 넣어 [저장]")
         lines.append(f"청구내역: 증빙이 채운 글 앞에 {item.line_code or '?'}_ — 증빙이 없으면 {item.summary}")
         entries.append(Entry("청구내역", f"{item.line_code or '?'}_ + 증빙이 채운 글 (증빙이 없으면 '{item.summary}')", "청구서의 비목"))
     elif item.req_div:
@@ -858,6 +879,8 @@ def _run(page, frame, job, sheet, summary, log, ask, wait, live, should_stop, on
         key, why = plan[i]
         log("  %d. %s → %s" % (i + 1, items[i].name, ("줄 %s (%s)" % (key, why)) if key is not None else why))
 
+    # 노란 띠에 [이 건 넘기기](담당자 2026-12-16 — claims/skip.py) — 그 결제 건의 첨부 · 증빙이 작성 화면에 아직 없을 때만
+    item_ask = skip.offering(ask, lambda: _clean_line(frame))
     for i in pending:
         if should_stop():
             report.stopped = True
@@ -867,7 +890,10 @@ def _run(page, frame, job, sheet, summary, log, ask, wait, live, should_stop, on
         notify(i, "running", "")
         live.clear()
         try:
-            ok, note = _run_item(page, frame, job, sheet, item, i, plan[i], summary, log, ask, wait, live, result, members, watch)
+            ok, note = _run_item(page, frame, job, sheet, item, i, plan[i], summary, log, item_ask, wait, live, result, members, watch)
+        except skip.SkipItem:
+            ok, note = _after_skip(page, frame, item, log)
+            result.lines.append(note)
         except Exception as error:  # noqa: BLE001 — 한 건에서 터져도 어디까지 됐는지는 알려 준다
             log("카드청구 오류(%s)\n%s" % (item.name, traceback.format_exc()))
             ok, note = False, "오류: " + (str(error).splitlines()[0][:100] if str(error) else type(error).__name__)
@@ -908,6 +934,41 @@ def _run(page, frame, job, sheet, summary, log, ask, wait, live, should_stop, on
     for line in report.review_items():
         log("  신청 전 확인: " + line)
     return report
+
+
+def _clean_line(frame) -> bool:
+    """작성 화면에 [저장] 하지 않은 그 결제 건의 첨부 · 붙은 증빙이 없나 — 있으면 넘기지 않는다(다음 결제 건의 [저장] 에 함께 저장된다)."""
+    return attach.file_count(frame) == 0 and not _link(frame, "REQ_DIV_LNK")
+
+
+SKIP_POPUPS = (("MINUTES", "회의록등록 창"), ("PART", "참여인력선택 창"), ("MULTI", "인적정보조회 창"), ("PART29", "참여인력선택 창"),
+               ("CONF_SEARCH", "학술행사조회 창"), ("CONF_ENTRY", "학술행사참가 창"), ("ATTACH", "파일등록 창"))
+
+
+def _after_skip(page, frame, item: card.CardItem, log) -> tuple[object, str]:
+    """[이 건 넘기기] 뒤 — 그 결제 건에서 앱이 연 창을 닫고(창 닫기 — ERP 단추가 아니다) 작성 화면에 그 건의 첨부 · 증빙이 없으면 넘긴다.
+    띠가 떠 있는 동안 사람이 첨부 · 증빙을 넣었으면 넘기지 않고 멈춘다(다음 결제 건과 섞이지 않게)."""
+    probes = {"MINUTES": MINUTES_PROBE_JS, "PART": attendees.PART_PROBE_JS, "MULTI": attendees.MULTI_PROBE_JS,
+              "PART29": conference.PART29_PROBE_JS, "CONF_SEARCH": conference.SEARCH_PROBE_JS, "CONF_ENTRY": conference.ENTRY_PROBE_JS,
+              "ATTACH": attach.POPUP_PROBE_JS}
+    if page is not None:
+        for key, what in SKIP_POPUPS:
+            for _round in range(3):                 # 같은 종류의 창이 둘 남았을 수도 있다
+                popup = find_popup(page.context, probes[key])
+                if popup is None:
+                    break
+                close_stale(popup, lambda _m: None, what)
+    try:
+        clean = _clean_line(frame)
+    except Exception:  # noqa: BLE001 — 화면을 못 읽으면 넘기지 않는다
+        clean = False
+    if not clean:
+        log(f"[이 건 넘기기] — {item.name}: 작성 화면에 이 건의 첨부(또는 증빙)가 이미 들어가 있어 넘기지 않고 멈춥니다")
+        return False, ("넘기려 했지만 작성 화면에 이 건의 첨부(또는 증빙)가 이미 들어가 있어 멈춤 — 이 건을 마저 넣고 [저장] 하거나 "
+                       "그 첨부 · 증빙을 지운 뒤 다시 누르세요")
+    item.status = "skipped"                 # 다음에 누르면 이 결제 건 폴더만 다시 읽고(화면) 남은 건과 함께 넣는다. 기록하지 않는다
+    log(f"[이 건 넘기기] — {item.name}: 넘기고 다음 결제 건부터 넣습니다")
+    return "skipped", skip.SKIPPED_NOTE
 
 
 def _settle_choice(frame, item: card.CardItem, key, why: str, ask: Ask, wait, result: ItemResult,
@@ -1026,7 +1087,13 @@ def _run_item(page, frame, job, sheet, item: card.CardItem, index: int, planned:
     if not ok:
         return False, why
 
-    # 2. 비목 → 청구구분(비목을 먼저 골라야 청구구분이 살아난다)
+    # 2. 비목 → 청구구분(비목을 먼저 골라야 청구구분이 살아난다).
+    # (97) 학회참가인데 폴더의 지원명단 · 참가명단 … 에 참여인력이 없으면 (90) 기타로(담당자 2026-12-16 — conference_other)
+    other = conference_other(item, members or [])
+    if other:
+        item.req_div, item.req_div_from = "90", other
+        log("청구구분을 (90) 기타로 — " + other)
+        result.review.append(other + " — 학회참가로 넣을 것이었으면 ERP 에서 청구구분 · 증빙을 고치세요")
     category = CATEGORY_CODES.get(sheet.code, "")
     done = _set(frame, "select", "PAY_EXP_CD", category)
     if not done.get("ok"):
@@ -1225,17 +1292,34 @@ def _conference(page, frame, item: card.CardItem, log, ask: Ask, wait, messages:
     result.review.extend(done.review)
     if done.fallback:
         log("  " + done.why + " — 사람에게 넘깁니다")
-        ok, why, needs = _conference_by_person(frame, item, ask, wait, members)
+        ok, why, needs = _conference_by_person(frame, item, ask, wait, members, log)
         return ok, why, needs, True
     if not done.ok:
+        if "멈춤" not in done.why and _switched_to_other(frame, item, log):     # [멈추기] 를 눌렀으면 그대로 멈춘다
+            return True, "", False, True
         return False, done.why, True, done.by_person
     wait_until(lambda: bool(_link(frame, "REQ_DIV_LNK")), wait, tries=12, step=0.5)
-    ok, why = _ask_until(lambda: (bool(_link(frame, "REQ_DIV_LNK")), "증빙이 아직 없음"), ask,
-                         lambda w: f"{item.name}: 학술행사참가를 저장했는데 작성 화면에 {w}. 확인한 뒤 [계속].", wait)
-    return ok, why, True, done.by_person
+    ok, why = _ask_until(lambda: (bool(_link(frame, "REQ_DIV_LNK")) or _switched_to_other(frame, item, log), "증빙이 아직 없음"), ask,
+                         lambda w: f"{item.name}: 학술행사참가를 저장했는데 작성 화면에 {w}. 확인한 뒤 [계속]"
+                                   "(참여인력이 없는 건이면 청구구분을 (90) 기타로 바꾸고 [계속]).", wait)
+    return ok, why, item.req_div != "90", done.by_person
 
 
-def _conference_by_person(frame, item: card.CardItem, ask: Ask, wait, members) -> tuple[bool, str, bool]:
+def _switched_to_other(frame, item: card.CardItem, log) -> bool:
+    """사람이 노란 띠에서 청구구분을 (90) 기타로 바꿨는지 — 참여인력이 없는 학회참가는 기타로 넣는다(담당자 2026-12-16). 2026-12-16 실제: 담당자가
+    (90) 으로 바꿔 저장했는데 앱은 학회참가 증빙만 기다려 '증빙이 아직 없음' 으로 멈췄다. 바꿨으면 이 결제 건을 (90) 으로 보고 이어 간다."""
+    try:
+        now = str(frame.evaluate(REQ_DIV_JS).get("value", ""))
+    except Exception:  # noqa: BLE001
+        return False
+    if now != "90" or item.req_div == "90":
+        return item.req_div == "90" and now == "90"
+    item.req_div, item.req_div_from = "90", "노란 띠에서 사람이 (90) 기타로 바꿈"
+    log("  청구구분이 (90) 기타로 바뀌어 있어 학회참가 증빙 없이 이어 갑니다")
+    return True
+
+
+def _conference_by_person(frame, item: card.CardItem, ask: Ask, wait, members, log=lambda _m: None) -> tuple[bool, str, bool]:
     """(97) 학회참가 — 앱은 청구구분을 골랐다. 증빙 [등록] 창(학회 검색 · 학회 등록 · 참여자)은 미실측이라 사람이 넣는다 — 넣을 값(학회명 · 기간 · 장소 ·
     참여인력)을 노란 띠에 보인다. 증빙 단추가 안 보이면 (90) 처럼 증빙 없이 간다. 다 됐는지는 #REQ_DIV_LNK(붙은 증빙)로 본다."""
     wait(0.3)
@@ -1251,12 +1335,12 @@ def _conference_by_person(frame, item: card.CardItem, ask: Ask, wait, members) -
            "폴더에서 참여인력 이름을 못 찾음 — 참여인력만 직접" if members else "참여인력 명단이 없어 못 정함 — 참여인력만 직접")
     info = " · ".join(x for x in (f"학회명 '{conf.name}'" if conf.name else "", f"기간 {conf.period}" if conf.period else "",
                                   f"장소 {conf.place}" if conf.place else "") if x)
-    ok, why = _ask_until(lambda: (bool(_link(frame, "REQ_DIV_LNK")), "증빙이 아직 없음"), ask,
+    ok, why = _ask_until(lambda: (bool(_link(frame, "REQ_DIV_LNK")) or _switched_to_other(frame, item, log), "증빙이 아직 없음"), ask,
                          lambda w: (f"{item.name}: 학회참가 — {w}. 증빙 [등록] 을 눌러 학회를 검색해 있으면 고르고, 없으면 [등록] 으로 학회 정보"
                                     f"({info or '공문 · 참가확인서를 보고'})를 넣어 등록한 뒤 고르세요. 참여자는 참여인력만: {who}. "
-                                    "그 창을 저장한 뒤 [계속]. " + WATCH_NOTE),
+                                    "그 창을 저장한 뒤 [계속](참여인력이 없는 건이면 청구구분을 (90) 기타로 바꾸고 [계속]). " + WATCH_NOTE),
                          wait)
-    return ok, why, True
+    return ok, why, item.req_div != "90"
 
 
 def _goods_by_person(frame, item: card.CardItem, ask: Ask, wait) -> tuple[bool, str]:

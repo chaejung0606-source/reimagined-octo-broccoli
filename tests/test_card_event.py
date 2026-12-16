@@ -174,7 +174,7 @@ def test_conference_payment_reads_name_period_place_and_only_participants(tmp_pa
     assert labels["학회명"].value.startswith("2026 한국컴퓨터종합학술대회")
     assert labels["기간"].value == "2026-10-21 ~ 2026-10-23"
     assert labels["참여자(참여인력)"].value.startswith("2명")
-    assert "직접" in labels["증빙"].check or "노란 띠" in labels["증빙"].check
+    assert "앱이 작성" in labels["증빙"].source and not labels["증빙"].check       # 학회 · 기간 · 장소를 다 읽었으면 앱이 증빙 창을 작성(2026-12-16)
     # 참여인력 명단이 없으면 참여자를 정할 수 없다고 알린다(넣을 때 사람이)
     none = card_erp.plan_item(item, 0, [])
     assert "명단" in {e.label: e for e in none.entries}["참여자(참여인력)"].check
