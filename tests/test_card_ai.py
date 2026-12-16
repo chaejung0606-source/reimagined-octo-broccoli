@@ -201,8 +201,10 @@ def test_read_runs_claude_on_the_listed_files_and_returns_clean_data(tmp_path, m
     data = card_ai.read(str(folder), files, model="")
     assert data["receipts"][0]["amount"] == 160000 and data["meeting"]["place"] == "공학관 세미나실"
     args, kwargs, prompt = calls[0]
-    assert kwargs["cwd"] == str(folder) and "--add-dir" in args and "PowerShell" in args[args.index("--allowedTools") + 1]
-    assert f"- {RECEIPT_JPG}" in prompt and f"- {MINUTES_PDF}" in prompt and "옛 영수증" not in prompt   # '기타' 폴더는 넘기지 않는다
+    # 작업 폴더는 임시 폴더, 결제 건 폴더는 --add-dir 로 읽기만(2026-12-16 — AI 가 푼 파일이 증빙 폴더에 남지 않게)
+    assert kwargs["cwd"] != str(folder) and args[args.index("--add-dir") + 1] == str(folder)
+    assert "PowerShell" in args[args.index("--allowedTools") + 1]
+    assert f"- {folder / RECEIPT_JPG}" in prompt and f"- {folder / MINUTES_PDF}" in prompt and "옛 영수증" not in prompt   # '기타' 폴더는 넘기지 않는다
     assert "지어내지 마세요" in prompt and "회의장소" in prompt
 
     def nothing(args, **kwargs):
@@ -258,6 +260,12 @@ def test_claim_page_reads_with_ai_in_the_background_and_reloads(tmp_path, monkey
     assert read_calls == ["261012_(17)_가나다"] and not page._ai_reading
     log = page.log_view.toPlainText()
     assert "AI(Claude Code)로 읽습니다" in log and "영수증 1장 · 금액 있음" in log and "가나다카페" not in log and "학생1" not in log
+    # 실행 기록(_실행로그.txt)에도 — 왜 AI 에 맡겼는지(읽은 적 없음) · 결제 건마다 금액(출처). [로그 보내기] 로 보게(2026-12-16)
+    from claim_downloader import settings
+    run_log = settings.log_path().read_text(encoding="utf-8")
+    assert "카드: AI 에 맡기는 결제 건 1건" in run_log and "261012_(17)_가나다: 금액 · 회의 내용 — 읽은 적 없음" in run_log
+    assert "261012_(17)_가나다: 160,000원(영수증(AI 로 읽음)) · AI: 영수증 1장 · 금액 있음" in run_log
+    assert "가나다카페" not in run_log and "학생1" not in run_log
     page.shutdown()
 
 

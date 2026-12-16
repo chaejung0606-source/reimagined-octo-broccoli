@@ -151,7 +151,8 @@ def test_an_older_ai_reading_without_a_receipt_is_read_once_more_only_when_the_a
 def test_the_prompt_points_at_every_page_and_the_picture_pages(tmp_path):
     folder = tmp_path / "f"
     text = card_ai.build_prompt(str(folder), [str(folder / MINUTES), str(folder / NOTICE)], "/tmp/x.json", {str(folder / MINUTES): [2, 3]})
-    assert f"- {MINUTES} (그림이 든 쪽: 2, 3)" in text and f"- {NOTICE}\n" in text
+    # 파일은 절대 경로로 — AI 는 임시 폴더에서 돈다(2026-12-16)
+    assert f"- {folder / MINUTES} (그림이 든 쪽: 2, 3)" in text and f"- {folder / NOTICE}\n" in text
     assert "모든 쪽을 보세요" in text and "회의록 · 결과보고 · 공문 PDF 의 뒤쪽" in text
     assert "* 로 가려져 있으면 빈 문자열" in text
     assert card_ai.clean({"receipts": [{"amount": "122,000", "cardLast4": "****"}]})["receipts"][0]["cardLast4"] == ""

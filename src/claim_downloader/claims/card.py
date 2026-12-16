@@ -1512,11 +1512,41 @@ def _skip_dir(name: str) -> bool:
     return name.startswith(".") or re.sub(r"\s+", "", name) in SKIP_DIRS
 
 
+# 한글(.hwpx) · 워드(.docx) 문서를 풀어 둔 폴더 — 증빙이 아니다. 전에는 카드 AI 읽기를 결제 건 폴더에서 돌려(작업 폴더) AI 가 문서를 풀면
+# 그 파일이 증빙 폴더에 남을 수 있었다(2026-12-16 — 파일 서명이 바뀌어 다시 읽고, 첨부에 섞일 수도 있었다). 이제 AI 는 임시 폴더에서 돈다(card_ai.read)
+UNPACKED_DIRS = ("Contents", "BinData", "META-INF", "Preview", "word", "_rels", "docProps", "customXml")
+UNPACKED_FILES = ("mimetype", "version.xml", "settings.xml", "[Content_Types].xml")
+
+
+def unpacked_document(path: str) -> bool:
+    """풀린 .hwpx · .docx 폴더인지 — 'mimetype' 파일과 Contents · BinData 폴더가 함께 있거나 '[Content_Types].xml' 이 있으면."""
+    try:
+        names = set(os.listdir(path))
+    except OSError:
+        return False
+    return ("mimetype" in names and bool({"Contents", "BinData"} & names)) or "[Content_Types].xml" in names
+
+
+def unpacked_dirs(folder: str) -> list[str]:
+    """결제 건 폴더 안에서 증빙으로 보지 않은 풀린 문서 폴더(폴더 안 상대 경로) — 미리 보기에 알린다."""
+    out = []
+    for root, dirs, _names in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not _skip_dir(d))
+        for d in list(dirs):
+            if unpacked_document(os.path.join(root, d)):
+                out.append(os.path.relpath(os.path.join(root, d), folder))
+                dirs.remove(d)
+    return out
+
+
 def _files_under(folder: str) -> list[str]:
     out = []
     for root, dirs, names in os.walk(folder):
-        dirs[:] = sorted(d for d in dirs if not _skip_dir(d))
-        out += [os.path.join(root, n) for n in sorted(names) if not n.startswith(("~$", ".")) and n != "Thumbs.db"]
+        spilled = unpacked_document(root)          # 결제 건 폴더 자체에 풀렸으면 그 안쪽 폴더 · 파일만 뺀다
+        dirs[:] = sorted(d for d in dirs if not _skip_dir(d) and not unpacked_document(os.path.join(root, d))
+                         and not (spilled and d in UNPACKED_DIRS))
+        out += [os.path.join(root, n) for n in sorted(names) if not n.startswith(("~$", ".")) and n != "Thumbs.db"
+                and not (spilled and n in UNPACKED_FILES)]
     return out
 
 
@@ -1623,6 +1653,10 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
         item.notes.append(f"사용일 {parsed.used:%m-%d} 이 결제 기간 밖")
     item.files = _files_under(folder)
     item.files_seen = files_mark(folder, item.files)
+    spilled = unpacked_dirs(folder)
+    if spilled:
+        item.notes.append("증빙으로 보지 않은 폴더: " + ", ".join(spilled) + " — 한글 · 워드 문서를 풀어 둔 폴더입니다(전의 AI 읽기가 남겼을 수 있음). "
+                          "필요 없으면 지워도 됩니다")
     pdfs = [p for p in item.files if p.lower().endswith(".pdf")]
     ai = ai_lookup(folder, item.files) if ai_lookup else None
     if ai is not None:

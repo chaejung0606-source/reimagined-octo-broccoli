@@ -8,8 +8,14 @@ AI 였고, 카드청구(card.py)는 그 회의록(.hwpx)의 '금액' 칸 글자�
   없는 건은 하지 않는다. 폴더 이름의 금액 · 영수증 PDF 글자 · 회의록 생성의 .hwpx 가 먼저다 — AI 는 그것들이 비운 자리만 채운다(card.read_item).
 - 무엇으로: 회의록 생성과 같은 Claude Code CLI(이 PC 에 로그인된 구독) — 실행 함수는 minutes/backends/claude_cli 것을 그대로 쓰고 프롬프트만 다르다.
   결제 건 폴더의 파일 이름을 하나하나 적어 넘기고('기타' 폴더는 넣지 않는다 — card._files_under) 그것만 읽게 한다.
-- 다시 읽지 않게: 결과를 `_카드AI읽기.json` 에 결제 건 폴더 · 파일 서명(이름 · 크기 · 고친 때)과 함께 남긴다. 파일을 바꾸거나 더하면 다시 읽는다.
+- 다시 읽지 않게: 결과를 `_카드AI읽기.json` 에 결제 건 폴더 · 파일 서명(이름 · 크기 · 고친 때) · 파일 목록과 함께 남긴다. 증빙(그림 · PDF ·
+  한글 · 워드)을 바꾸거나 더하면 다시 읽는다. 청구서 폴더 · 기간 폴더 이름을 바꿔 경로가 달라져도 결제 건 폴더 이름과 파일이 같으면 그 결과를
+  쓰고(`_find`), 엑셀 · 메모처럼 AI 가 읽지 않는 파일이 늘어도 그대로 쓴다(담당자 2026-12-16 "또 회의록에 첨부된 영수증 금액을 읽지 못하네요" ·
+  "같은 문제 반복되지 않도록" — 청구서 폴더 이름을 바꾼 뒤 앱을 다시 켜자 14건 중 13건을 처음부터 다시 읽느라 그동안 금액이 비어 보였다).
   그 파일에는 가맹점 · 참석자 이름이 들어 있어 저장소 · 배포 · CI 에서 뺀다(.gitignore · NEVER_PACK · ci.yml).
+- 결제 건 폴더에는 아무것도 쓰지 않게: Claude Code 는 임시 폴더에서 돌리고(작업 폴더 = 임시 폴더, 결제 건 폴더는 --add-dir 로 읽기만) 한글 ·
+  워드 문서의 본문 글과 안에 붙은 그림(회의록 생성이 '기타' 칸에 붙인 영수증)은 앱이 그 임시 폴더에 꺼내 준다(`unpack_documents`). 전에는 작업
+  폴더가 결제 건 폴더라 AI 가 문서를 풀면 그 파일이 증빙 폴더에 남아 파일 서명이 바뀌고(다시 읽기) 첨부에도 섞일 수 있었다.
 - 기록에는 이름 · 금액 같은 값을 남기지 않는다 — 몇 건을 읽었는지 · 무엇을 찾았는지(금액 있음 · 회의록 있음)만.
 
 Qt 없음. 부르는 곳: ui/card_ai_worker.py(뒤 스레드) · ui/pages/claim.py(_load_card — lookup 으로 캐시만 읽는다).
@@ -19,12 +25,15 @@ from __future__ import annotations
 import datetime as dt
 import glob
 import hashlib
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import traceback
+import zipfile
 
 from .. import settings
 from ..minutes.backends.claude_cli import _run_kwargs, claude_command, find_claude
@@ -47,7 +56,14 @@ MEETING_KEYS = ("start", "end", "place", "agenda", "content", "attendees")
 # 금액이 계획(공문 · 물품 표)뿐인 결제 건만 한 번 다시 읽는다(stale — card.read_item 이 정한다)
 # 4: 회의록 · 결과보고에 적힌 실제로 쓴 금액(spent — 예산 · 계획 · 지원 한도가 아닌 것)도 받는다(담당자 2026-12-15 "계획안 금액은 무시하고
 # 회의록이나 결과보고에 있는 금액을 중심으로"). 그 전 판이 영수증 금액을 못 읽은 결과는 금액을 아직 모르는 결제 건만 한 번 다시 읽는다
-PROMPT_V = 4
+# 5: 한글 · 워드 문서의 본문 글 · 안에 붙은 그림을 앱이 꺼내 주고 결제 건 폴더에는 아무것도 만들지 않게(2026-12-16). 그 전 판이 영수증 금액을
+# 못 읽은 결과는 금액을 아직 모르는 결제 건만 한 번 다시 읽는다 — 회의록(.hwpx)에 붙은 영수증 그림을 그때는 AI 가 직접 풀어야 했다
+PROMPT_V = 5
+# 앱이 꺼내 줄 문서 속 그림 — 이보다 작은 것은 로고 · 도장이라 넘기지 않는다
+PICTURE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp")
+PICTURE_MIN_BYTES = 8_000
+PICTURES_PER_DOC = 8
+DOC_TEXT_LIMIT = 40_000
 
 
 def cache_path():
@@ -74,19 +90,108 @@ def folder_key(folder: str) -> str:
     return os.path.normcase(os.path.normpath(folder))
 
 
+_MEMO: tuple | None = None     # (파일 표식, 읽은 항목) — 결제 건마다 lookup · miss_reason 이 부르므로 파일이 그대로면 다시 읽지 않는다
+
+
 def _load() -> dict:
+    """캐시 항목 — 읽기 전용으로 쓴다(고칠 때는 dict(_load()) 로 사본을). 뒤 스레드가 쓰는 동안 화면 스레드가 읽어도 섞이지 않게."""
+    global _MEMO
+    path = cache_path()
     try:
-        data = json.loads(cache_path().read_text(encoding="utf-8"))
+        stat = path.stat()
+    except OSError:
+        return {}
+    stamp = (str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    memo = _MEMO
+    if memo is not None and memo[0] == stamp:
+        return memo[1]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     items = data.get("items") if isinstance(data, dict) else None
-    return items if isinstance(items, dict) else {}
+    items = items if isinstance(items, dict) else {}
+    _MEMO = (stamp, items)
+    return items
+
+
+def file_marks(folder: str, files: list[str]) -> dict[str, list | None]:
+    """파일마다 (크기, 고친 때) — 폴더 안 상대 경로('/' 로)로. 캐시가 어느 파일로 읽었는지 남겨 무엇이 바뀌었는지 가린다."""
+    out: dict[str, list | None] = {}
+    for path in files:
+        rel = os.path.relpath(path, folder).replace(os.sep, "/")
+        try:
+            stat = os.stat(path)
+            out[rel] = [stat.st_size, int(stat.st_mtime)]
+        except OSError:
+            out[rel] = None
+    return out
+
+
+def _evidence(marks: dict) -> dict:
+    """AI 가 읽는 파일(그림 · PDF · 한글 · 워드)만 — 엑셀 · 메모가 늘거나 바뀐 것은 AI 가 읽은 것과 상관없다."""
+    return {rel: mark for rel, mark in marks.items() if rel.lower().endswith(MEDIA_SUFFIXES)}
+
+
+def _changes(recorded: dict, now: dict) -> str:
+    """읽은 때와 지금의 증빙이 어떻게 다른지 — 기록용(파일 이름 대신 수와 확장자만: 이름에 사람 이름이 든 파일이 있다)."""
+    old, new = _evidence(recorded), _evidence(now)
+    added = [k for k in new if k not in old]
+    gone = [k for k in old if k not in new]
+    edited = [k for k in new if k in old and new[k] != old[k]]
+
+    def kinds(names: list[str]) -> str:
+        counts: dict[str, int] = {}
+        for name in names:
+            ext = os.path.splitext(name)[1].lower() or "?"
+            counts[ext] = counts.get(ext, 0) + 1
+        return "(" + " ".join(f"{ext} {n}" for ext, n in sorted(counts.items())) + ")"
+
+    parts = [f"{label} {len(names)}개{kinds(names)}" for label, names in (("새 증빙", added), ("고친 증빙", edited), ("없어진 증빙", gone)) if names]
+    return " · ".join(parts) or "증빙은 그대로(다른 파일만 바뀜)"
+
+
+def _find(folder: str, files: list[str]) -> tuple[dict | None, str]:
+    """캐시에서 이 결제 건 폴더의 것 — (항목, 못 찾았으면 까닭). 경로가 같고 파일이 그대로 → 경로가 같고 증빙이 그대로 →
+    경로는 달라도(청구서 · 기간 폴더 이름을 바꿈) 결제 건 폴더 이름이 같고 파일(증빙)이 그대로인 것 차례로."""
+    items = _load()
+    key = folder_key(folder)
+    sig = signature(folder, files)
+    marks: dict | None = None
+    entry = items.get(key)
+    if isinstance(entry, dict):
+        if entry.get("sig") == sig:
+            return entry, ""
+        if isinstance(entry.get("files"), dict):
+            marks = file_marks(folder, files)
+            if _evidence(entry["files"]) and _evidence(entry["files"]) == _evidence(marks):
+                return entry, ""
+    name = os.path.basename(key)
+    for other_key, other in items.items():
+        if other_key == key or not isinstance(other, dict) or os.path.basename(other_key) != name:
+            continue
+        if other.get("sig") == sig:
+            return other, ""
+        if isinstance(other.get("files"), dict):
+            marks = marks if marks is not None else file_marks(folder, files)
+            if _evidence(other["files"]) and _evidence(other["files"]) == _evidence(marks):
+                return other, ""
+    if not isinstance(entry, dict):
+        return None, "읽은 적 없음"
+    if isinstance(entry.get("files"), dict):
+        return None, "읽은 뒤 바뀜: " + _changes(entry["files"], marks if marks is not None else file_marks(folder, files))
+    return None, "읽은 뒤 파일이 바뀜"
+
+
+def miss_reason(folder: str, files: list[str]) -> str:
+    """캐시를 못 쓴 까닭(기록용) — 쓸 수 있으면 ''."""
+    return _find(folder, files)[1]
 
 
 def lookup(folder: str, files: list[str]) -> dict | None:
     """그 결제 건 폴더를 전에 AI 로 읽었고 파일이 그대로면 그 결과. card.load_job(ai_lookup=…) 이 부른다 — 빠르다(파일 하나 읽기)."""
-    entry = _load().get(folder_key(folder))
-    if not isinstance(entry, dict) or entry.get("sig") != signature(folder, files):
+    entry, _why = _find(folder, files)
+    if entry is None:
         return None
     data = entry.get("data")
     if isinstance(data, dict) and data.get("meeting") is None and int(entry.get("pv") or 1) < 2 \
@@ -101,9 +206,9 @@ def lookup(folder: str, files: list[str]) -> dict | None:
 
 
 def remember(folder: str, files: list[str], data: dict) -> None:
-    items = _load()
+    items = dict(_load())
     items[folder_key(folder)] = {"sig": signature(folder, files), "at": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "data": data,
-                                 "pv": PROMPT_V}
+                                 "pv": PROMPT_V, "files": file_marks(folder, files)}
     if len(items) > CACHE_LIMIT:
         for old in sorted(items, key=lambda k: str(items[k].get("at", "")))[:len(items) - CACHE_LIMIT]:
             items.pop(old, None)
@@ -114,7 +219,7 @@ def remember(folder: str, files: list[str], data: dict) -> None:
 
 
 def forget(folder: str) -> None:
-    items = _load()
+    items = dict(_load())
     if items.pop(folder_key(folder), None) is not None:
         path = cache_path()
         tmp = path.with_name(path.name + ".tmp")
@@ -163,10 +268,76 @@ def picture_hints(files: list[str]) -> dict[str, list[int]]:
     return out
 
 
-def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str, list[int]] | None = None) -> str:
-    names = "\n".join("- " + os.path.relpath(p, folder)
+def _doc_text(z: zipfile.ZipFile, lower: str) -> str:
+    """한글(.hwpx) · 워드(.docx) 본문 글 — 문단마다 한 줄. 표 칸 글자도 문단이라 줄로 나온다."""
+    if lower.endswith(".hwpx"):
+        members = sorted((n for n in z.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)),
+                         key=lambda n: int(re.search(r"\d+", n.rsplit("/", 1)[-1]).group()))
+        para, tag = "hp:p", "hp:t"
+    else:
+        members, para, tag = [n for n in z.namelist() if n == "word/document.xml"], "w:p", "w:t"
+    lines = []
+    for member in members:
+        xml = z.read(member).decode("utf-8", "replace")
+        for chunk in re.split(rf"</{para}>", xml):
+            words = [html.unescape(re.sub(r"<[^>]+>", "", t)) for t in re.findall(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", chunk, re.S)]
+            line = "".join(words).strip()
+            if line:
+                lines.append(line)
+    return "\n".join(lines)[:DOC_TEXT_LIMIT]
+
+
+def unpack_documents(files: list[str], work: str) -> tuple[list[tuple[str, str, list[str]]], dict[str, str]]:
+    """한글 · 워드 문서의 본문 글과 안에 붙은 그림(회의록 생성이 '기타' 칸에 붙인 영수증 등)을 work 폴더에 꺼낸다 — AI 가 문서를 직접 풀지 않게.
+    돌려주는 것: [(문서, 본문 글 파일 또는 '', [그림 파일])] · {꺼낸 파일: 문서}. 꺼낸 파일 이름은 '문서N_…' — 문서 이름(사람 이름이 들기도)을 쓰지 않는다."""
+    out: list[tuple[str, str, list[str]]] = []
+    origin: dict[str, str] = {}
+    docs = [p for p in files if p.lower().endswith((".hwpx", ".docx"))]
+    for number, path in enumerate(docs, 1):
+        lower = path.lower()
+        text_path, pictures = "", []
+        try:
+            with zipfile.ZipFile(path) as z:
+                text = _doc_text(z, lower)
+                if text:
+                    text_path = os.path.join(work, f"문서{number}_본문.txt")
+                    with open(text_path, "w", encoding="utf-8") as f:
+                        f.write(text)
+                    origin[text_path] = path
+                inside = "BinData/" if lower.endswith(".hwpx") else "word/media/"
+                found = [i for i in z.infolist() if i.filename.startswith(inside) and i.filename.lower().endswith(PICTURE_SUFFIXES)
+                         and i.file_size >= PICTURE_MIN_BYTES]
+                found.sort(key=lambda i: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", i.filename)])
+                for k, info in enumerate(found[:PICTURES_PER_DOC], 1):
+                    picture = os.path.join(work, f"문서{number}_그림{k}{os.path.splitext(info.filename)[1].lower()}")
+                    with open(picture, "wb") as f:
+                        f.write(z.read(info))
+                    pictures.append(picture)
+                    origin[picture] = path
+        except Exception:  # noqa: BLE001 — 깨진 문서(압축 오류 · CRC)에서 멈추면 남은 결제 건을 못 읽고 '읽는 중' 에 멈춘다
+            pass                                # 못 풀면 AI 가 원본을 직접 연다(임시 폴더에서)
+        out.append((path, text_path, pictures))
+    return out, origin
+
+
+def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str, list[int]] | None = None,
+                 unpacked: list[tuple[str, str, list[str]]] | None = None, work: str = "") -> str:
+    names = "\n".join("- " + p
                       + (" (그림이 든 쪽: " + ", ".join(str(n) for n in (hints or {})[p][:12]) + ")" if p in (hints or {}) else "")
                       for p in files)
+    work = work or os.path.dirname(json_path)
+    opened = [(doc, text, pictures) for doc, text, pictures in unpacked or [] if text or pictures]
+    closed = [doc for doc, text, pictures in unpacked or [] if not (text or pictures)]
+    docs = ""
+    if opened:
+        docs = ("아래 한글(.hwpx) · 워드(.docx) 문서는 앱이 본문 글과 안에 붙은 그림을 꺼내 두었습니다 — 원본 문서를 풀지 말고 이 파일들을 읽으세요. "
+                "꺼낸 그림이 카드 영수증 · 매출전표 · 결제 화면이면 영수증으로 읽고, file 에는 원래 문서 경로를 적으세요.\n"
+                + "\n".join(f"- {doc}\n    본문 글: {text or '(없음)'}\n    안에 붙은 그림: {', '.join(pictures) or '(없음)'}"
+                            for doc, text, pictures in opened) + "\n")
+    if closed or unpacked is None:
+        docs += (".hwpx · .docx 중 꺼내 둔 것이 없는 문서는 ZIP 압축 파일이므로 Bash 도구에서 실제로 동작하는 방법(python, powershell 등)으로 "
+                 "본문 글(.hwpx 는 Contents/section0.xml, .docx 는 word/document.xml)을 읽고, 안에 붙은 그림(.hwpx 는 BinData, .docx 는 word/media)에 "
+                 "영수증이 있으면 그 그림도 읽으세요 — 풀 때는 '" + work + "' 안에만 푸세요.\n")
     return (
         "당신은 대학 사업단의 법인카드 청구를 돕는 도구입니다.\n"
         "카드 사용 1건의 증빙 폴더 '" + folder + "' 에서 아래 파일만 읽으세요. 다른 파일과 '기타' 폴더는 보지 마세요.\n"
@@ -174,18 +345,18 @@ def build_prompt(folder: str, files: list[str], json_path: str, hints: dict[str,
         "PDF 와 이미지(영수증 · 카드전표 · 결제 화면 사진)는 직접 읽으세요.\n"
         "PDF 는 첫 쪽만 보지 말고 모든 쪽을 보세요 — 카드 영수증 · 매출전표 · 결제 화면 캡처가 회의록 · 결과보고 · 공문 PDF 의 뒤쪽에 "
         "그림으로 붙어 있기도 합니다('그림이 든 쪽' 을 꼭 보세요). 쪽이 많으면 pages 로 나눠 읽으세요.\n"
-        ".hwpx · .docx 는 ZIP 압축 파일이므로 Bash 도구에서 실제로 동작하는 방법(python, powershell 등)으로 풀어 본문 글"
-        "(.hwpx 는 Contents/section0.xml, .docx 는 word/document.xml)을 읽고, 안에 붙은 그림(.hwpx 는 BinData, .docx 는 word/media)에 "
-        "영수증이 있으면 그 그림도 읽으세요. .hwp 는 읽지 못하면 notes 에 '한글(.hwp) 파일은 PDF로 저장해 다시 넣어주세요'라고 적으세요.\n"
+        + docs +
+        ".hwp 는 읽지 못하면 notes 에 '한글(.hwp) 파일은 PDF로 저장해 다시 넣어주세요'라고 적으세요.\n"
+        "임시 파일이 필요하면 '" + work + "' 안에만 만드세요. 증빙 폴더 '" + folder + "' 안에는 어떤 파일도 만들거나 고치거나 지우지 마세요.\n"
         "결과를 정확히 '" + json_path + "' 경로에 UTF-8 JSON 파일로 저장하세요(Write 도구 사용).\n"
         "JSON 스키마:\n"
         "{\n"
-        '  "receipts": [{"file": "영수증이 든 파일 이름", "amount": 45000, "date": "YYYY-MM-DD", "time": "HH:MM", '
+        '  "receipts": [{"file": "영수증이 든 파일 경로", "amount": 45000, "date": "YYYY-MM-DD", "time": "HH:MM", '
         '"merchant": "가맹점 상호", "address": "가맹점 주소", "cardLast4": "카드번호 끝 4자리", "approvalNo": "승인번호", '
         '"items": "주문 품목 요약(예: 아메리카노 4, 케이크 2)", "currency": "KRW", "foreignAmount": ""}],\n'
-        '  "meeting": {"file": "회의록 파일 이름", "date": "YYYY-MM-DD", "start": "HH:MM", "end": "HH:MM", "place": "회의장소", '
+        '  "meeting": {"file": "회의록 파일 경로", "date": "YYYY-MM-DD", "start": "HH:MM", "end": "HH:MM", "place": "회의장소", '
         '"agenda": "회의 안건(목적) 한 줄", "content": ["회의내용 1문단", "2문단"], "attendees": [{"org": "소속", "name": "이름", "no": "학번 또는 사번"}]},\n'
-        '  "spent": {"file": "금액이 적힌 회의록 · 결과보고 파일 이름", "amount": 50000},\n'
+        '  "spent": {"file": "금액이 적힌 회의록 · 결과보고 파일 경로", "amount": 50000},\n'
         '  "snack": true,\n'
         '  "notes": "확인이 필요한 점(없으면 빈 문자열)"\n'
         "}\n"
@@ -275,17 +446,19 @@ def read(folder: str, files: list[str], model: str | None = None) -> dict:
     model = settings.load().minutes_model if model is None else model
     tmp = tempfile.mkdtemp(prefix="card_")
     json_path = os.path.join(tmp, "card.json")
+    unpacked, origin = unpack_documents(files, tmp)
+    # 작업 폴더는 임시 폴더 — 결제 건 폴더는 읽기만(--add-dir). 전에는 작업 폴더가 결제 건 폴더라 AI 가 문서를 풀면 그 파일이 증빙 폴더에 남았다
     cli_args = [
-        "-p", build_prompt(folder, files, json_path, picture_hints(files)),
+        "-p", build_prompt(folder, files, json_path, picture_hints(files), unpacked=unpacked, work=tmp),
         "--output-format", "json",
         "--permission-mode", "acceptEdits",
         "--allowedTools", "Read,Glob,Grep,Write,Edit,Bash,PowerShell",
-        "--add-dir", tmp,
+        "--add-dir", folder,
     ]
     if model:
         cli_args += ["--model", model]
     try:
-        r = subprocess.run(claude_command(exe, cli_args), **_run_kwargs(folder, TIMEOUT_SEC))
+        r = subprocess.run(claude_command(exe, cli_args), **_run_kwargs(tmp, TIMEOUT_SEC))
     except FileNotFoundError:
         shutil.rmtree(tmp, ignore_errors=True)
         raise BackendError("claude 실행 파일을 열 수 없음")
@@ -318,4 +491,30 @@ def read(folder: str, files: list[str], model: str | None = None) -> dict:
         # stdout 에는 영수증 · 회의록 글(가맹점 · 참석자 이름)이 섞일 수 있어 남기지 않는다 — 까닭 한 줄과 stderr 앞부분만
         log("카드 AI 읽기 결과 없음: rc=%s · %s\nstderr=%s" % (r.returncode, _failure_reason(r), (r.stderr or "")[:600]))
         raise BackendError(_failure_reason(r))
-    return clean(data)
+    return clean(relative_files(data, folder, origin))
+
+
+def relative_files(data: dict, folder: str, origin: dict[str, str] | None = None) -> dict:
+    """AI 가 적은 파일 경로를 결제 건 폴더 안의 상대 경로로 — 앱이 꺼내 준 본문 글 · 그림이면 그 원래 문서로(card._ai_path 가 폴더 안 파일만 받는다)."""
+    by_name = {os.path.normcase(os.path.basename(p)): src for p, src in (origin or {}).items()}
+    base = os.path.normcase(os.path.normpath(folder))
+
+    def fix(value):
+        text = str(value or "").strip()
+        if not text:
+            return value
+        src = by_name.get(os.path.normcase(re.split(r"[\\/]", text)[-1]))
+        if src:
+            text = src
+        full = os.path.normcase(os.path.normpath(text))
+        if os.path.isabs(text) and full.startswith(base + os.sep):
+            return os.path.relpath(os.path.normpath(text), os.path.normpath(folder))
+        return text
+
+    for receipt in data.get("receipts") or []:
+        if isinstance(receipt, dict):
+            receipt["file"] = fix(receipt.get("file"))
+    for key in ("meeting", "spent"):
+        if isinstance(data.get(key), dict):
+            data[key]["file"] = fix(data[key].get("file"))
+    return data

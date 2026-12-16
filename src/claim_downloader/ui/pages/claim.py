@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import html
 import os
+import time
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -1238,6 +1239,30 @@ class ClaimPage(QWidget):
                 self._append_log(f"  {item.name}: {line}" if not line.startswith("    ") else line)
         for problem in self._problems[row]:
             self._append_log("  확인: " + problem)
+        self._log_card(job, "카드 폴더 읽음")
+
+    def _file_log(self, text: str) -> None:
+        """진행 기록 칸에만 있던 줄을 실행 기록(_실행로그.txt)에도 — [로그 보내기] 로 어느 결제 건의 금액을 왜 못 읽었는지 보게(2026-12-16:
+        "또 회의록에 첨부된 영수증 금액을 읽지 못하네요" — 보내 온 기록에 카드 폴더를 읽은 결과가 없어 무엇을 못 읽었는지 알 수 없었다)."""
+        stamp = time.strftime("%H:%M:%S ")
+        settings.append_log("".join(stamp + line + "\n" for line in str(text).splitlines() or [""]))
+
+    def _log_card(self, job, head: str) -> None:
+        """카드 폴더를 읽은 결과를 실행 기록에 — 결제 건마다 금액(출처) · AI 상태, 그리고 확인할 것. 값은 금액 · 출처뿐(가맹점 · 이름 없음)."""
+        lines = [head + ": " + " / ".join(job.summary_lines())]
+        for item in job.items:
+            amount = f"{item.amount:,}원({item.amount_from})" if item.amount else "금액 모름"
+            if card_mod.AI_READING_NOTE in item.notes:
+                state = "AI 가 읽는 중"
+            elif any(str(n).startswith("AI 로 읽지 못함") for n in item.notes):
+                state = "AI 로 못 읽음"
+            elif item.ai_found:
+                state = "AI: " + item.ai_found
+            else:
+                state = "AI 안 씀"
+            lines.append(f"  {item.name}: {amount} · {state}")
+        lines += ["  확인: " + str(p) for p in job.problems()]
+        self._file_log("\n".join(lines))
 
     # ── 카드: AI 로 읽기 ──────────────────────────────────────────────────
     def _ai_lookup(self, folder: str, files: list[str]) -> dict | None:
@@ -1267,10 +1292,14 @@ class ClaimPage(QWidget):
                 self._append_log(f"카드: 금액 · 회의 내용을 모르는 결제 {len(items)}건 — 영수증 사진 · 회의록 PDF 는 AI(Claude Code)로 읽는데 "
                                  "이 PC 에서 쓸 수 없습니다(위쪽 AI 단추). 폴더 이름 끝에 '45,000원' 처럼 금액을 적어도 됩니다.")
             return
+        why = []
         for item in items:
+            # 왜 맡기는지 — 무엇을 모르고, 전에 읽어 둔 것을 왜 못 쓰는지(읽은 적 없음 · 읽은 뒤 바뀐 증빙). 같은 건을 거듭 읽는 까닭을 기록으로 보게
+            why.append(f"  {item.name}: {' · '.join(card_ai.needs(item))} — {card_ai.miss_reason(item.folder, item.files) or '전 판 결과 다시 읽기'}")
             self._ai_reading.add(card_ai.folder_key(item.folder))
             item.ai_read = True
             item.notes.append(card_mod.AI_READING_NOTE)
+        self._file_log(f"카드: AI 에 맡기는 결제 건 {len(items)}건\n" + "\n".join(why))
         if self._card_ai_worker is None:
             from ..card_ai_worker import CardAiWorker
             self._card_ai_worker = CardAiWorker()
@@ -1331,6 +1360,7 @@ class ClaimPage(QWidget):
                 self._append_log("카드 폴더 다시 읽음(AI 가 읽은 것으로): " + " / ".join(self._cards[row].summary_lines()))
                 for problem in self._problems[row]:
                     self._append_log("  확인: " + problem)
+                self._log_card(self._cards[row], "카드 폴더 다시 읽음(AI 가 읽은 것으로)")
         self._sync_buttons()
 
     def _on_card_ai_finished(self, fatal: str) -> None:

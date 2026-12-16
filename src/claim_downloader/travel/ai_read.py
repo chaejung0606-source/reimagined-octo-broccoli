@@ -146,6 +146,7 @@ def build_prompt(files: list[tuple[str, str]], json_path: str) -> str:
         "- nights 는 숙박만: 묵은 박 수. 그 밖은 null.\n"
         "- page 는 그 영수증이 있는 PDF 쪽 번호(1부터)입니다. 그림 파일은 1.\n"
         "- 보이지 않는 값은 빈 문자열(숫자는 null)로 두세요. 지어내지 마세요.\n"
+        "임시 파일이 필요하면 '" + os.path.dirname(json_path) + "' 안에만 만드세요. 증빙 파일이 있는 폴더에는 어떤 파일도 만들지 마세요.\n"
         "위 JSON 파일 하나만 저장하고 다른 파일은 고치거나 지우지 마세요.\n"
     )
 
@@ -268,12 +269,14 @@ def read(files: list[tuple[str, str]], model_name: str | None = None) -> dict:
         "--output-format", "json",
         "--permission-mode", "acceptEdits",
         "--allowedTools", "Read,Glob,Grep,Write,Edit,Bash,PowerShell",
-        "--add-dir", tmp,
+        "--add-dir", folder,
     ]
     if model_name:
         cli_args += ["--model", model_name]
     try:
-        r = subprocess.run(claude_command(exe, cli_args), **_run_kwargs(folder, TIMEOUT_SEC))
+        # 작업 폴더는 임시 폴더 — 출장 폴더는 읽기만(--add-dir). AI 가 PDF · 그림을 풀거나 바꿔 본 파일이 출장 폴더에 남으면 증빙으로 읽힌다
+        # (2026-12-16 카드 AI 읽기에서 같은 까닭으로 고침)
+        r = subprocess.run(claude_command(exe, cli_args), **_run_kwargs(tmp, TIMEOUT_SEC))
     except FileNotFoundError:
         shutil.rmtree(tmp, ignore_errors=True)
         raise BackendError("claude 실행 파일을 열 수 없음")

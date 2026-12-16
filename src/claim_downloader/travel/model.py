@@ -1515,6 +1515,26 @@ def skip_part(rel: Path) -> bool:
     return name.startswith((".", "~$")) or name.lower() in ("thumbs.db", "desktop.ini")
 
 
+def _unpacked(path: Path) -> bool:
+    """한글(.hwpx) · 워드(.docx) 문서를 풀어 둔 폴더인지 — 증빙이 아니다(claims/card.unpacked_document 와 같은 규칙, 2026-12-16)."""
+    try:
+        names = {p.name for p in path.iterdir()}
+    except OSError:
+        return False
+    return ("mimetype" in names and bool({"Contents", "BinData"} & names)) or "[Content_Types].xml" in names
+
+
+def _in_unpacked(folder: Path, rel: Path, seen: dict) -> bool:
+    here = folder
+    for part in rel.parts[:-1]:
+        here = here / part
+        if here not in seen:
+            seen[here] = _unpacked(here)
+        if seen[here]:
+            return True
+    return False
+
+
 def _hidden(path: Path) -> bool:
     """윈도우 탐색기가 숨기는 파일(숨김 속성) — 사람에게 안 보이는 파일은 넣지 않는다."""
     try:
@@ -1527,11 +1547,12 @@ def scan_folder(folder: Path, names: list[str] | None = None) -> Scan:
     """출장 폴더를 훑어 항목별 파일을 고른다. 파일 이름이 먼저, 없으면 위 폴더 이름(출장 폴더 아래 몇 단계든).
     출장비 증빙 넷이 아닌데 이름이 앞에 붙은 파일(참가확인서 · 공문 등)은 기타 증빙 — 출장신청서 · 만든 출장증빙은 빼고(담당자 2026-11-10)."""
     out = Scan(files={k: [] for k in KINDS})
+    unpacked: dict = {}
     for path in sorted(folder.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in FILE_SUFFIXES:
             continue
         rel = path.relative_to(folder)
-        if skip_part(rel) or _hidden(path):
+        if skip_part(rel) or _hidden(path) or _in_unpacked(folder, rel, unpacked):
             out.skipped.append(path)
             continue
         squashed = re.sub(r"\s+", "", path.stem)
