@@ -382,18 +382,25 @@ def test_attendees_press_only_row_add_search_row_check_and_confirm():
     assert "input[type=checkbox]" in attendees.BOX_JS and "row.getAttribute('r') !== r" in attendees.BOX_JS
     # 셋째는 인적정보조회의 ⬇(2026-11-11 담당자 그림 — 체크만으로는 '고른 사람' 표가 비었다): ARROW_JS 가 표시한 단추만, '올림' 으로 보이는 것은 빼고
     # 줄을 체크한 뒤 표가 비었을 때만(_to_basket 은 [확인] 을 누르지 않는다)
-    assert text.count(".click(") == 3 and "popup.locator(ARROW_SELECTOR % item[\"n\"]).first.click(timeout=5000)" in text
+    # 넷째는 인적정보조회 창 하나에서 여러 사람을 담을 때 결과 목록에 남은 앞 사람의 체크를 끄는 것(2026-12-16) — 결과 줄의 체크 칸, 켜져 있을 때만
+    assert text.count(".click(") == 4 and "popup.locator(ARROW_SELECTOR % item[\"n\"]).first.click(timeout=5000)" in text
+    left = text.split("def _uncheck_left(", 1)[1].split("\ndef ", 1)[0]
+    assert "if box is not None and box.is_checked():\n            box.click(timeout=5000)" in left and "BOX_JS" in left
+    assert not any(w in left for w in ("CLICK_", "CONFIRM", "ARROW", "_search("))
     arrow = text.split("def _to_basket(", 1)[1].split("\ndef ", 1)[0]
     assert 'i["kind"] == "down"' in arrow and 'not i["kind"]' in arrow and "CONFIRM" not in arrow and "evaluate(CLICK" not in arrow
     assert "data-coss-arrow" in attendees.ARROW_SELECTOR and "score < 0 ? 'up'" in attendees.ARROW_JS and "funup" in attendees.ARROW_JS and ".click(" not in attendees.ARROW_JS
-    assert text.split("def _one(", 1)[1].index("_check(popup") < text.split("def _one(", 1)[1].index("_to_basket(")
+    many = text.split("def _many(", 1)[1].split("\ndef ", 1)[0]
+    assert many.index("if index is None:") < many.index("_check(popup") < many.index("_to_basket(") < many.index("CONFIRM_TEXT")
+    # [확인] 은 '고른 사람' 표가 앱이 담은 사람과 같을 때만 — 다른 사람이 끼면 [확인] 없이 창을 닫는다(⬆ 는 누르지 않는다)
+    assert "if picked:" in many and many.index("picked.clear()") < many.index("CONFIRM_TEXT") and "btnRowDel" not in many
     assert set(re.findall(r"evaluate\(CLICK_ID_JS,\s*([A-Za-z_]+)\)", text)) == {"SEARCH_ID", "PART_CONFIRM_ID"}
     assert re.findall(r"evaluate\(CLICK_TEXT_JS,\s*([A-Za-z_]+)\)", text) == ["CONFIRM_TEXT"] and attendees.CONFIRM_TEXT == "확인"
-    assert re.findall(r"open_popup\(minutes, minutes, ([A-Za-z_]+),", text) == ["button", "PART_ADD_ID", "PART_ADD_ID"]
+    assert re.findall(r"open_popup\(minutes, minutes, ([A-Za-z_]+),", text) == ["button", "INTERNAL_ADD_ID", "PART_ADD_ID", "PART_ADD_ID"]
     # 참여인력선택 목록 읽기(2026-11-12 — 참여인력인지 ERP 목록으로 가린다)는 창을 열어 읽고 닫기만: 체크 · [확인] · 검색 없음
     peek = text.split("def part_rows(", 1)[1].split("\ndef ", 1)[0]
     assert "_close(popup)" in peek and not any(w in peek for w in ("_check(", "CLICK_", "_search(", ".click(", "SET_TEXT_JS"))
-    assert "assert button in ALLOWED_IDS" in text and "assert PART_ADD_ID in ALLOWED_IDS" in text
+    assert "assert button in ALLOWED_IDS" in text and "assert PART_ADD_ID in ALLOWED_IDS" in text and "assert INTERNAL_ADD_ID in ALLOWED_IDS" in text
     assert attendees.ALLOWED_IDS == {"btnRowAdd", "btnRowAdd1", "btn_search", "btnItem"}
     assert re.findall(r"evaluate\(SET_TEXT_JS,\s*\[([a-z_]+),", text) == ["field_id"]
     assert {attendees.PART_FIELD_ID, attendees.MULTI_FIELD_ID} == {"EMP_NM", "SEARCH_NM"}

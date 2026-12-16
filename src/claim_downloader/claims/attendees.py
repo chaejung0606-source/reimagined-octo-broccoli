@@ -20,7 +20,10 @@
 학교 사람은 모두 내부참석자로 갔다). `regroup` 이 넣기 전에 참여인력선택 창을 한 번 열어 그 과제의 참여인력 목록만 읽고 닫은 뒤(`part_rows` — [확인] 없이 창 닫기),
 내부참석자 가운데 그 목록에 있는 사람(번호가 있으면 번호 · 이름, 없으면 이름 — 소속이 적혀 있으면 소속도 — 이 맞는 줄 하나)을 참여인력으로 돌려 참여인력선택에서 넣는다.
 
-앱은 **한 사람씩** 창을 열어(검색이 앞 체크를 지울 수 있어서) 검색 → 맞는 줄이 **하나로 확실할 때만** 체크 → [확인] → 회의록등록 창에 그 이름이 생겼는지 본다.
+참여인력은 **한 사람씩** 참여인력선택 창을 열어(검색이 앞 체크를 지울 수 있어서) 검색 → 맞는 줄이 **하나로 확실할 때만** 체크 → [확인] → 회의록등록 창에
+그 이름이 생겼는지 본다. **내부참석자는 인적정보조회 창 하나에서 모두**(담당자 2026-12-16 "많은인원을 한번에 검색했다가 한번에 등록가능 … 체크하고 빨간색화살표를
+클릭하면 등록 … 파란색은 목록에 잘못 넣은 사람을 빼는 기능") — 사람마다 검색 → 하나로 확실한 줄 체크 → ⬇ 로 '고른 사람' 표에 담고(그 표가 앱이 담은 사람과 같은지
+본다), 다 담은 뒤 [확인] 한 번(`_many`). 표에 앱이 담지 않은 사람이 끼면 [확인] 하지 않고 창을 닫는다(⬆ 는 누르지 않는다).
 못 정하면 그 창을 닫고(창 닫기 — ERP 단추가 아니다) 까닭을 돌려준다 — card_erp 가 '신청 전 확인할 것' 에 그 이름을 남긴다.
 회의록의 사람이 불분명하거나 1인 한도(회의비 · 다과비 5만원)로 사람이 모자라면 `fill_up` 이 참여인력선택에서 **아무나** 골라 채운다
 (담당자 2026-11-11 "참여인력에서 임의로 사람을 선택해서 넣고 일단 저장만하기 … 임의로 넣은 사람도 안내").
@@ -30,7 +33,8 @@ AI 가 읽은 회의록)에서 그 이름 옆에 적힌 학번 · 사번(idnums.
 내부참석자는 이름이 같은 줄 가운데 — 회의록의 소속이 학과 같은 것이면 소속이 맞는 줄 → 여럿이면 재직 · 재학인 줄 — 하나. 소속을 모르면 재직 · 재학인 같은 이름이
 하나일 때만(그때는 '신청 전 확인할 것' 에 남긴다). 재직 · 재학이 아닌 줄(제적 · 졸업 · 퇴직 …)은 소속이 맞을 때만 고른다.
 
-누르는 것(tests/test_safety.py): 회의록등록 창의 두 [행 추가] · 두 창의 [검색] · 고른 줄의 체크 · 인적정보조회의 ⬇ · [확인](`#btnItem` · 글자 '확인'). 값을 넣는 칸은 두 창의 검색 칸뿐.
+누르는 것(tests/test_safety.py): 회의록등록 창의 두 [행 추가] · 두 창의 [검색] · 고른 줄의 체크(인적정보조회는 남은 앞 사람의 체크 끄기도) · 인적정보조회의 ⬇ ·
+[확인](`#btnItem` · 글자 '확인'). 값을 넣는 칸은 두 창의 검색 칸뿐.
 이 모듈은 Playwright 를 들여오지 않는다 — card_erp 가 넘겨준 창만 쓴다.
 """
 from __future__ import annotations
@@ -303,7 +307,8 @@ def _check(popup, key: str, tops: dict, wait: Callable[[float], None], mouse: bo
     return bool(done.get("ok")), str(done.get("why", ""))
 
 
-def _to_basket(popup, in_basket: Callable[[], bool], wait: Callable[[float], None], log: Callable[[str], None]) -> bool:
+def _to_basket(popup, in_basket: Callable[[], bool], wait: Callable[[float], None], log: Callable[[str], None],
+               note: bool = True) -> bool:
     """체크한 줄을 '고른 사람' 표로 — 결과 목록과 그 표 사이의 ⬇ 를 사람처럼 누른다(담당자 그림 2026-11-11: 체크만으로는 표가 비어 있었다).
     '내림' 으로 보이는 단추 먼저, 못 가리면 왼쪽부터 두 개까지. '올림'(⬆ — 빼기로 보임)은 누르지 않는다. 기록에는 단추 모양만(값 없음)."""
     try:
@@ -312,8 +317,9 @@ def _to_basket(popup, in_basket: Callable[[], bool], wait: Callable[[float], Non
         log("  인적정보: ⬇ 단추를 찾지 못함 — " + (str(error).splitlines()[0][:80] if str(error) else type(error).__name__))
         return False
     items = list(found.get("items") or [])
-    log("  인적정보: 체크만으로는 '고른 사람' 표에 안 들어가 ⬇ 단추를 찾습니다 — 후보 %d개%s" % (
-        len(items), "".join(f" · [{i['kind'] or '?'}] {i['tag']} {i['shape']}" for i in items[:4])))
+    if note:                                       # 단추 모양은 한 창에서 처음 한 번만(사람마다 같은 단추)
+        log("  인적정보: 체크만으로는 '고른 사람' 표에 안 들어가 ⬇ 단추를 찾습니다 — 후보 %d개%s" % (
+            len(items), "".join(f" · [{i['kind'] or '?'}] {i['tag']} {i['shape']}" for i in items[:4])))
     order = [i for i in items if i["kind"] == "down"] or sorted((i for i in items if not i["kind"]), key=lambda i: i["x"])[:MAX_ARROWS]
     for item in order:
         try:
@@ -322,7 +328,8 @@ def _to_basket(popup, in_basket: Callable[[], bool], wait: Callable[[float], Non
             log("  인적정보: ⬇ 후보를 누르지 못함 — " + (str(error).splitlines()[0][:80] if str(error) else type(error).__name__))
             continue
         if wait_until(in_basket, wait, tries=10):
-            log(f"  인적정보: ⬇ 로 '고른 사람' 표에 담음 ({item['tag']} {item['shape'][:60]})")
+            if note:
+                log(f"  인적정보: ⬇ 로 '고른 사람' 표에 담음 ({item['tag']} {item['shape'][:60]})")
             return True
     return False
 
@@ -361,86 +368,79 @@ def _rows_shown(popup, wait: Callable[[float], None]) -> None:
     wait_until(shown, wait, tries=10)
 
 
-def _one(minutes, person: part_mod.Attendee, multi: bool, log: Callable[[str], None], wait: Callable[[float], None],
-         names_now: Callable[[], list[str]]) -> tuple[bool, str, str]:
-    """한 사람을 넣는다 — (넣었는지, 근거 · 까닭, 넣었으면 신청 전 확인할 말 — 없으면 '').
+def _find(popup, person: part_mod.Attendee, multi: bool, log: Callable[[str], None],
+          wait: Callable[[float], None]) -> tuple[int | None, list[dict], dict, str, str]:
+    """사람 찾기 창에서 이 사람의 줄을 찾는다 — (줄, 결과 줄들, 스크롤 위치, 근거 · 까닭, 넣었으면 신청 전 확인할 말).
 
     번호(학번 · 사번 — 명단의 직번이나 증빙의 번호)가 있으면 **번호로 먼저**, 못 찾으면 이름으로(담당자 2026-11-11). 인적정보조회는 검색 칸이 번호를 받고(실측),
-    참여인력선택은 검색 칸이 성명뿐이라 연 그대로의 목록(그 과제의 참여인력)에서 번호가 같은 줄을 찾는다."""
-    button = INTERNAL_ADD_ID if multi else PART_ADD_ID
+    참여인력선택은 검색 칸이 성명뿐이라 연 그대로의 목록(그 과제의 참여인력)에서 번호가 같은 줄을 찾는다. 검색을 못 하면 SearchError."""
+    no = _digits(person.emp_no)
+    what_no = "직번" if person.no_from == part_mod.ROSTER else "번호"
+    # (무엇, 검색어, 고르는 규칙) — 검색어가 None 이면 검색하지 않고 연 그대로의 목록에서
+    attempts: list[tuple[str, str | None, Callable]] = []
+    if no and multi:
+        attempts.append((what_no, no, lambda cells: choose_person(cells, person)))
+    elif no:
+        attempts.append((what_no, None, lambda cells: (*choose_part_by_no(cells, person), False)))
+    by_name_person = replace(person, emp_no="") if multi else person   # 번호로 못 찾았으면 이름 · 소속으로(인적정보조회)
+    attempts.append(("이름", person.name, (lambda cells: choose_person(cells, by_name_person)) if multi
+                     else (lambda cells: (*choose_part(cells, person), False))))
+    index = None
+    rows: list[dict] = []
+    tops: dict = {}
+    why, by_name, used = "", False, ""
+    for what, query, choose in attempts:
+        if query is None:
+            _rows_shown(popup, wait)
+        else:
+            ok, note = _search(popup, MULTI_FIELD_ID if multi else PART_FIELD_ID, query, wait)
+            if not ok:
+                raise SearchError(note)
+        rows, tops = _scan_all(popup, wait)
+        index, why, by_name = choose([r["cells"] for r in rows])
+        # 기록에는 이름 · 사번을 남기지 않는다(로그 보내기로 나간다) — 무엇으로 찾았는지만
+        log("  %s 찾기(%s%s) → %d줄: %s" % ("인적정보" if multi else "참여인력", what, "" if query is not None else " · 목록 그대로",
+                                        len(rows), why))
+        used = what
+        if index is not None:
+            break
+    review = ""
+    if index is not None and no and used == "이름":
+        source = "참여연구원 명단의 직번" if what_no == "직번" else f"증빙({person.no_from or '회의록 · 서명부'})의 학번 · 사번"
+        review = f"{source}으로는 찾지 못해 이름으로 골랐습니다({why}) — 회의록등록에서 사번 · 소속을 확인하세요"
+    elif index is not None and by_name:
+        review = f"소속 없이 이름으로 골랐습니다({why}) — 회의록등록에서 사번 · 소속을 확인하세요"
+    return index, rows, tops, why, review
+
+
+class SearchError(Exception):
+    """사람 찾기 창의 검색 칸 · [검색] 을 쓰지 못함 — 그 창으로는 더 찾을 수 없다."""
+
+
+def _one(minutes, person: part_mod.Attendee, log: Callable[[str], None], wait: Callable[[float], None],
+         names_now: Callable[[], list[str]]) -> tuple[bool, str, str]:
+    """참여인력 한 사람을 참여인력선택 창에서 넣는다 — (넣었는지, 근거 · 까닭, 넣었으면 신청 전 확인할 말 — 없으면 '').
+    참여인력선택은 검색하면 앞 체크가 지워질 수 있어 한 사람씩 창을 연다(참여인력은 대개 몇 명뿐). 내부참석자는 _many 가 한 창에서."""
+    button = PART_ADD_ID
     assert button in ALLOWED_IDS
-    popup, why = open_popup(minutes, minutes, button, MULTI_PROBE_JS if multi else PART_PROBE_JS, log)
+    popup, why = open_popup(minutes, minutes, button, PART_PROBE_JS, log)
     if popup is None:
-        return False, ("내부참석자" if multi else "참여인력") + " [행 추가] 창을 열지 못함: " + why, ""
-    if not wait_until(lambda: popup.evaluate(MULTI_PROBE_JS if multi else PART_PROBE_JS) is True, wait, tries=40):
+        return False, "참여인력 [행 추가] 창을 열지 못함: " + why, ""
+    if not wait_until(lambda: popup.evaluate(PART_PROBE_JS) is True, wait, tries=40):
         _close(popup)
         return False, "사람 찾기 창이 아님", ""
     done = False
     try:
-        no = _digits(person.emp_no)
-        what_no = "직번" if person.no_from == part_mod.ROSTER else "번호"
-        # (무엇, 검색어, 고르는 규칙) — 검색어가 None 이면 검색하지 않고 연 그대로의 목록에서
-        attempts: list[tuple[str, str | None, Callable]] = []
-        if no and multi:
-            attempts.append((what_no, no, lambda cells: choose_person(cells, person)))
-        elif no:
-            attempts.append((what_no, None, lambda cells: (*choose_part_by_no(cells, person), False)))
-        by_name_person = replace(person, emp_no="") if multi else person   # 번호로 못 찾았으면 이름 · 소속으로(인적정보조회)
-        attempts.append(("이름", person.name, (lambda cells: choose_person(cells, by_name_person)) if multi
-                         else (lambda cells: (*choose_part(cells, person), False))))
-        index = None
-        rows: list[dict] = []
-        tops: dict = {}
-        cells: list[dict] = []
-        why, by_name, used = "", False, ""
-        for what, query, choose in attempts:
-            if query is None:
-                _rows_shown(popup, wait)
-            else:
-                ok, note = _search(popup, MULTI_FIELD_ID if multi else PART_FIELD_ID, query, wait)
-                if not ok:
-                    return False, note, ""
-            rows, tops = _scan_all(popup, wait)
-            cells = [r["cells"] for r in rows]
-            index, why, by_name = choose(cells)
-            # 기록에는 이름 · 사번을 남기지 않는다(로그 보내기로 나간다) — 무엇으로 찾았는지만
-            log("  %s 찾기(%s%s) → %d줄: %s" % ("인적정보" if multi else "참여인력", what, "" if query is not None else " · 목록 그대로",
-                                            len(rows), why))
-            used = what
-            if index is not None:
-                break
+        try:
+            index, rows, tops, why, review = _find(popup, person, False, log, wait)
+        except SearchError as error:
+            return False, str(error), ""
         if index is None:
             return False, why, ""
-        review = ""
-        if no and used == "이름":
-            source = "참여연구원 명단의 직번" if what_no == "직번" else f"증빙({person.no_from or '회의록 · 서명부'})의 학번 · 사번"
-            review = f"{source}으로는 찾지 못해 이름으로 골랐습니다({why}) — 회의록등록에서 사번 · 소속을 확인하세요"
-        elif by_name:
-            review = f"소속 없이 이름으로 골랐습니다({why}) — 회의록등록에서 사번 · 소속을 확인하세요"
-        chosen = cells[index]
-        # 인적정보조회는 사람처럼 마우스로 체크한다 — 화면 스크립트로 누른 체크는 '고른 사람' 표에 쌓이지 않았다(2026-11-11 20:18 실제:
-        # 줄은 체크됐는데 [확인] 에 '선택된 내역이 없습니다' 가 떠 내부참석자를 하나도 못 넣었다. 참여인력선택은 스크립트로 됐다)
-        ok, note = _check(popup, rows[index]["key"], tops, wait, mouse=multi)
+        ok, note = _check(popup, rows[index]["key"], tops, wait)
         if not ok:
             return False, "줄을 체크하지 못함: " + note, ""
-        if multi:
-            # 체크하면 '고른 사람' 표에 조금 뒤에 쌓인다(실측) — 쌓인 뒤에만 [확인](비었는데 누르면 ERP 가 '선택된 내역이 없습니다' 로 막는다)
-            want = _digits(chosen.get(COL_NO))
-
-            def in_basket() -> bool:
-                return want in [_digits(v) for v in (popup.evaluate(BASKET_JS) or [])]
-
-            if not wait_until(in_basket, wait, tries=4) and not _to_basket(popup, in_basket, wait, log):
-                try:
-                    state = popup.evaluate(BASKET_STATE_JS) or {}
-                except Exception:  # noqa: BLE001
-                    state = {}
-                log("  인적정보: 줄을 체크했지만 '고른 사람' 표에 들어가지 않음 (체크된 줄 %s · 고른 사람 칸 %s)"
-                    % (state.get("checked", "?"), state.get("basket", "?")))
-                return False, "줄을 체크했지만 '고른 사람' 표에 들어가지 않음 — 인적정보조회 창에서 ⬇ 로 내려 담고 [확인] 하세요", ""
-            clicked = popup.evaluate(CLICK_TEXT_JS, CONFIRM_TEXT)
-        else:
-            clicked = popup.evaluate(CLICK_ID_JS, PART_CONFIRM_ID)
+        clicked = popup.evaluate(CLICK_ID_JS, PART_CONFIRM_ID)
         if not clicked.get("ok"):
             return False, "[확인] 을 누르지 못함: " + str(clicked.get("why", "")), ""
         if not wait_closed(popup, wait, seconds=10):
@@ -452,6 +452,133 @@ def _one(minutes, person: part_mod.Attendee, multi: bool, log: Callable[[str], N
         return True, why, review
     finally:
         if not done:
+            _close(popup)
+
+
+def _uncheck_left(popup) -> int:
+    """결과 목록에 앞 사람의 체크가 남아 있으면 끈다(⬇ 가 그 사람을 한 번 더 내리지 않게 — 같은 이름 두 사람처럼 검색 결과가 같을 때). 끈 수."""
+    rows, where = listing(popup)
+    count = 0
+    for index, row in enumerate(rows):
+        if not (row.get("cells") or {}).get(COL_NO) and not (row.get("cells") or {}).get(COL_NAME):
+            continue                                          # 결과 줄만 — '고른 사람' 표는 건드리지 않는다
+        box = where.evaluate_handle(BOX_JS, [index, row.get("r") or ""]).as_element()
+        if box is not None and box.is_checked():
+            box.click(timeout=5000)                           # 그 줄의 체크 칸을 끈다(켜진 것만)
+            count += 1
+    return count
+
+
+def _many(minutes, people: list[part_mod.Attendee], log: Callable[[str], None], wait: Callable[[float], None],
+          names_now: Callable[[], list[str]]) -> dict[int, tuple[bool, str, str]]:
+    """내부참석자 여럿을 **인적정보조회 창 하나**에서 넣는다 — 사람마다 검색 → 하나로 확실한 줄 체크 → 빨간 ⬇ 로 '고른 사람' 표에 담고,
+    다 담은 뒤 [확인] 한 번(담당자 2026-12-16 "많은인원을 한번에 검색했다가 한번에 등록가능 … 체크하고 빨간색화살표를 클릭하면 등록 … 파란색은
+    목록에 잘못 넣은 사람을 빼는 기능" — 전에는 사람마다 창을 열고 닫아 39명에 6분이 걸렸다). 돌려주는 것: 차례(people 의 자리) → (넣었는지, 근거 · 까닭, 신청 전 확인할 말).
+
+    '고른 사람' 표는 늘 앱이 담은 사람과 같아야 [확인] 한다 — 다른 사람이나 같은 사람이 두 번 들어가면(앞 체크가 남아 ⬇ 가 다시 내림 등) [확인] 하지 않고
+    창을 닫는다(⬆ 는 누르지 않는다 — 사람이 [행 추가] 로 넣는다). 체크만으로 표에 쌓이는 창(2026-11-11 실측 36 → 37번)이면 ⬇ 없이 쌓이기를 기다린다."""
+    out: dict[int, tuple[bool, str, str]] = {}
+    if not people:
+        return out
+    assert INTERNAL_ADD_ID in ALLOWED_IDS
+    popup, why = open_popup(minutes, minutes, INTERNAL_ADD_ID, MULTI_PROBE_JS, log)
+    if popup is None:
+        return {i: (False, "내부참석자 [행 추가] 창을 열지 못함: " + why, "") for i in range(len(people))}
+    if not wait_until(lambda: popup.evaluate(MULTI_PROBE_JS) is True, wait, tries=40):
+        _close(popup)
+        return {i: (False, "사람 찾기 창이 아님", "") for i in range(len(people))}
+
+    def basket() -> list[str]:
+        return sorted(_digits(v) for v in (popup.evaluate(BASKET_JS) or []) if _digits(v))
+
+    log(f"  인적정보조회 창 하나에서 내부참석자 {len(people)}명을 찾아 ⬇ 로 담은 뒤 [확인] 한 번")
+    picked: dict[int, str] = {}           # 차례 → 담은 사람의 번호
+    found: dict[int, tuple[str, str]] = {}
+    mode = ""                             # 'auto' 체크만으로 쌓임 · 'arrow' ⬇ 로 담음 — 첫 사람에서 정한다
+    confirmed = False
+    try:
+        for order, person in enumerate(people):
+            if not popup.is_closed() and mode == "arrow":
+                left = _uncheck_left(popup)
+                if left:
+                    log(f"  인적정보: 결과 목록에 남은 체크 {left}개를 껐습니다")
+            try:
+                index, rows, tops, why, review = _find(popup, person, True, log, wait)
+            except SearchError as error:
+                for rest in range(order, len(people)):
+                    out[rest] = (False, str(error), "")
+                break
+            if index is None:
+                out[order] = (False, why, "")
+                continue
+            want = _digits(rows[index]["cells"].get(COL_NO))
+            if not want:
+                out[order] = (False, "고른 줄에 학번 · 사번이 없음", "")
+                continue
+            if want in picked.values():
+                out[order] = (False, "앞 사람과 같은 줄(같은 학번 · 사번)이라 한 번만 담음", "")
+                continue
+            before = basket()
+            expect = sorted(before + [want])
+            ok, note = _check(popup, rows[index]["key"], tops, wait, mouse=True)
+            if not ok:
+                out[order] = (False, "줄을 체크하지 못함: " + note, "")
+                continue
+
+            def in_basket() -> bool:
+                return basket() == expect
+
+            if mode != "arrow" and wait_until(in_basket, wait, tries=4):
+                mode = "auto"
+            elif mode != "auto" and _to_basket(popup, in_basket, wait, log, note=not mode):
+                mode = "arrow"
+            got = basket()
+            if got != expect and len(got) > len(before) and any(got.count(x) > expect.count(x) for x in got):
+                # 담은 사람 밖의 사람(또는 같은 사람 두 번)이 들어갔다 — [확인] 하면 회의록에 엉뚱한 사람이 남는다
+                log("  인적정보: '고른 사람' 표에 앱이 담지 않은 사람이 함께 들어가 [확인] 하지 않습니다 (표 %d명 · 담은 사람 %d명)"
+                    % (len(got), len(expect)))
+                reason = "인적정보조회 '고른 사람' 표에 회의록에 없는 사람이 함께 들어가 [확인] 하지 않음 — [행 추가] 로 직접 넣으세요"
+                for rest in range(len(people)):
+                    out[rest] = (False, reason, "")
+                picked.clear()
+                break
+            if got != expect:
+                try:
+                    state = popup.evaluate(BASKET_STATE_JS) or {}
+                except Exception:  # noqa: BLE001
+                    state = {}
+                log("  인적정보: 줄을 체크했지만 '고른 사람' 표에 들어가지 않음 (체크된 줄 %s · 고른 사람 칸 %s)"
+                    % (state.get("checked", "?"), state.get("basket", "?")))
+                reason = "줄을 체크했지만 '고른 사람' 표에 들어가지 않음 — 인적정보조회 창에서 ⬇ 로 내려 담고 [확인] 하세요"
+                out[order] = (False, reason, "")
+                if not mode:                                      # 첫 사람부터 안 되면 이 창으로는 담을 수 없다 — 남은 사람도 같은 까닭
+                    for rest in range(order + 1, len(people)):
+                        out[rest] = (False, reason, "")
+                    break
+                continue
+            picked[order] = want
+            found[order] = (why, review)
+        if picked:
+            clicked = popup.evaluate(CLICK_TEXT_JS, CONFIRM_TEXT)
+            if not clicked.get("ok"):
+                reason = "[확인] 을 누르지 못함: " + str(clicked.get("why", ""))
+            elif not wait_closed(popup, wait, seconds=10 + len(picked)):
+                reason = "[확인] 을 눌렀지만 창이 닫히지 않음"
+            else:
+                confirmed, reason = True, ""
+            if not confirmed:
+                for order in picked:
+                    out[order] = (False, reason, "")
+                return out
+            wanted = {order: _squash(people[order].name) for order in picked}
+            wait_until(lambda: set(wanted.values()) <= {_squash(n) for n in names_now()}, wait, tries=12 + len(picked))
+            shown = {_squash(n) for n in names_now()}
+            for order, name in wanted.items():
+                why, review = found[order]
+                out[order] = (True, why, review) if name in shown else (False, "[확인] 뒤 회의록등록 창에 이름이 보이지 않음", "")
+        return out
+    finally:
+        if not confirmed:
             _close(popup)
 
 
@@ -543,30 +670,49 @@ def regroup(rows: list[dict], people: list[part_mod.Attendee], skip=()) -> tuple
 
 def add(minutes, people: list[part_mod.Attendee], log: Callable[[str], None], wait: Callable[[float], None],
         names_now: Callable[[], list[str]]) -> AddReport:
-    """회의록의 참여인력 · 내부참석자 가운데 아직 표에 없는 사람(people)을 넣는다. 확실하지 않은 사람은 left 에 까닭과 함께."""
+    """회의록의 참여인력 · 내부참석자 가운데 아직 표에 없는 사람(people)을 넣는다. 확실하지 않은 사람은 left 에 까닭과 함께.
+    참여인력은 한 사람씩 참여인력선택 창에서, 내부참석자는 모두 인적정보조회 창 하나에서(_many) — 참여인력 목록에 없어 넘어온 사람도 그 창에서 직번으로."""
     report = AddReport()
-    for order, person in enumerate(people, 1):
-        who = f"{order}번째 사람"                                # 기록용 — 이름은 화면(결과 창 · 노란 띠)에만
+    results: dict[int, tuple[str, bool, str, str]] = {}      # 차례 → (넣은 표, 넣었는지, 근거 · 까닭, 신청 전 확인할 말)
+    batch: list[int] = []                                     # 인적정보조회 창 하나에서 넣을 사람의 차례
+    moved: set[int] = set()                                   # 참여인력 목록에 없어 내부참석자로 넘어온 사람
+    for order, person in enumerate(people):
         if person.kind == "internal" and person.note:            # 참여연구원 명단에 같은 이름이 여럿 — 직번을 보고 사람이
             report.left[person.name] = person.note
             continue
-        multi = person.kind == "internal"
+        if person.kind == "internal":
+            batch.append(order)
+            continue
         try:
-            ok, why, note = _one(minutes, person, multi, log, wait, names_now)
-            if not ok and not multi and person.emp_no and why == NOT_LISTED:
-                # 그날 참여기간이 아니거나 목록에 없으면 — 인적정보조회에서 직번으로(내부참석자 줄로 들어간다)
-                log(f"  {who}: {NOT_LISTED} — 인적정보조회에서 직번으로 찾습니다")
-                multi = True
-                ok, why, note = _one(minutes, person, True, log, wait, names_now)
-                if ok:
-                    report.review.append(f"{person.name}: 참여인력 목록에 없어 내부참석자로 넣음 — 참여기간을 확인하세요")
+            ok, why, note = _one(minutes, person, log, wait, names_now)
         except Exception as error:  # noqa: BLE001 — 창이 닫히는 등 — 사람에게
             ok, why, note = False, "오류: " + (str(error).splitlines()[0][:100] if str(error) else type(error).__name__), ""
-        kind = "내부참석자" if multi else "참여인력"
+        if not ok and person.emp_no and why == NOT_LISTED:
+            # 그날 참여기간이 아니거나 목록에 없으면 — 인적정보조회에서 직번으로(내부참석자 줄로 들어간다)
+            log(f"  {order + 1}번째 사람: {NOT_LISTED} — 인적정보조회에서 직번으로 찾습니다")
+            batch.append(order)
+            moved.add(order)
+            continue
+        results[order] = ("참여인력", ok, why, note)
+    if batch:
+        try:
+            got = _many(minutes, [people[i] for i in batch], log, wait, names_now)
+        except Exception as error:  # noqa: BLE001 — 창이 닫히는 등 — 사람에게
+            reason = "오류: " + (str(error).splitlines()[0][:100] if str(error) else type(error).__name__)
+            got = {n: (False, reason, "") for n in range(len(batch))}
+        for n, order in enumerate(batch):
+            ok, why, note = got.get(n, (False, "인적정보조회에서 찾지 못함", ""))
+            results[order] = ("내부참석자", ok, why, note)
+    for order in sorted(results):
+        person = people[order]
+        kind, ok, why, note = results[order]
+        who = f"{order + 1}번째 사람"                            # 기록용 — 이름은 화면(결과 창 · 노란 띠)에만
         if ok:
             report.added.append(person.name)
             report.lines.append(f"{kind} 자동 선택: {person.name} — {why}")
             log(f"  ✓ {kind} {who} — {why}")
+            if order in moved:
+                report.review.append(f"{person.name}: 참여인력 목록에 없어 내부참석자로 넣음 — 참여기간을 확인하세요")
             for text in (note, person.hint):
                 if text:
                     report.review.append(f"{person.name}: {text}")

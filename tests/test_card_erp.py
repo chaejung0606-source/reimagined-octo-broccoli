@@ -750,6 +750,74 @@ def test_internal_attendee_is_moved_down_into_the_basket_with_the_arrow():
         raise
 
 
+def _batch_run(window: str, people: list):
+    """인적정보조회 창 하나로 여러 사람 — (보고, 기록 줄, 창이 열린 수, 알림, 회의록등록 표의 내부참석자). 브라우저가 없으면 건너뛴다."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    executable = os.environ.get("CHROMIUM_PATH", "/opt/pw-browsers/chromium")
+    try:
+        with sync_api.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=executable if os.path.exists(executable) else None)
+            pages = {"http://erp.test/minutes": MINUTES_WITH_FINDERS, "http://erp.test/part": PART_WINDOW, "http://erp.test/multi": window}
+            context = browser.new_context()
+            context.route("http://erp.test/**", _server(pages))
+            alerts: list[str] = []
+            opened: list = []
+            context.on("dialog", lambda d: (alerts.append(d.message), d.dismiss()))
+            context.on("page", opened.append)
+            minutes = context.new_page()
+            minutes.goto("http://erp.test/minutes")
+            wait = lambda s: minutes.wait_for_timeout(int(s * 1000))  # noqa: E731
+            lines: list[str] = []
+            names = lambda: [x["name"] for x in card_erp._inside_names(minutes)]  # noqa: E731
+            report = attendees.add(minutes, people, lines.append, wait, names)
+            inside = [(x["name"], x["no"]) for x in card_erp._inside_names(minutes) if x["kind"] == "internal"]
+            pages_left = len(context.pages)
+            browser.close()
+            return report, lines, len(opened) - 1, alerts, inside, pages_left
+    except Exception as error:  # noqa: BLE001 — 브라우저가 없는 곳(CI)
+        if "Executable doesn't exist" in str(error) or "BrowserType.launch" in str(error):
+            pytest.skip(f"브라우저 없음: {str(error).splitlines()[0][:80]}")
+        raise
+
+
+def test_internal_attendees_go_into_one_finder_window_and_one_confirm():
+    """담당자 2026-12-16 그림 — 인적정보조회는 여러 사람을 차례로 검색해 체크 · 빨간 ⬇ 로 '고른 사람' 표에 담았다가 [확인] 한 번에 등록한다
+    (전에는 사람마다 창을 열고 닫아 39명에 6분). 같은 이름 둘을 이어 찾아 결과 목록이 그대로면 앞 사람의 체크를 끄고 고른다."""
+    window = _arrow_window("fn_moveDown", "fn_moveUp")
+    # 결과가 같으면 다시 그리지 않는 목록(앞 사람의 체크가 남는다)
+    window = window.replace("shown = all.filter(p => p[1] === q || p[0] === q); setTimeout(draw, 100);",
+                            "const next = all.filter(p => p[1] === q || p[0] === q); if (JSON.stringify(next) === JSON.stringify(shown)) return;"
+                            " shown = next; setTimeout(draw, 100);", 1)
+    assert "JSON.stringify(next)" in window
+    people = [participants.Attendee("라", "마바사학과", "internal"),           # 같은 이름 셋 중 소속으로
+              participants.Attendee("라", "산학협력단", "internal"),           # 같은 검색 결과 — 앞 체크를 끄고 이 줄
+              participants.Attendee("사", "", "internal"),                   # 졸업 하나뿐 — 안 고른다(창은 그대로 다음 사람)
+              participants.Attendee("마", "", "internal", "100009", no_from="서명부.pdf")]
+    report, lines, opened, alerts, inside, pages_left = _batch_run(window, people)
+    assert opened == 1, lines                                               # 창은 한 번만
+    assert report.added == ["라", "라", "마"] and set(report.left) == {"사"} and alerts == []
+    assert inside == [("나", "100002"), ("라", "202400001"), ("라", "200001"), ("마", "100009")]
+    assert any("남은 체크 1개를 껐습니다" in line for line in lines)
+    assert sum("⬇ 단추를 찾습니다" in line for line in lines) == 1         # 단추 모양은 처음 한 번만 기록
+    assert pages_left == 1
+    assert not any(n in line for line in lines for n in ("202400001", "200001", "100009", "마바사학과"))
+
+
+def test_a_stray_person_in_the_basket_stops_the_confirm():
+    """⬇ 뒤 '고른 사람' 표에 앱이 담지 않은 사람이 들어가면 [확인] 하지 않는다 — 회의록에 엉뚱한 사람이 남지 않게(⬆ 는 누르지 않음)."""
+    window = _arrow_window("fn_moveDown", "fn_moveUp")
+    stray = ("let strayed = false; function addStray() { if (strayed) return; strayed = true; const tr = document.createElement('tr');"
+             " tr.innerHTML = '<td>사<input type=\"hidden\" name=\"CFRC_IN_EMP_NO\" value=\"300001\"></td><td>아자학과</td>';"
+             " document.getElementById('basket').appendChild(tr); }\n")
+    window = window.replace("function fn_moveDown() { setTimeout(() => {", stray + "function fn_moveDown() { setTimeout(() => { addStray();", 1)
+    assert "addStray();" in window
+    people = [participants.Attendee("라", "마바사학과", "internal"), participants.Attendee("마", "", "internal", "100009")]
+    report, lines, opened, alerts, inside, pages_left = _batch_run(window, people)
+    assert report.added == [] and set(report.left) == {"라", "마"}
+    assert all("회의록에 없는 사람이 함께 들어가" in why for why in report.left.values())
+    assert inside == [("나", "100002")] and alerts == [] and pages_left == 1      # [확인] 없이 창만 닫았다
+
+
 # ── 회의비 · 다과비 1인 한도와 다과비 칸 (담당자 2026-11-11) ─────────────────────────────────────────────
 def test_need_heads_is_cost_over_the_per_person_limit_rounded_up():
     """16만원이면 4명 이상(1인 5만원). 한도가 없으면 따지지 않는다."""
