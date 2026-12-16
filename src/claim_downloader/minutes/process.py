@@ -22,6 +22,7 @@ from .errors import BackendError, fatal_kind
 from .hwpx import build_hwpx
 from .logbook import log
 from .naming import _sanitize, _unique, ensure_not_upload
+from .layout import float_tables
 from .receipt import attach as attach_receipts
 from .rules import load_rules
 from .schema import problems
@@ -77,6 +78,11 @@ def write_minutes(data: dict, meeting_dir: str | Path) -> tuple[str, str, int]:
             log("워드 문서 생성도 실패\n" + traceback.format_exc())
             raise BackendError("문서 생성 오류: " + str(e)[:60])
     else:
+        # 표는 글자처럼 취급하지 않는다 — 회의 내용이 길면 쪽 아래에서 잘렸다(담당자 2026-12-16). 고치다 실패해도 회의록은 그대로 둔다.
+        try:
+            float_tables(out)
+        except Exception:  # noqa: BLE001
+            log("회의록 표를 '글자처럼 취급' 하지 않게 고치지 못했습니다(회의록은 그대로): %s\n%s" % (meeting_dir, traceback.format_exc()))
         # 폴더에 카드 영수증이 있으면 회의록 아래 '기타' 칸에 그림으로(담당자 2026-11-11). 붙이다 실패해도 회의록은 그대로 둔다.
         try:
             receipts = attach_receipts(out, meeting_dir)

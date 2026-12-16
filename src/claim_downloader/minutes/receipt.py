@@ -18,12 +18,12 @@ from __future__ import annotations
 import os
 import re
 import struct
-import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from .hwpx import HWPX_TBL_W, _hwpx_char_id, _hwpx_p, _hwpx_tc
+from .layout import rewrite
 from .logbook import log
 
 EXTRA_LABEL = "기타"
@@ -315,22 +315,6 @@ def attach(hwpx_path: str | Path, meeting_dir: str | Path) -> int:
     changed = {"Contents/section0.xml": section.encode("utf-8"), "Contents/content.hpf": hpf.encode("utf-8")}
     if manifest:
         changed["META-INF/manifest.xml"] = manifest.encode("utf-8")
-    folder = os.path.dirname(os.path.abspath(hwpx_path))
-    fd, tmp = tempfile.mkstemp(prefix=".회의록_", suffix=".hwpx", dir=folder)
-    os.close(fd)
-    try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-            for info, data in entries:
-                data = changed.get(info.filename, data)
-                if info.filename == "mimetype":        # 첫 항목 · 무압축(hwpx.py 와 같이)
-                    z.writestr(zipfile.ZipInfo("mimetype"), data, compress_type=zipfile.ZIP_STORED)
-                else:
-                    z.writestr(info.filename, data)
-            for _id, href, picture in items:          # JPEG · PNG 는 더 줄지 않는다
-                z.writestr(href, picture.data, compress_type=zipfile.ZIP_STORED)
-        os.replace(tmp, hwpx_path)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+    rewrite(hwpx_path, changed, [(href, picture.data) for _id, href, picture in items])
     log(f"회의록 '기타' 칸에 카드 영수증 {len(items)}장을 붙였습니다 (영수증 파일 {len(paths)}개)")
     return len(items)

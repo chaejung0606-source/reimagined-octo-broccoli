@@ -228,6 +228,7 @@ src/claim_downloader/
     errors.py   오류 → 한국어 한 줄 · 치명 판정(login/limit/balance)
     process.py  dict → 회의 폴더 안의 .hwpx · 여러 건 흐름(run)
     receipt.py  만든 .hwpx 를 뒤에서 고쳐 표 아래 '기타' 칸에 카드 영수증 그림 붙이기(hwpx.py 는 그대로)
+    layout.py   만든 .hwpx 의 표를 '글자처럼 취급' 하지 않게(표의 <hp:pos> treatAsChar 만 0, hwpx.py 는 그대로) · .hwpx 바꿔 쓰기(rewrite — receipt.py 도 씀)
     externals.py  회의록마다 외부참석자 1명 이상 — 담당자가 폴더마다 정해 둔 사람을 넣는다(Picker(chosen) · 명단 사본 _외부참석자.json · 엑셀 불러오기 read_file · add). 정하는 창은 ui/external_pick.py. 13절
     backends/   base.py 규약(MinutesBackend) · claude_cli.py (1단계의 유일한 백엔드)
   ui/
@@ -653,6 +654,14 @@ src/expense_review/  옛 바로가기 넘겨주기 전용 (3절)
   여백 자르기), 긴 변 1600점 JPEG. Qt 가 없으면(CI) JPEG · PNG 는 그대로, PDF 는 넣지 않는다. 파일마다 4장 · 모두 8장까지. 붙이다 실패하면 회의록은 그대로 두고 기록에 한 줄
   (임시 파일에 쓰고 다 되면 바꿔치기). 회의록 화면의 '생성된 회의록' 칸에 '· 기타 칸에 영수증 N장'. 워드(.docx) 대체본에는 붙이지 않는다.
   카드청구가 이 회의록을 읽을 때(`card.minutes_table`)는 '기타' 줄부터 회의 내용으로 보지 않는다. **한글에서 열어 그림이 보이는지는 담당자가 확인한다.**
+- **표는 글자처럼 취급하지 않는다**(`minutes/layout.py`, 담당자 2026-12-16 "회의록 생성할 때 표는 글자처럼 취급하지말아주세요. 글자취급하면 표가 길어질때 잘립니다" —
+  그림: 표/셀 속성 기본 탭에서 글자처럼 취급 끔 · 본문과의 배치 자리차지 · 가로 단 왼쪽 0 · 세로 문단 위 0 · 쪽 영역 안으로 제한 켬 · 서로 겹침 허용 끔).
+  글자처럼 취급한 표는 한 줄의 글자 하나라 쪽을 넘지 못해 회의 내용이 길면 쪽 아래에서 잘렸다. hwpx.py 는 얼린 파일이라 영수증처럼 **만든 .hwpx 를 뒤에서 고친다**:
+  `write_minutes` 가 build_hwpx 뒤 · 영수증 붙이기 앞에 `float_tables` — 표의 `<hp:pos>`(여는 `<hp:tbl>` 와 첫 `<hp:tr>` 사이) treatAsChar 만 "0".
+  나머지(textWrap TOP_AND_BOTTOM · horzRelTo COLUMN · vertRelTo PARA · 기준 0 · flowWithText 1 · allowOverlap 0)와 '쪽 경계에서: 셀 단위로 나눔'(pageBreak="CELL")은
+  hwpx.py 가 쓴 값이 그림과 같아 그대로. 칸 안의 영수증 그림은 글자처럼 취급 그대로(칸 안 한 줄). 고치다 실패하면 회의록은 전처럼 두고 기록에 한 줄.
+  이미 만든 회의록은 고치지 않는다(한글에서 표 속성으로). **한 칸(회의내용)이 한 쪽보다 길 때 '셀 단위로 나눔' 이 칸 안에서도 나누는지는 한글에서 담당자가 확인** —
+  안 나뉘면 pageBreak 를 "TABLE"(나눔)로 바꾸는 것을 같은 자리에서 한다. `tests/test_minutes_layout.py`.
 - **외부참석자는 회의록마다 1명 이상**(`minutes/externals.py`, 담당자 2026-12-14 "회의록 생성할 때 이제 외부참석자가 필수입니다" · "최소1명이상" ·
   "외부인력 풀을 가지고 회의록 마다 외부참석자 1명을 넣어주세요" · "구글시트에 외부참석자 시트를 만들어서 정리" · "이름, 소속만 알면 됩니다" ·
   "명단은 위 3명부터 시작해서 알려줄게요"). 명단은 담당자 구글 시트(20 · 24절과 같은 웹 앱)의 **'외부참석자' 탭** — 머리글 `이름 | 소속`, 한 줄에 한 사람,
