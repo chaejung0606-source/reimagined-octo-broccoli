@@ -51,7 +51,9 @@ def test_every_work_page_has_restart_in_its_last_step(tmp_path):
             others = [s for s in page.steps.values() if s is not step] if hasattr(page, "steps") else []
             extra = sum(len(s.findChildren(RestartButton)) for s in others)
             assert extra == (1 if page is parking else 0), type(page).__name__
-        assert len(travel.findChildren(RestartButton)) == 1
+        # 출장증빙은 길이 둘 — 자동 길(⑤)과 직접 만들기(서식만, ③)의 마지막 단계에 하나씩(2026-12-18)
+        assert len(travel.area.findChildren(RestartButton)) == 1
+        assert len(travel.manual.step_make.findChildren(RestartButton)) == 1 and len(travel.findChildren(RestartButton)) == 2
     finally:
         for page in pages:
             _close(page)

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
@@ -49,6 +50,7 @@ from .. import folder_picker
 from ..art import Art
 from ..tokens import COLORS
 from ..travel_fuel_card import fuel_box
+from ..travel_manual import ManualPanel
 from ..travel_preview import MAKE as PREVIEW_MAKE
 from ..travel_preview import PreviewPanel, TravelPreview
 from ..flow import CURRENT, DONE, HIDDEN, OPEN, FlowArea, FlowStep, RestartButton
@@ -56,6 +58,8 @@ from ..log_button import LogSendButton
 from ..widgets import Pill, WrapLabel, muted_label
 
 FILE_FILTER = "증빙 파일 (*.pdf *.jpg *.jpeg *.png *.bmp *.gif *.webp)"
+HEAD_AUTO = "폴더를 고르면 출장신청서로 출장자를 정리하고, 출장자별로 증빙을 확인해 '<이름> 출장증빙_yy.mm.dd.pdf'(여러 날이면 _yy.mm.dd-dd) 를 만듭니다."
+HEAD_MANUAL = "출장증빙 서식만 쓰고 증빙 파일과 일자 · 금액 글자는 직접 넣습니다 — 적은 그대로 '<이름> 출장증빙_yy.mm.dd.pdf' 를 만듭니다."
 REGIONS = ("자동(출장지로)",) + tuple(model.LODGING_CAPS)
 
 # 항목마다 표의 칸 — 마지막 칸 '출장자' 는 출장자가 둘 이상일 때만 보인다(담당자 2026-11-10 "출장자 구분하고")
@@ -735,12 +739,19 @@ class TravelPage(QWidget):
         # 미리 보기 · 고치기 → 만들기 차례 — PDF 만들기가 마지막 단계(담당자 2026-11-10 "4단계와 5단계 스위치해주세요")
         self.area.add(self.step_preview)
         self.area.add(self.step_make)
-        layout.addWidget(self.area, 1)
+        # 직접 만들기(서식만) — 자동 길과 따로 선다(담당자 2026-12-18 "그냥 서식만 사용하고 싶고 증빙이랑 금액 글자는 내 맘대로 입력하고 싶은데
+        # 수동으로 출장증빙을 만들수 있는 루트도"). 두 길은 서로의 입력을 지우지 않는다 — 머리의 단추로 오간다.
+        self.manual = ManualPanel(self)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.area)
+        self.stack.addWidget(self.manual)
+        layout.addWidget(self.stack, 1)
         if self.browser is not None:
             self.browser.routes_found.connect(self._on_routes)
         from .. import ai_status
         ai_status.instance().changed.connect(self._on_ai_status)
         self._sync()
+        self.set_mode(settings.load().travel_mode == "manual", remember=False)
 
     # ── 기록 · 브라우저 ────────────────────────────────────────────────────
     def log(self, message: str) -> None:
@@ -788,8 +799,19 @@ class TravelPage(QWidget):
         title = QLabel("출장증빙자료 만들기")
         title.setObjectName("pageTitle")
         texts.addWidget(title)
-        texts.addWidget(muted_label("폴더를 고르면 출장신청서로 출장자를 정리하고, 출장자별로 증빙을 확인해 '<이름> 출장증빙_yy.mm.dd.pdf'(여러 날이면 _yy.mm.dd-dd) 를 만듭니다."))
+        self.head_note = muted_label(HEAD_AUTO)
+        texts.addWidget(self.head_note)
         head.addLayout(texts, 1)
+        # 길 고르기 — 폴더를 읽어 앱이 짜는 길 / 서식만 쓰고 사람이 증빙 · 글자를 넣는 길(담당자 2026-12-18)
+        self.mode_auto = QPushButton("폴더에서 자동으로")
+        self.mode_auto.setToolTip("폴더를 고르면 출장신청서 · 증빙을 읽어 앱이 출장증빙을 짭니다")
+        self.mode_manual = QPushButton("직접 만들기 (서식만)")
+        self.mode_manual.setToolTip("출장증빙 서식만 쓰고 증빙 파일과 일자 · 금액 글자는 직접 넣습니다 — 앱이 짐작하거나 셈하지 않습니다")
+        for button, manual_mode in ((self.mode_auto, False), (self.mode_manual, True)):
+            button.setObjectName("person")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _on=False, m=manual_mode: self.set_mode(m))
+            head.addWidget(button, 0, Qt.AlignVCenter)
         self.state_pill = Pill("준비", "neutral")
         head.addWidget(self.state_pill, 0, Qt.AlignVCenter)
         head.addWidget(LogSendButton("출장증빙자료 만들기"), 0, Qt.AlignVCenter)
@@ -1493,6 +1515,12 @@ class TravelPage(QWidget):
         row.addWidget(self.make_button)
         row.addWidget(self.open_button)
         row.addWidget(self.folder_button)
+        # 자동으로 짠 쪽을 글자째 직접 고치기로 — 앱이 읽은 일자 · 금액이 마음에 안 들 때 그대로 가져가 고친다(담당자 2026-12-18)
+        self.to_manual_button = QPushButton("직접 고치기로 가져가기")
+        self.to_manual_button.setObjectName("ghost")
+        self.to_manual_button.setToolTip("지금 짠 출장증빙의 쪽들을 '직접 만들기 (서식만)' 로 가져가 글자 · 증빙을 마음대로 고칩니다")
+        self.to_manual_button.clicked.connect(self._to_manual_clicked)
+        row.addWidget(self.to_manual_button)
         row.addStretch(1)
         # 여러 폴더를 넣었으면 — 이 폴더를 만든 뒤 다음 폴더로(담당자 2026-11-10 "여러 폴더를 선택할 수 있도록")
         self.next_button = QPushButton("")
@@ -2637,6 +2665,7 @@ class TravelPage(QWidget):
         self.problem_label.setText("\n".join(f"· {p}" for p in problems[:14]) + (f"\n· … 외 {len(problems) - 14}개" if len(problems) > 14 else ""))
         self.make_button.setText(f"출장증빙 내보내기 ({len(ready)}명 · PDF {len(ready)}개)" if len(ready) > 1 else "출장증빙 내보내기")
         self.make_button.setEnabled(files and bool(ready))
+        self.to_manual_button.setEnabled(files and bool(trips))
         after = self._next_folder() if folder else ""
         self.next_button.setVisible(bool(after))
         self.next_button.setText(f"다음 폴더 — {Path(after).name}" if after else "")
@@ -2645,7 +2674,7 @@ class TravelPage(QWidget):
         self.next_button.style().polish(self.next_button)
         self.open_button.setVisible(bool(self._made))
         self.folder_button.setVisible(bool(self._made))
-        if not self._made:
+        if not self._made and not self.manual_mode():
             self.state_pill.set_status({"folder": "준비", "review": "신청서 검토"}.get(stage, "증빙 확인"), "neutral")
 
     def _fill_people(self, trips: list[model.Trip]) -> None:
@@ -2846,6 +2875,62 @@ class TravelPage(QWidget):
                 lines.append(f"다음 폴더: {Path(after).name} — 아래 [다음 폴더] 를 누르세요")
         self.result_label.setText("\n".join(lines))
         self._sync()
+
+    # ── 직접 만들기(서식만) ────────────────────────────────────────────────
+    def set_mode(self, manual_mode: bool, remember: bool = True) -> None:
+        """자동 길 · 직접 만들기를 오간다 — 서로의 입력은 그대로 둔다. 마지막으로 쓴 길을 기억해 다음에 그 길로 연다."""
+        self.stack.setCurrentWidget(self.manual if manual_mode else self.area)
+        self.mode_auto.setChecked(not manual_mode)
+        self.mode_manual.setChecked(manual_mode)
+        self.head_note.setText(HEAD_MANUAL if manual_mode else HEAD_AUTO)
+        if manual_mode:
+            self.manual._sync()
+            self.state_pill.set_status("직접 만들기", "neutral")
+        else:
+            self._sync()
+        if remember and (settings.load().travel_mode == "manual") != manual_mode:
+            settings.update(travel_mode="manual" if manual_mode else "")
+
+    def manual_mode(self) -> bool:
+        stack = getattr(self, "stack", None)
+        return stack is not None and stack.currentWidget() is self.manual
+
+    def manual_sources(self) -> list[tuple[str, model.Trip]]:
+        """직접 만들기로 가져갈 자동 길의 출장 — ③ 출장자별 증빙 확인까지 읽었을 때만, 출장자마다(한 사람이 두 그룹이면 날짜를 붙여)."""
+        if self._stage != "files" or not self.folder_edit.text().strip():
+            return []
+        trips = [t for t in self.trips() if any((t.stay, t.public, t.tolls, t.lodging, t.other)) or t.has_route()]
+        twice = {t.name for t in trips if sum(1 for o in trips if o.name == t.name) > 1}
+        return [((t.name or "출장자") + (f" ({t.start:%m-%d})" if t.name in twice and t.start else ""), t) for t in trips]
+
+    def manual_folder(self) -> str:
+        return self.folder_edit.text().strip() or self._trip_root()
+
+    def _to_manual_clicked(self) -> None:
+        sources = self.manual_sources()
+        if not sources:
+            QMessageBox.information(self, "직접 고치기로 가져가기", "가져갈 출장증빙이 없습니다 — 증빙이 있는 출장자가 없습니다.")
+            return
+        index = 0
+        if len(sources) > 1:
+            from PySide6.QtWidgets import QMenu
+            menu = QMenu(self)
+            for n, (label, _trip) in enumerate(sources):
+                menu.addAction(label).setData(n)
+            chosen = menu.exec(self.to_manual_button.mapToGlobal(self.to_manual_button.rect().bottomLeft()))
+            if chosen is None:
+                return
+            index = chosen.data()
+        self.to_manual(index)
+
+    def to_manual(self, index: int = 0, replace: bool | None = None) -> bool:
+        """자동 길의 출장자 index 의 쪽들을 직접 만들기로 가져가 그 화면을 연다."""
+        sources = self.manual_sources()
+        if not 0 <= index < len(sources):
+            return False
+        _label, trip = sources[index]
+        self.set_mode(True)
+        return self.manual.import_trip(trip, self.folder_edit.text().strip(), replace=replace)
 
     def shutdown(self) -> None:
         if self._owns_browser and self.browser is not None:
