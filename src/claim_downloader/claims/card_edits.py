@@ -216,7 +216,7 @@ def apply(item, edits: dict | None = None) -> list[str]:
             m.content = [p.strip() for p in str(edits["content"]).splitlines() if p.strip()]
             m.sources["content"] = SOURCE
         if edits.get("attendees"):
-            m.attendees, m.numbers, m.number_from = [], {}, {}
+            m.attendees, m.numbers, m.number_from, m.side_numbers = [], {}, {}, set()
             for name, org, no in edits["attendees"]:
                 if not name:
                     continue

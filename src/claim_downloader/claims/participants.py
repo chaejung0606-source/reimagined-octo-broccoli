@@ -1,6 +1,7 @@
 """참여연구원 명단 · 회의 참석자 나누기 — 카드청구 회의비(17)의 ERP 회의록등록 창에 참석자를 넣을 때(담당자 2026-10-20).
 
-담당자 규칙: 회의록의 소속이 **비었거나 · 강원대학교 · 학과명**이면 참여인력이나 내부참석자에서 검색하고, **그 밖의 소속은 외부참석자**로 쓴다.
+담당자 규칙(2026-12-18 — classify): 이름이 참여인력 명단에 있으면 참여인력, 회의록 명단에 학번 · 사번이 있으면 내부참석자(그 번호로만 찾고 못 찾으면
+외부참석자로), 둘 다 아니면 외부참석자. (2026-10-20 ~ 12-16 에는 소속 — 비었거나 · 강원대학교 · 학과명 — 으로 학교 안 사람을 가렸다.)
 참여인력인지는 ERP '참여연구원 현황표' 출력물(Prn_PrjPartInfo.xlsx · .pdf — 담당자가 보낸 첨부)로 본다. 둘 다 한 사람이 두 줄이다:
 윗줄 '이름 소속 역할 …', 아랫줄 '(직번) 참여시작일 …'. 직번은 사번 6자리 · 학번 9자리 · 그 밖 13자리까지 있었다(실측 2026-10-20).
 실명 · 직번이 든 파일이라 저장소에 올리지 않는다 — 위치는 설정(participants_file)이나 카드 폴더에서 찾는다.
@@ -49,6 +50,7 @@ class Attendee:
     note: str = ""                 # 앱이 고르지 않는 까닭(참여연구원 명단에 같은 이름 여럿) — attendees.add 가 사람에게 넘긴다
     no_from: str = ""              # emp_no 를 어디서 — '참여연구원 명단' · 증빙 파일 이름 · 'AI'
     hint: str = ""                 # 넣은 뒤 '신청 전 확인할 것' 으로 남길 말(고르는 것은 막지 않음)
+    by_name: bool = False          # 번호 없이 이름으로 찾는 내부참석자 — 회의록 없는 회의비의 결과보고 · 서명부 명단(담당자 2026-12-18)
 
     @property
     def kind_name(self) -> str:
@@ -190,6 +192,59 @@ def merged(*lists: list[Member]) -> list[Member]:
     return out
 
 
+REVIEW_HEAD = ("과제번호", "과제명", "이름", "사번 · 직번", "소속", "어디서", "읽은 때")
+
+
+def review_rows(file_path: str = "", project_names: dict[str, str] | None = None) -> list[list[str]]:
+    """앱이 참여인력을 가릴 때 쓰는 명단을 사람이 검토할 표로(담당자 2026-12-18 "참여인력 명단 제가 다시 검토할 수 있게 파일을 주세요") —
+    과제마다 앱이 기억한 ERP 참여인력 목록(_참여인력목록.json — 카드 회의비를 넣을 때 참여인력선택 창에서 읽음)과 참여연구원 명단 파일.
+    줄은 REVIEW_HEAD 차례. 번호는 글자 그대로(엑셀이 숫자로 바꿔 앞 0 이 사라지지 않게 부르는 곳이 글자 칸으로 쓴다)."""
+    names = project_names or {}
+    rows = []
+    for project, entry in sorted(_read_part_lists().items()):
+        if not isinstance(entry, dict):
+            continue
+        for p in entry.get("people") or []:
+            if isinstance(p, dict) and p.get("name"):
+                rows.append([project, names.get(project, ""), str(p.get("name", "")), str(p.get("no", "")), str(p.get("dept", "")),
+                             PART_LIST_LABEL, str(entry.get("at", ""))])
+    if file_path and os.path.isfile(file_path):
+        when = dt.datetime.fromtimestamp(os.path.getmtime(file_path)).strftime("%Y-%m-%d %H:%M")
+        for m in read(file_path):
+            rows.append(["", "", m.name, m.emp_no, m.dept, f"{ROSTER} 파일({os.path.basename(file_path)})", when])
+    return rows
+
+
+def export_review(out: str, file_path: str = "", project_names: dict[str, str] | None = None) -> int:
+    """review_rows 를 엑셀 한 장으로(머리 굵게 · 고정 · 거르기 · 번호는 글자 칸). 줄 수. 덮어쓰지 않게 이름은 부르는 곳이 정한다."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    rows = review_rows(file_path, project_names)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "참여인력 명단"
+    sheet.append(list(REVIEW_HEAD))
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="EEEAFD")
+    for row in rows:
+        sheet.append(row)
+    for r in range(2, len(rows) + 2):
+        for c in (1, 4):                                    # 과제번호 · 사번은 글자 — 앞 0 · 긴 숫자가 바뀌지 않게
+            sheet.cell(r, c).number_format = "@"
+    for col, width in zip("ABCDEFG", (15, 36, 12, 15, 28, 34, 17)):
+        sheet.column_dimensions[col].width = width
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = f"A1:G{len(rows) + 1}"
+    book.save(out)
+    return len(rows)
+
+
+def review_name(when: dt.date | None = None) -> str:
+    return f"참여인력 명단_{(when or dt.date.today()):%y%m%d}.xlsx"
+
+
 def find_file(setting: str, *folders: str) -> str:
     """설정의 파일 → 없으면 카드 폴더 · 그 위 폴더에서 이름에 '참여연구원' · 'PrjPartInfo' 가 든 엑셀 · PDF."""
     if setting and os.path.isfile(setting):
@@ -214,42 +269,59 @@ def _digits(text) -> str:
 ROSTER = "참여연구원 명단"
 
 
+NO_ORG = "소속 미기재"          # 회의록에 소속이 없는 외부참석자 — ERP 외부참석자 표는 소속도 필수(성명* · 소속*)
+
+
 def classify(attendees: list[tuple[str, str]], members: list[Member], numbers: dict[str, str] | None = None,
-             number_from: dict[str, str] | None = None) -> list[Attendee]:
-    """회의록 참석자 (소속, 이름) → 참여인력 · 내부참석자 · 외부참석자.
+             number_from: dict[str, str] | None = None, side=(), stand_in: bool = False) -> list[Attendee]:
+    """회의록 참석자 (소속, 이름) → 참여인력 · 내부참석자 · 외부참석자. 담당자 2026-12-18 의 차례 그대로 — **이름과 학번 · 사번만 본다**:
+    1. 이름이 참여인력 명단(참여연구원 명단 파일 + 앱이 기억한 ERP 참여인력 목록)에 있으면 **참여인력**(먼저 등록). 명단에 같은 이름이 여럿이면
+       회의록의 번호가 같은 사람, 없으면 사람에게(note). 소속이 학교 밖으로 보여도 참여인력으로 넣고 '확인할 것' 만 남긴다(동명이인일 수 있어).
+    2. 남은 사람 가운데 **회의록 명단의 그 사람 줄에 학번 · 사번이 있으면 내부참석자** — 넣을 때 인적정보조회에서 그 번호로만 찾고, 못 찾거나 찾은 사람의
+       이름이 다르면 건너뛰어 외부참석자(소속 = 그 학번, 성명 = 이름, 검토필요)로 넣는다(card_erp · attendees — 이름으로 다시 찾지 않는다).
+    3. 참여인력도 아니고 학번 · 사번도 없는 줄의 사람은 **외부참석자**(소속 · 이름 그대로 — 소속이 비면 NO_ORG).
+       단 **회의록이 없는 회의비**(stand_in — 결과보고 · 서명부로 읽은 명단)는 번호가 없을 수 있어, 소속이 학교 밖으로 보이지 않는 사람은 내부참석자를
+       **이름으로** 찾는다(by_name — 담당자 2026-12-18 "그럴땐 내부참석자도 이름으로 검색하기"). 못 찾으면 외부참석자(그 소속)로 넣고 검토필요.
+    전에는 소속(강원대 · 학과)으로 학교 안 사람을 가려 이름으로 내부참석자를 찾았다(2026-10-20 ~ 12-16) — 담당자가 이 차례로 바꿨다.
 
-    **소속이 강원대 · 사업단이거나 비었고 명단에 이름이 있으면 참여인력**(담당자 2026-11-12 "이름이 참여인력 명단에 있으면 참여인력으로 봐주세요" ·
-    "소속이 강원대나 데이터보안활용사업단일때만 참여인력으로 보기. 소속이 안 적혀있는 경우도 있음") — 증빙의 학번 · 사번이 명단의 직번과 달라도(학생은 학번 ·
-    명단은 직번일 수 있다) 이름이 명단에 **하나**면 그 사람으로 보고 '확인할 것' 을 남긴다. 같은 이름이 여럿이면 번호가 같은 사람, 없으면 사람에게(note).
-    소속이 다른 학교 · 회사 · 기관이면 명단에 같은 이름이 있어도 외부참석자(동명이인).
-
-    numbers 는 증빙(회의록 표 · 서명부 · AI 가 읽은 것)에서 이름마다 찾은 학번 · 사번(열쇠는 띄어쓰기 뺀 이름, idnums) — 명단에 없는 사람은
-    그 번호로 인적정보조회에서 찾는다(담당자 2026-11-11 "증빙자료에 사번이나 학번이 있으면 그 번호로 먼저 조회")."""
+    numbers 는 이름마다 찾은 학번 · 사번(열쇠는 띄어쓰기 뺀 이름), side 는 그 번호를 회의록 파일이 아닌 다른 서류(서명부 · 신청 엑셀 …)에서 찾은 사람 —
+    그 번호로는 등록하지 않고 hint 로 알리기만 한다(회의록 명단에 적으면 내부참석자로 찾는다)."""
     numbers, number_from = numbers or {}, number_from or {}
+    side = {_squash(n) for n in side}
     by_name: dict[str, list[Member]] = {}
     for m in members:
         by_name.setdefault(_squash(m.name), []).append(m)
     out = []
     for org, name in attendees:
-        found = by_name.get(_squash(name), [])
-        no = _digits(numbers.get(_squash(name), ""))
-        source = number_from.get(_squash(name), "증빙") if no else ""
-        if not is_internal_org(org):
-            # 참여인력은 소속이 강원대 · 사업단(또는 비었을 때)만 — 다른 학교 · 회사 사람은 이름이 명단에 있어도 동명이인으로 본다(담당자 2026-11-12).
-            # 외부참석자는 ERP 에서 찾지 않는다 — 회의록등록 창의 성명 · 소속 칸에 글로 넣는다(번호를 쓸 곳이 없다)
-            note = "참여연구원 명단에 같은 이름이 있음 — 소속이 학교 밖이라 외부참석자로" if found else ""
-            out.append(Attendee(name, org, "external", note=note))
+        key = _squash(name)
+        found = by_name.get(key, [])
+        elsewhere = _digits(numbers.get(key, "")) if key in side else ""
+        no = "" if key in side else _digits(numbers.get(key, ""))
+        source = number_from.get(key, "회의록") if no else ""
+        outside = f"소속이 '{org}'(학교 밖으로 보임)인데 이름이 참여인력 명단에 있어 참여인력으로 넣음 — 동명이인인지 확인하세요" \
+            if org.strip() and not is_internal_org(org) else ""
+        if found:
+            same = [m for m in found if no and _digits(m.emp_no) == no]
+            if same:
+                out.append(Attendee(name, org, "part", same[0].emp_no, no_from=f"{ROSTER} · {source}", hint=outside))
+            elif len(found) == 1:
+                differs = (f"회의록의 학번 · 사번이 참여인력 명단의 직번({found[0].emp_no})과 다르지만 이름이 명단에 있어 참여인력으로 넣음"
+                           " — 같은 사람인지 확인하세요") if no else ""
+                out.append(Attendee(name, org, "part", found[0].emp_no, no_from=ROSTER, hint=" · ".join(x for x in (differs, outside) if x)))
+            else:
+                out.append(Attendee(name, org, "part", no, no_from=source,
+                                    note=f"참여인력 명단에 같은 이름이 {len(found)}명 — 직번을 보고 고르세요"))
             continue
-        same = [m for m in found if no and _digits(m.emp_no) == no]
-        if same:
-            out.append(Attendee(name, org, "part", same[0].emp_no, no_from=f"{ROSTER} · {source}"))
-        elif len(found) == 1:
-            hint = (f"증빙의 학번 · 사번이 참여연구원 명단의 직번({found[0].emp_no})과 다르지만 이름이 명단에 있어 참여인력으로 넣음"
-                    " — 같은 사람인지 확인하세요") if no else ""
-            out.append(Attendee(name, org, "part", found[0].emp_no, no_from=ROSTER, hint=hint))
-        elif len(found) > 1:
-            out.append(Attendee(name, org, "internal", no, no_from=source,
-                                note=f"참여연구원 명단에 같은 이름이 {len(found)}명 — 직번을 보고 고르세요"))
-        else:
+        if no:
             out.append(Attendee(name, org, "internal", no, no_from=source))
+            continue
+        if stand_in and not (org.strip() and not is_internal_org(org)):
+            out.append(Attendee(name, org, "internal", by_name=True,
+                                hint="회의록 없이 결과보고 · 서명부로 읽은 명단에 학번 · 사번이 없어 이름으로 찾음 — 회의록등록에서 사번 · 소속을 확인하세요"))
+            continue
+        hint = (f"회의록 명단에 학번 · 사번이 없어 외부참석자로 넣음 — 다른 서류({number_from.get(key, '증빙')})에 번호 {elsewhere} 이 있습니다. "
+                "내부참석자면 회의록 명단(또는 미리 보기 [이 결제 건 고치기])에 학번을 적으세요") if elsewhere else ""
+        if not org.strip():
+            hint = " · ".join(x for x in (f"회의록에 소속이 없어 외부참석자 소속을 '{NO_ORG}' 로 넣음 — 회의록등록에서 소속을 고치세요", hint) if x)
+        out.append(Attendee(name, org.strip() or NO_ORG, "external", hint=hint))
     return out

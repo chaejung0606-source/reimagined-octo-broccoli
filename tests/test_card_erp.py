@@ -70,22 +70,42 @@ def test_participant_xlsx_name_then_emp_no_row(tmp_path):
     assert participants.find_file(str(path)) == str(path)
 
 
-def test_attendee_rule_blank_knu_or_department_is_inside():
-    """담당자 규칙: 소속이 공란 · 강원대학교 · 학과명이면 참여인력/내부참석자, 그 밖은 외부참석자."""
+def test_attendee_rule_name_then_number_then_external():
+    """담당자 2026-12-18 차례 — 이름과 학번 · 사번만 본다: ① 이름이 참여인력 명단에 있으면 참여인력 ② 회의록 명단에 학번 · 사번이 있으면 내부참석자
+    ③ 둘 다 아니면 외부참석자(소속 · 이름). 소속으로 가르지 않는다(학교 밖 소속의 같은 이름은 참여인력으로 넣고 확인할 것만). is_internal_org 는 그대로."""
     for org in ("", "강원대학교", "강원대 AI융합학과", "컴퓨터공학과", "정보보호학", "데이터보안·활용혁신융합대학사업단", "산학협력단", "공과대학",
-                # 사업단 이름은 비슷하면 같은 곳(담당자 2026-11-12) · 끝의 괄호
                 "데이터보안활용사업단", "데이터 보안 · 활용 사업단", "데이터보안활용혁신융합대학사업단(COSS)", "COSS 사업단", "coss", "혁신융합대학",
                 "컴퓨터공학과(석사)", "Kangwon National University"):
         assert participants.is_internal_org(org), org
     for org in ("한림대학교", "(주)가나다", "가나다 주식회사", "한국가나다재단", "춘천시청", "한국전자통신연구원", "한림대학교 데이터보안연구소"):
         assert not participants.is_internal_org(org), org
     members = [participants.Member("김책임", "100001"), participants.Member("이연구", "900001"), participants.Member("이연구", "900002")]
-    got = participants.classify([("강원대학교", "김책임"), ("", "홍길동"), ("한림대학교", "김책임"), ("가나다학과", "이연구")], members)
-    # 참여인력은 소속이 강원대 · 사업단(또는 빔)일 때만 — 다른 학교 사람은 명단에 같은 이름이 있어도 동명이인(담당자 2026-11-12)
-    assert [(a.kind, a.emp_no) for a in got] == [("part", "100001"), ("internal", ""), ("external", ""), ("internal", "")]
-    assert "외부참석자로" in got[2].note and not got[0].hint and "2명" in got[3].note
-    blank = participants.classify([("", "김책임"), ("데이터보안활용사업단", "김책임")], members)
-    assert [(a.kind, a.emp_no) for a in blank] == [("part", "100001"), ("part", "100001")]
+    got = participants.classify([("강원대학교", "김책임"), ("", "홍길동"), ("한림대학교", "김책임"), ("가나다학과", "이연구"),
+                                 ("가나다학과", "박학생"), ("가나다학과", "최학생"), ("한림대학교", "정외부")], members,
+                                {"박학생": "202400001", "최학생": "202400002", "이연구": "900002"}, {}, side=["최학생"])
+    assert [(a.kind, a.emp_no, a.org) for a in got] == [
+        ("part", "100001", "강원대학교"), ("external", "", participants.NO_ORG), ("part", "100001", "한림대학교"),
+        ("part", "900002", "가나다학과"), ("internal", "202400001", "가나다학과"), ("external", "", "가나다학과"), ("external", "", "한림대학교")]
+    assert not got[0].hint and "소속이 없어" in got[1].hint and "동명이인" in got[2].hint
+    # 다른 서류(서명부 · 신청 엑셀)에서 찾은 번호로는 등록하지 않는다 — 알리기만
+    assert "다른 서류" in got[5].hint and "202400002" in got[5].hint
+    assert participants.classify([("", "이연구")], members)[0].note.startswith("참여인력 명단에 같은 이름이 2명")
+    # 회의록이 없는 회의비(결과보고 · 서명부 명단) — 번호 없는 학교 사람은 이름으로 찾는다(학교 밖 소속은 그대로 외부)
+    stand = participants.classify([("", "홍길동"), ("가나다학과", "최학생"), ("한림대학교", "정외부")], members, stand_in=True)
+    assert [(a.kind, a.by_name) for a in stand] == [("internal", True), ("internal", True), ("external", False)]
+
+
+def test_participant_list_review_file(tmp_path, isolated_home):
+    """담당자 2026-12-18 "참여인력 명단 제가 다시 검토할 수 있게 파일을 주세요" — 앱이 쓰는 명단(ERP 목록 + 명단 파일)을 엑셀로."""
+    from openpyxl import load_workbook
+    assert participants.review_rows() == []
+    participants.remember_list("202408470003", [{"k_EMP_NM": "가 나", "k_EMP_NO": "012345", "k_BLNG_DEPT_NM": "사업단"}])
+    out = tmp_path / participants.review_name()
+    assert participants.export_review(str(out), project_names={"202408470003": "2026년도 사업비"}) == 1
+    sheet = load_workbook(out).active
+    assert [c.value for c in sheet[1]] == list(participants.REVIEW_HEAD)
+    row = [c.value for c in sheet[2]]
+    assert row[:5] == ["202408470003", "2026년도 사업비", "가나", "012345", "사업단"] and row[5] == participants.PART_LIST_LABEL
 
 
 # ── 회의록 표 ────────────────────────────────────────────────────────
@@ -133,8 +153,12 @@ def test_plan_shows_who_the_app_types_and_who_the_person_adds(tmp_path):
     plan = card_erp.plan_item(item, 0, [participants.Member("가", "100001")])
     text = "\n".join(plan.lines)
     assert "회의록등록: 11:00~12:00 · 장소 사업단 회의실" in text
-    assert "참여인력: 가(100001)" in text and "내부참석자: 나 · 가나다학과 — 앱이 [행 추가] 창에서 고름(학번 · 사번이 있으면 번호로 먼저, 없으면 이름 · 소속이 하나일 때)" in text
-    assert "외부참석자: 다 · 한림대학교 — 앱이 넣음" in text and "09_" in text
+    # 담당자 2026-12-18 — 회의록 명단에 학번 · 사번이 없는 '나'(학과 소속)는 내부참석자가 아니라 외부참석자
+    assert "참여인력: 가(100001) · 강원대학교 — 먼저 넣음" in text and not any(line.startswith("  내부참석자:") for line in text.splitlines())
+    assert "외부참석자: 나 · 가나다학과, 다 · 한림대학교 — 앱이 성명 · 소속을 넣음(참여인력 · 내부참석자 다음에)" in text and "09_" in text
+    item.meeting.numbers["나"] = "202400001"                  # 회의록 명단에 학번이 있으면 내부참석자 — 그 번호로만 찾는다
+    text = "\n".join(card_erp.plan_item(item, 0, [participants.Member("가", "100001")]).lines)
+    assert "내부참석자: 나(202400001) · 가나다학과 — 학번 · 사번으로만 찾고 못 찾거나 이름이 다르면 외부참석자(소속 = 학번)로, 검토필요" in text
     assert card_erp.attachments(item)[0].endswith("회의비 지출 공문.pdf")          # 공문이 맨 앞, PDF · 그림만
     assert {os.path.basename(p) for p in card_erp.attachments(item)} == {"회의비 지출 공문.pdf", "0915 영수증.pdf", "사진.jpg"}
     _v, _p, missing = card_erp.meeting_plan(item, [])
@@ -405,17 +429,22 @@ def test_attendees_are_picked_in_the_two_finder_windows_only_when_certain():
             minutes = context.new_page()
             minutes.goto("http://erp.test/minutes")
             people = [participants.Attendee("가", "가나다학과", "part", "100001"),       # 참여인력 목록에서 직번 · 이름
-                      participants.Attendee("라", "마바사학과", "internal"),              # 같은 이름 셋 중 소속이 맞는 하나
+                      participants.Attendee("라", "마바사학과", "internal", by_name=True),  # (회의록 없는 회의비) 같은 이름 셋 중 소속이 맞는 하나
                       participants.Attendee("마", "", "part", "100009"),                 # 참여인력 목록에 없음 → 인적정보에서 직번으로
-                      participants.Attendee("사", "", "internal"),                       # 졸업 하나뿐 — 안 고른다
-                      participants.Attendee("자", "", "internal", note="참여연구원 명단에 같은 이름이 2명")]
+                      participants.Attendee("사", "", "internal", by_name=True),          # 졸업 하나뿐 — 안 고른다
+                      participants.Attendee("자", "", "part", note="참여인력 명단에 같은 이름이 2명"),
+                      participants.Attendee("차", "", "internal", "202499999"),          # 그 학번의 사람이 없음 — 건너뜀(이름으로 다시 찾지 않음)
+                      participants.Attendee("카", "", "internal", "300001"),             # 그 학번은 있는데 이름이 다름 — 건너뜀
+                      participants.Attendee("라", "", "internal")]                       # 번호 없는 내부참석자 — 찾지 않음(회의록이 있는 회의비)
             wait = lambda s: minutes.wait_for_timeout(int(s * 1000))  # noqa: E731
             lines: list[str] = []
             names = lambda: [x["name"] for x in card_erp._inside_names(minutes)]  # noqa: E731
             report = attendees.add(minutes, people, lines.append, wait, names)
             assert report.added == ["가", "라", "마"]
-            assert set(report.left) == {"사", "자"} and "재직 · 재학이 아님" in report.left["사"]
-            assert lines and not any(n in line for line in lines for n in ("100001", "100009", "202400001", "마바사학과"))   # 기록에 사번 · 소속 없음
+            assert set(report.left) == {"사", "자", "차", "카", "라"} and "재직 · 재학이 아님" in report.left["사"]
+            assert report.left["차"] == attendees.NO_NOT_FOUND and report.left["카"] == attendees.NAME_DIFFERS
+            assert not any("이름" in line and "번째 사람" in line and "찾기(이름" in line for line in lines if "6번째" in line or "7번째" in line)
+            assert lines and not any(n in line for line in lines for n in ("100001", "100009", "202400001", "300001", "마바사학과"))   # 기록에 사번 · 소속 없음
             assert all("번째 사람" in line for line in lines if "✓" in line or "✗" in line)                               # 사람은 차례로만
             assert any("마: 참여인력 목록에 없어 내부참석자로" in r for r in report.review)
             on = card_erp._inside_names(minutes)
@@ -447,22 +476,24 @@ def test_internal_people_on_the_erp_participant_list_become_participants():
               participants.Attendee("가", "가나다학과", "internal", "202600009"),           # 번호가 달라도 이름이 하나 → 참여인력(확인할 것)
               participants.Attendee("바", "아자학과", "internal", "202600001"),             # 목록에 없음
               participants.Attendee("라", "마바사학과", "internal", "100005"),               # 번호 · 이름
-              participants.Attendee("하", "", "external"),                                  # 외부참석자 → 그대로
-              participants.Attendee("다", "한림대학교", "external"),                         # 소속이 학교 밖 — 목록에 같은 이름이 있어도 동명이인
+              participants.Attendee("하", "", "external"),                                  # 외부참석자 · 목록에 없음 → 그대로
+              participants.Attendee("다", "한림대학교", "external"),                         # 외부참석자도 이름이 목록에 있으면 참여인력(2026-12-18, 확인할 것)
               participants.Attendee("라", "", "internal", "202600002"),                     # 같은 이름 둘 · 번호가 둘 다 아님 → 그대로
               participants.Attendee("가", "가나다학과", "internal", note="명단에 같은 이름 2명"),  # 명단 동명이인이어도 ERP 목록에서 하나면
               participants.Attendee("사", "", "external")]                                   # 이미 창의 표에 든 사람 — 건드리지 않음
     got, moved, notes = attendees.regroup(rows + [{"k_EMP_NO": "100006", "k_EMP_NM": "사"}], people, skip=["사 "])
-    assert moved == 6
+    assert moved == 7
     assert [(p.kind, p.emp_no) for p in got] == [("part", "100001"), ("part", "100002"), ("part", "100003"), ("internal", ""),
                                                   ("part", "100001"), ("internal", "202600001"), ("part", "100005"), ("external", ""),
-                                                  ("external", ""), ("internal", "202600002"), ("part", "100001"), ("external", "")]
+                                                  ("part", "100003"), ("internal", "202600002"), ("part", "100001"), ("external", "")]
+    assert "소속이 회의록과 다름" in got[8].hint
     assert got[0].no_from == "ERP 참여인력 목록(이름 · 소속)" and got[6].no_from == "ERP 참여인력 목록(번호 · 이름)"
     assert "소속이 회의록과 다름" in got[2].hint and not got[0].hint
     assert "사번과 다르지만" in got[4].hint and not got[10].note
     assert notes[3] == "4번째 사람: 내부참석자로 — 같은 이름 2줄" and "번호와 목록의 사번이 다름" in notes[4]
-    assert "목록 6줄에 같은 이름이 없음" in notes[5] and "같은 이름 2줄 · 번호가 같은 줄 없음" in notes[7]
-    assert len(notes) == 9                                                             # 외부참석자 · 표에 든 사람은 기록도 없음
+    assert "목록 6줄에 같은 이름이 없음" in notes[5] and notes[7].startswith("8번째 사람: 외부참석자로")
+    assert "같은 이름 2줄 · 번호가 같은 줄 없음" in notes[9]
+    assert len(notes) == 11                                                            # 표에 든 사람은 기록도 없음
     assert not any(n in "".join(notes) for n in ("100001", "100005", "한림", "가나다", "마바사"))      # 기록에 사번 · 소속 없음(이름도 — 'N번째 사람')
     assert all(n.split(":")[0].endswith("번째 사람") for n in notes)
 
@@ -489,7 +520,7 @@ def test_participant_list_is_read_once_and_the_window_closed_then_they_go_in_as_
             assert any("참여인력선택 목록 3줄 · 이름 읽힌 줄 3 · 열 " in line and "k_EMP_NM" in line for line in lines)
             assert card_erp._inside_names(minutes) == before                       # 아무도 들어가지 않았다
             people, moved, _notes = attendees.regroup(rows, [participants.Attendee("바", "산학협력단", "internal"),
-                                                             participants.Attendee("라", "마바사학과", "internal")])
+                                                             participants.Attendee("라", "마바사학과", "internal", "202400001")])
             assert moved == 1
             names = lambda: [x["name"] for x in card_erp._inside_names(minutes)]  # noqa: E731
             report = attendees.add(minutes, people, lines.append, wait, names)
@@ -577,8 +608,9 @@ def test_sign_sheet_tables_are_read_row_by_row_so_the_number_column_can_be_anywh
     assert idnums.numbers_for_names([text], ["가나다", "라마바"]) == {"가나다": "202600001", "라마바": "202600002"}
 
 
-def test_sign_sheet_numbers_are_used_to_find_people_first(tmp_path):
-    """결제 건 폴더의 서명부 PDF 에 '이름 학번' 이 같은 줄에 있으면 그 번호 — 계획에 어디서 읽었는지 보이고, 참석자는 그 번호로 찾는다."""
+def test_sign_sheet_numbers_are_only_told_when_the_minutes_has_a_list(tmp_path):
+    """결제 건 폴더의 서명부 PDF 에 '이름 학번' 이 같은 줄에 있으면 그 번호를 읽지만 — 회의록이 있으면 등록은 회의록 명단의 번호로만(담당자 2026-12-18
+    "회의록 파일의 명단의 이름 검토(이름과 학번/사번만 검토)"). 서명부의 번호는 확인할 것으로 알리기만 한다."""
     period = tmp_path / "26-09(09.09. ~ 10.08.)"
     folder = period / "기타운영경비 0915 사업단 운영회의"
     touch(folder / "0915 영수증.pdf")
@@ -589,12 +621,30 @@ def test_sign_sheet_numbers_are_used_to_find_people_first(tmp_path):
     job = card.load_job(str(period), read_text=reader({"0915 영수증.pdf": RECEIPT, "회의 서명부.pdf": sheet}))
     m = job.items[0].meeting
     assert m.numbers == {"나나": "202600002", "다다": "202699999"} and m.number_from["나나"] == "회의 서명부.pdf"
+    assert m.side_numbers == {"나나", "다다"} and not m.stand_in
     _v, people, _missing = card_erp.meeting_plan(job.items[0], [participants.Member("가가", "100001")])
-    assert [(p.name, p.kind, p.emp_no) for p in people] == [("가가", "part", "100001"), ("나나", "internal", "202600002"),
-                                                            ("다다", "external", "")]     # 외부참석자는 ERP 에서 찾지 않는다(글로 넣음)
+    assert [(p.name, p.kind, p.emp_no) for p in people] == [("가가", "part", "100001"), ("나나", "external", ""), ("다다", "external", "")]
     plan = card_erp.plan_item(job.items[0], 0, [participants.Member("가가", "100001")])
-    inside = next(e for e in plan.entries if e.label == "내부참석자")
-    assert "학번 · 사번: 회의 서명부.pdf" in inside.source and "번호로 먼저" in inside.source
+    outside = next(e for e in plan.entries if e.label == "외부참석자")
+    assert "다른 서류(회의 서명부.pdf)에 번호 202600002" in outside.check and not any(e.label == "내부참석자" for e in plan.entries)
+
+
+def test_meeting_without_minutes_uses_the_sign_sheet_numbers_and_names(tmp_path):
+    """회의록이 없는 회의비(결과보고 · 서명부로 명단) — 서명부의 번호는 명단의 번호로 쓰고, 번호가 없는 사람은 이름으로 찾는다(담당자 2026-12-18)."""
+    period = tmp_path / "26-09(09.09. ~ 10.08.)"
+    folder = period / "기타운영경비 17 0915 데이터 특강"
+    touch(folder / "0915 영수증.pdf")
+    touch(folder / "특강 결과보고.pdf")
+    touch(folder / "특강 서명부.pdf")
+    report = "특강 결과 보고\n1. 행사명: 데이터 특강\n2. 일시: 2026. 9. 15.(화) 14:00 ~ 16:00\n3. 장소: 사업단 세미나실\n" \
+             "4. 주요 내용: 데이터 보안 사례를 함께 살펴보고 실습하였음.\n"
+    sheet = "참석자 서명부\n연번 소속 성명 학번 서명\n1 가나다학과 나나 202600002 (서명)\n2 가나다학과 라라 (서명)\n3 한림대학교 다다 (서명)"
+    job = card.load_job(str(period), read_text=reader({"0915 영수증.pdf": RECEIPT, "특강 결과보고.pdf": report, "특강 서명부.pdf": sheet}))
+    m = job.items[0].meeting
+    assert m.stand_in and "나나" not in m.side_numbers and m.numbers.get("나나") == "202600002"
+    _v, people, _missing = card_erp.meeting_plan(job.items[0], [])
+    assert [(p.name, p.kind, p.emp_no, p.by_name) for p in people] == [("나나", "internal", "202600002", False), ("라라", "internal", "", True),
+                                                                       ("다다", "external", "", False)]
 
 
 def test_classify_uses_the_evidence_number_before_the_name():
@@ -607,14 +657,15 @@ def test_classify_uses_the_evidence_number_before_the_name():
     # 번호가 명단의 직번과 달라도 이름이 명단에 하나면 참여인력(담당자 2026-11-12) — 확인할 것으로
     assert (by["가"].kind, by["가"].emp_no) == ("part", "100001") and "직번(100001)과 다르지만" in by["가"].hint
     assert (by["신"].kind, by["신"].emp_no, by["신"].no_from) == ("internal", "202600005", "서명부.pdf")
-    assert (by["외"].kind, by["외"].emp_no) == ("external", "")
-    assert (by["무"].kind, by["무"].emp_no) == ("internal", "")
+    # 소속은 보지 않는다 — 회의록 명단에 학번이 있으면 내부참석자(그 번호로만 찾는다), 없으면 외부참석자(담당자 2026-12-18)
+    assert (by["외"].kind, by["외"].emp_no) == ("internal", "202600006")
+    assert (by["무"].kind, by["무"].emp_no, by["무"].org) == ("external", "", participants.NO_ORG)
     # 번호가 없거나 같은 이름 누구와도 다르면 — 명단의 같은 이름이 둘이면 사람에게
-    assert participants.classify([("", "라")], members)[0].note.startswith("참여연구원 명단에 같은 이름이 2명")
-    assert participants.classify([("", "라")], members, {"라": "202600001"})[0].note.startswith("참여연구원 명단에 같은 이름이 2명")
+    assert participants.classify([("", "라")], members)[0].note.startswith("참여인력 명단에 같은 이름이 2명")
+    assert participants.classify([("", "라")], members, {"라": "202600001"})[0].note.startswith("참여인력 명단에 같은 이름이 2명")
 
 
-def test_finder_windows_search_by_number_first_then_by_name():
+def test_finder_windows_search_internal_only_by_number():
     sync_api = pytest.importorskip("playwright.sync_api")
     executable = os.environ.get("CHROMIUM_PATH", "/opt/pw-browsers/chromium")
     pages = {"http://erp.test/minutes": MINUTES_WITH_FINDERS, "http://erp.test/part": PART_WINDOW, "http://erp.test/multi": MULTI_WINDOW}
@@ -633,19 +684,19 @@ def test_finder_windows_search_by_number_first_then_by_name():
             minutes.goto("http://erp.test/minutes")
             people = [participants.Attendee("바", "", "part", "100004", no_from=participants.ROSTER),      # 목록 그대로에서 직번으로 — 검색 없이
                       participants.Attendee("마", "", "internal", "100009", no_from="서명부.pdf"),         # 인적정보조회에서 번호로
-                      participants.Attendee("라", "마바사학과", "internal", "999999", no_from="서명부.pdf")]  # 번호로 0줄 → 이름 · 소속으로
+                      participants.Attendee("라", "마바사학과", "internal", "999999", no_from="회의록 표")]  # 번호로 0줄 → 건너뜀(이름으로 다시 찾지 않음)
             wait = lambda s: minutes.wait_for_timeout(int(s * 1000))  # noqa: E731
             lines: list[str] = []
             names = lambda: [x["name"] for x in card_erp._inside_names(minutes)]  # noqa: E731
             report = attendees.add(minutes, people, lines.append, wait, names)
-            assert report.added == ["바", "마", "라"]
-            assert minutes.evaluate("window.qs") == ["100009", "999999", "라"]   # 참여인력선택은 검색하지 않았다(목록 그대로에서 직번)
+            # 담당자 2026-12-18 "내부참석자 등록시 학번을 검색하고 학번 검색이 되지 않으면 건너뛰기" — 외부참석자로 넣는 것은 card_erp
+            assert report.added == ["바", "마"] and report.left == {"라": attendees.NO_NOT_FOUND}
+            assert minutes.evaluate("window.qs") == ["100009", "999999"]   # 참여인력선택은 검색하지 않았다(목록 그대로에서 직번) · 이름 검색 없음
             assert any("직번 · 목록 그대로" in line for line in lines) and any("인적정보 찾기(번호)" in line for line in lines)
-            assert any(r.startswith("라: 증빙(서명부.pdf)의 학번 · 사번으로는 찾지 못해 이름으로 골랐습니다") for r in report.review)
             assert not any(n in line for line in lines for n in ("100004", "100009", "999999", "202400001"))   # 기록에 번호 없음
             on = card_erp._inside_names(minutes)
             assert [(x["kind"], x["name"], x["no"]) for x in on] == [("part", "바", "100004"), ("internal", "나", "100002"),   # 나: 처음부터 있던 줄
-                                                                        ("internal", "마", "100009"), ("internal", "라", "202400001")]
+                                                                        ("internal", "마", "100009")]
             browser.close()
     except Exception as error:  # noqa: BLE001 — 브라우저가 없는 곳(CI)
         if "Executable doesn't exist" in str(error) or "BrowserType.launch" in str(error):
@@ -684,7 +735,7 @@ def test_internal_attendee_is_checked_with_the_mouse_and_never_confirmed_with_an
                 wait = lambda s, m=minutes: m.wait_for_timeout(int(s * 1000))  # noqa: E731
                 lines: list[str] = []
                 names = lambda m=minutes: [x["name"] for x in card_erp._inside_names(m)]  # noqa: E731
-                report = attendees.add(minutes, [participants.Attendee("라", "마바사학과", "internal")], lines.append, wait, names)
+                report = attendees.add(minutes, [participants.Attendee("라", "마바사학과", "internal", "202400001")], lines.append, wait, names)
                 if picked:
                     assert report.added == ["라"] and alerts == []
                 else:
@@ -789,9 +840,10 @@ def test_internal_attendees_go_into_one_finder_window_and_one_confirm():
                             "const next = all.filter(p => p[1] === q || p[0] === q); if (JSON.stringify(next) === JSON.stringify(shown)) return;"
                             " shown = next; setTimeout(draw, 100);", 1)
     assert "JSON.stringify(next)" in window
-    people = [participants.Attendee("라", "마바사학과", "internal"),           # 같은 이름 셋 중 소속으로
-              participants.Attendee("라", "산학협력단", "internal"),           # 같은 검색 결과 — 앞 체크를 끄고 이 줄
-              participants.Attendee("사", "", "internal"),                   # 졸업 하나뿐 — 안 고른다(창은 그대로 다음 사람)
+    # 이름으로 찾는 사람은 회의록 없는 회의비(결과보고 · 서명부 명단)에서만(by_name — 담당자 2026-12-18)
+    people = [participants.Attendee("라", "마바사학과", "internal", by_name=True),   # 같은 이름 셋 중 소속으로
+              participants.Attendee("라", "산학협력단", "internal", by_name=True),   # 같은 검색 결과 — 앞 체크를 끄고 이 줄
+              participants.Attendee("사", "", "internal", by_name=True),           # 졸업 하나뿐 — 안 고른다(창은 그대로 다음 사람)
               participants.Attendee("마", "", "internal", "100009", no_from="서명부.pdf")]
     report, lines, opened, alerts, inside, pages_left = _batch_run(window, people)
     assert opened == 1, lines                                               # 창은 한 번만
@@ -811,7 +863,7 @@ def test_a_stray_person_in_the_basket_stops_the_confirm():
              " document.getElementById('basket').appendChild(tr); }\n")
     window = window.replace("function fn_moveDown() { setTimeout(() => {", stray + "function fn_moveDown() { setTimeout(() => { addStray();", 1)
     assert "addStray();" in window
-    people = [participants.Attendee("라", "마바사학과", "internal"), participants.Attendee("마", "", "internal", "100009")]
+    people = [participants.Attendee("라", "마바사학과", "internal", "202400001"), participants.Attendee("마", "", "internal", "100009")]
     report, lines, opened, alerts, inside, pages_left = _batch_run(window, people)
     assert report.added == [] and set(report.left) == {"라", "마"}
     assert all("회의록에 없는 사람이 함께 들어가" in why for why in report.left.values())
@@ -971,8 +1023,8 @@ def test_real_erp_arrows_are_told_apart_by_their_picture_not_their_alt_text():
 
 
 def test_snack_and_per_person_limit_fill_arbitrary_participants_and_save_without_asking():
-    """다과비 16만원 · 회의록 참석자 넷 중 하나(졸업한 사람)를 못 정함 — 식비청구 '아니오' · 다과 칸에 금액, 참여인력에서 한 명을 임의로 채워
-    4명으로 저장하고, 못 정한 사람 · 임의로 넣은 사람을 '확인 필요' 로 남긴다. 노란 띠로 묻지 않는다."""
+    """다과비 16만원(1인 5만원 — 4명) · 회의록 참석자 둘 중 하나는 학번으로 찾지 못해 외부참석자(소속 = 학번)로 — 식비청구 '아니오' · 다과 칸에 금액,
+    참여인력에서 한 명을 임의로 채워 4명으로 저장하고, 못 찾은 사람 · 임의로 넣은 사람을 '확인 필요' 로 남긴다. 노란 띠로 묻지 않는다."""
     sync_api = pytest.importorskip("playwright.sync_api")
     executable = os.environ.get("CHROMIUM_PATH", "/opt/pw-browsers/chromium")
     pages = {"http://erp.test/card": CARD_FORM, "http://erp.test/minutes": MEETING_WINDOW, "http://erp.test/part": PART_WINDOW,
@@ -981,7 +1033,8 @@ def test_snack_and_per_person_limit_fill_arbitrary_participants_and_save_without
                          snack=True, snack_from="폴더 이름", meeting_region="춘천",
                          meeting=card.Minutes(start="10:00", end="11:00", place="사업단 회의실", agenda="운영 회의",
                                               content=["사업단 운영 현황과 하반기 일정을 논의하였음."],
-                                              attendees=[("가나다학과", "가"), ("", "사"), ("한림대학교", "다")]))
+                                              attendees=[("가나다학과", "가"), ("", "사")],
+                                              numbers={"사": "300009"}, number_from={"사": "회의록 표"}))
     members = [participants.Member("가", "100001", "가나다학과")]
     try:
         with sync_api.sync_playwright() as p:
@@ -998,11 +1051,17 @@ def test_snack_and_per_person_limit_fill_arbitrary_participants_and_save_without
             ok, why = card_erp._minutes(page, page.main_frame, item, logs.append, lambda m: asked.append(m) or False, wait, [], result, members)
             assert (ok, asked) == (True, []), (why, asked, logs)
             saved = page.evaluate("window.saved")
-            assert saved == {"heads": 4, "meal": 0, "snack": 160000, "no": True}       # 나(창에 있던 사람) · 가 · 다 · 임의 1명
+            assert saved == {"heads": 4, "meal": 0, "snack": 160000, "no": True}       # 나(창에 있던 사람) · 가 · 사(외부) · 임의 1명
             assert any("다과비(폴더 이름) — 식비청구 '아니오' · 회의비(다과) 160,000원" in line for line in result.lines)
-            assert any(r.startswith("회의록에서 못 정한 사람(확인 필요): 사") for r in result.review)
+            # 학번으로 못 찾은 사람은 건너뛰고 외부참석자(소속 = 학번)로 — 검토필요(담당자 2026-12-18)
+            assert any(r.startswith("사(학번 · 사번 300009): 그 학번 · 사번으로 찾은 사람이 없음") and "검토필요" in r for r in result.review)
+            assert not any(r.startswith("회의록에서 못 정한 사람") for r in result.review)
+            assert any("✓ 외부참석자: 사 · 300009" in line for line in logs)          # 외부참석자 표에 성명 · 소속(학번)
+            # 차례 — 참여인력 먼저, 그다음 내부참석자(학번), 외부참석자는 맨 뒤(건너뛴 사람까지)
+            at = lambda word: next(i for i, line in enumerate(logs) if word in line)  # noqa: E731
+            assert at("참여인력 찾기(") < at("인적정보 찾기(번호)") < at("외부참석자: 사")
             arbitrary = [r for r in result.review if r.startswith("임의로 넣은 참여인력(확인 필요): 바")]
-            assert arbitrary and "회의록에서 못 정한 사람 1명" in arbitrary[0]
+            assert arbitrary and "1인 50,000원 한도로 4명 이상 필요" in arbitrary[0]
             assert not any("회의록에 없는 참여인력: 바" in r for r in result.review)            # 임의로 넣은 사람은 따로 알린다
             assert not any(n in line for line in logs for n in ("100004", "바 ", "'바'"))      # 기록에 사번 · 이름 없음
             assert any("임의로 1명 넣음" in line for line in logs)
@@ -1029,17 +1088,17 @@ def test_erp_participant_list_is_remembered_per_project_and_used_by_the_preview(
     # 같은 이름은 앞 목록(ERP)의 것만 — 명단 파일과 겹쳐 '같은 이름 둘' 이 되지 않게
     both = participants.merged(members, [participants.Member("가", "999999"), participants.Member("다", "100003")])
     assert [(m.name, m.emp_no) for m in both] == [("가", "100001"), ("나", "100002"), ("다", "100003")]
-    # 미리 보기: 명단이 있으면 학교 안 사람이 참여인력으로, 없으면 내부참석자 + '미리 보기에서는 못 가림'
+    # 미리 보기: 명단이 있으면 이름이 명단에 있는 사람이 참여인력으로(소속은 보지 않음 — 2026-12-18), 없으면 '미리 보기에서는 못 가림'
     item = card.CardItem(folder="x", name="261012_(17)_회의", req_div="17", amount=100000, used=D(2026, 10, 12),
                          meeting=card.Minutes(attendees=[("가나다학과", "가"), ("자유전공학부", "나"), ("한림대학교", "가"), ("", "라")]))
     plan = card_erp.plan_item(item, 0, both)
     part = next(e for e in plan.entries if e.label == "참여인력")
-    assert part.value.startswith("2명: 가(100001)") and "참여인력 명단으로 나눔" in part.source
-    assert next(e for e in plan.entries if e.label == "외부참석자").value.startswith("1명: 가")   # 학교 밖 동명이인은 외부
+    assert part.value.startswith("3명: 가(100001)") and "참여인력 명단으로 나눔" in part.source and "동명이인" in part.check
+    assert next(e for e in plan.entries if e.label == "외부참석자").value.startswith("1명: 라")   # 학번 없는 사람은 외부
     bare = card_erp.plan_item(item, 0, [])
-    inside = next(e for e in bare.entries if e.label == "내부참석자")
-    assert inside.value.startswith("3명") and "미리 보기에서는 참여인력을 가리지 못함" in inside.check
-    assert "참여인력 명단이 아직 없음" in inside.source
+    outside = next(e for e in bare.entries if e.label == "외부참석자")
+    assert outside.value.startswith("4명") and "미리 보기에서는 참여인력을 가리지 못함" in outside.check
+    assert "참여인력 명단이 아직 없음" in outside.source
 
 
 def test_popup_mismatch_compares_the_window_with_the_picked_payment():

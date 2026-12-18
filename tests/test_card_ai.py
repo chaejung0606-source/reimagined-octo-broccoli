@@ -395,8 +395,12 @@ def test_claim_folder_sheets_give_student_numbers_but_are_not_evidence(tmp_path)
     assert item.meeting.numbers == {"학생일": "202600011", "학생이": "202600012"}
     assert item.meeting.number_from["학생일"] == "WE-Meet 신청 명단.xlsx"
     assert not any(p.endswith(".xlsx") for p in item.files)      # 증빙(첨부)은 결제 건 폴더 안의 것만
+    # 담당자 2026-12-18 — 등록은 회의록(이 결제 건은 회의록 없이 AI 가 읽은 명단) 줄의 번호로만. 청구서 폴더 엑셀의 번호는 알리기만 하고,
+    # 회의록 없는 회의비라 번호 없는 학교 사람은 이름으로 찾는다
+    assert item.meeting.side_numbers == {"학생일", "학생이"}
     _values, plan, _missing = card_erp.meeting_plan(item, [])
-    assert [(a.kind, a.emp_no) for a in plan] == [("internal", "202600011"), ("internal", "202600012")]
+    assert [(a.kind, a.emp_no, a.by_name) for a in plan] == ([("internal", "", True), ("internal", "", True)] if item.meeting.stand_in
+                                                               else [("external", "", False), ("external", "", False)])
 
 
 def test_student_minutes_pdf_text_gives_the_student_numbers(tmp_path):

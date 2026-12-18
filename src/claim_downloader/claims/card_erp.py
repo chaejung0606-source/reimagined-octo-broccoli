@@ -29,7 +29,7 @@ import time
 import traceback
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import attach, attendees, card, conference, participants as part_mod, skip
 from .form import DB_ERROR, FRAME_VISIBLE_JS, SAVE_AGAIN, SAVE_AGAIN_WAIT, SET_SELECT_JS, SET_TEXT_JS, read_state, save_draft
@@ -322,7 +322,7 @@ def meeting_plan(item: card.CardItem, members: list[part_mod.Member]) -> tuple[d
                                         ("CFRC_PURS", "회의목적(안건)"), ("CFRC_CONT", "회의내용")) if not values[key]]
     if values["CFRC_CONT"] and len(values["CFRC_CONT"].replace(" ", "")) < MIN_CONTENT:
         missing.append(f"회의내용이 {MIN_CONTENT}자보다 짧음")
-    people = part_mod.classify(m.attendees, members, m.numbers, m.number_from)
+    people = part_mod.classify(m.attendees, members, m.numbers, m.number_from, getattr(m, "side_numbers", ()), getattr(m, "stand_in", False))
     if not people:
         missing.append("참석자 이름")
     return values, people, missing
@@ -375,10 +375,16 @@ def _meeting_entries(item: card.CardItem, values: dict, people: list, need: int,
     # 참여인력 명단 = 설정의 참여연구원 명단 파일 + 지난번 넣을 때 읽어 둔 ERP 참여인력 목록(participants.remembered). 둘 다 없으면 미리 보기는 참여인력을 못 가린다
     who_src = _source(m, "attendees") + (" → 참여인력 명단으로 나눔" if listed else
                                          " → 참여인력 명단이 아직 없음(설정의 참여연구원 명단 · 한 번 넣으면 앱이 그 과제의 ERP 참여인력 목록을 기억)")
-    for kind, how in (("part", "소속이 강원대 · 사업단(또는 빔)이고 참여연구원 명단에 이름이 있음 — 앱이 [행 추가] 창에서 고름(직번 · 학번이 있으면 번호로 먼저, 이름이 맞는 줄이 하나일 때)"),
-                      ("internal", "넣을 때 그 과제의 ERP 참여인력 목록에 이름이 있으면 참여인력으로, 아니면 [행 추가] 창에서 고름(학번 · 사번이 있으면 번호로 먼저, "
-                                  "없거나 못 찾으면 이름 · 소속으로)"),
-                      ("external", "소속이 학교 밖 — 앱이 성명 · 소속을 넣음(ERP 에서 찾지 않음, 참여인력 목록에 같은 이름이 있어도 동명이인으로 봄)")):
+    # 담당자 2026-12-18 차례 — ① 이름이 참여인력 명단에 있으면 참여인력(먼저) ② 회의록 명단에 학번 · 사번이 있으면 내부참석자(그 번호로만 찾고,
+    # 못 찾거나 이름이 다르면 외부참석자 — 소속 = 그 학번, 검토필요) ③ 둘 다 아니면 외부참석자(소속 · 이름)
+    for kind, how in (("part", "이름이 참여인력 명단에 있음 — 참여인력으로 먼저, 앱이 참여인력 [행 추가] 창에서 고름(같은 이름이 여럿이면 직번으로)"),
+                      ("internal", ("회의록이 없어 결과보고 · 서명부로 읽은 명단 — 학번 · 사번이 있으면 그 번호로, 없으면 이름(· 소속)으로 인적정보조회에서 찾고, "
+                                   "못 찾으면 건너뛰고 외부참석자(소속 = 학번, 번호가 없으면 명단의 소속)로 넣고 검토필요" if getattr(m, "stand_in", False) else
+                                   "회의록 명단에 학번 · 사번이 있음 — 인적정보조회에서 그 번호로만 찾고(이름으로 다시 찾지 않음), 못 찾거나 찾은 사람의 이름이 다르면 "
+                                   "건너뛰고 외부참석자(소속 = 그 학번 · 성명 = 이름)로 넣고 검토필요")
+                       + ". 넣을 때 ERP 참여인력 목록에 이름이 있으면 참여인력으로"),
+                      ("external", "참여인력도 아니고 회의록 명단에 학번 · 사번이 없음 — 앱이 성명 · 소속을 넣음(ERP 에서 찾지 않음). "
+                                   "넣을 때 ERP 참여인력 목록에 이름이 있으면 참여인력으로")):
         group = [p for p in people if p.kind == kind]
         if group:
             # 번호를 어디서 읽었나 — 참여연구원 명단 말고 증빙(회의록 표 · 서명부 · AI)에서 온 것만 적는다
@@ -386,7 +392,14 @@ def _meeting_entries(item: card.CardItem, values: dict, people: list, need: int,
                             if p.emp_no and p.no_from and p.no_from != part_mod.ROSTER})
             src = f"{who_src} · 학번 · 사번: {', '.join(froms)} · {how}" if froms else f"{who_src} · {how}"
             checks = ["AI 가 읽은 사람 — 회의록등록 창에서 확인"] if m.sources.get("attendees") == "ai" else []
-            if kind == "internal" and not listed:
+            # 같은 말은 한 번에 — '가, 나, 다: 학번 · 사번이 없어 이름으로 찾음 …'
+            said: dict[str, list[str]] = {}
+            for p in group:
+                for text in (p.hint, p.note):
+                    if text:
+                        said.setdefault(text, []).append(p.name)
+            checks += [f"{', '.join(names)}: {text}" for text, names in said.items()]
+            if kind in ("internal", "external") and not listed:
                 checks.append("참여인력 명단이 없어 미리 보기에서는 참여인력을 가리지 못함 — 넣을 때 ERP 참여인력 목록에 이름이 있으면 참여인력으로 넣음")
             out.append(Entry(part_mod.Attendee("", kind=kind).kind_name, f"{len(group)}명: " + ", ".join(p.label() for p in group), src,
                              " · ".join(checks)))
@@ -504,8 +517,9 @@ def plan_item(item: card.CardItem, index: int, members: list[part_mod.Member] | 
             who = [p.label() for p in people if p.kind == kind]
             if who:
                 lines.append(f"  {part_mod.Attendee('', kind=kind).kind_name}: " + ", ".join(who)
-                             + {"external": " — 앱이 넣음", "part": " — 앱이 [행 추가] 창에서 고름(직번 · 이름이 하나일 때)",
-                                  "internal": " — 앱이 [행 추가] 창에서 고름(학번 · 사번이 있으면 번호로 먼저, 없으면 이름 · 소속이 하나일 때)"}[kind])
+                             + {"external": " — 앱이 성명 · 소속을 넣음(참여인력 · 내부참석자 다음에)",
+                                  "part": " — 먼저 넣음, 앱이 [행 추가] 창에서 고름(같은 이름이 여럿이면 직번으로)",
+                                  "internal": " — 학번 · 사번으로만 찾고 못 찾거나 이름이 다르면 외부참석자(소속 = 학번)로, 검토필요"}[kind])
         if item.snack:
             lines.append(f"다과비({item.snack_from}) — 회의록등록 창에서 식비청구 '아니오' · 회의비(다과)(B) "
                          + (f"{item.amount:,}원" if item.amount else "결제 금액"))
@@ -1513,28 +1527,20 @@ def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, message
             log("  %s %s: %s%s" % ("✓" if done.get("ok") else "✗", key, value[:40], "" if done.get("ok") else " — " + str(done.get("why", ""))))
             if not done.get("ok"):
                 missing.append(f"{key} 를 넣지 못함")
-        # 참여인력인지는 ERP 의 참여인력선택 목록으로 — 참여연구원 명단 파일이 없으면 학교 사람이 모두 내부참석자로 갔다(담당자 2026-11-12
-        # "지금 참여인력을 내부참석자로 입력했습니다"). 그 목록에 이름이 있는 학교 안 사람은 참여인력으로 넣는다(같은 날 "이름이 참여인력 명단에 있으면
-        # 참여인력으로 봐주세요" · "소속이 강원대나 데이터보안활용사업단일때만 참여인력으로 보기" — 외부참석자는 목록에 같은 이름이 있어도 돌리지 않는다)
+        # 참여인력인지는 ERP 의 참여인력선택 목록으로도 — 참여연구원 명단 파일이 없으면 참여인력이 내부 · 외부참석자로 갔다(담당자 2026-11-12
+        # "지금 참여인력을 내부참석자로 입력했습니다"). 그 목록에 이름이 있는 사람은 참여인력으로 넣는다(2026-12-18 "이름에서 참여인력과 동일하면
+        # 참여인력으로 등록" — 이름과 학번 · 사번만 본다, 소속으로 거르지 않는다)
         on_tables = {_squash(x.get("name")) for x in _inside_names(popup)} | {_squash(n) for n in _external_names(popup)}
-        if any(p.kind == "internal" and _squash(p.name) not in on_tables for p in people):
+        if any(p.kind != "part" and _squash(p.name) not in on_tables for p in people):
             rows = attendees.part_rows(popup, log, wait)
             if rows is not None:
                 result.part_list = rows
                 people, moved, notes = attendees.regroup(rows, people, skip=on_tables)
                 for note in notes:
                     log("  " + note)
-                log(f"  참여인력선택 목록 {len(rows)}줄 — 내부참석자로 본 사람 중 {moved}명이 목록에 이름이 있어 참여인력으로 넣습니다")
+                log(f"  참여인력선택 목록 {len(rows)}줄 — 참여인력이 아닌 사람 중 {moved}명이 목록에 이름이 있어 참여인력으로 넣습니다")
                 if moved:
                     result.lines.append(f"ERP 참여인력 목록에 이름이 있는 {moved}명은 참여인력으로")
-        externals = [p for p in people if p.kind == "external"]
-        added = _add_externals(popup, externals, log, wait)
-        if added < len(externals):
-            missing.append(f"외부참석자 {len(externals) - added}명을 넣지 못함")
-        out_count = _state(popup, ["OUT_COUNT"])["OUT_COUNT"]
-        total_out = len(_external_names(popup))
-        if total_out and parse_amount(out_count) != total_out:
-            _set(popup, "text", "OUT_COUNT", str(total_out))
 
         # 다과비 — 식비청구 '아니오' · 회의비(식비)(A) 0 · 회의비(다과)(B) 에 금액(담당자 2026-11-11). 사람 수를 셈하기 전에(합계가 바뀐다)
         snack_amount, snack_trouble = 0, ""
@@ -1543,7 +1549,8 @@ def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, message
             if not snack_trouble:
                 result.lines.append(f"다과비({item.snack_from}) — 식비청구 '아니오' · 회의비(다과) {snack_amount:,}원")
 
-        # 참여인력 · 내부참석자 — 두 표에 아직 없는 사람만, 그 [행 추가] 의 사람 찾기 창에서 하나로 확실할 때만 앱이 고른다(attendees, 실측 2026-11-11).
+        # 담당자 2026-12-18 차례 — ① 참여인력 먼저 ② 내부참석자(학번 · 사번으로만) ③ 외부참석자(건너뛴 내부참석자도). 두 표에 아직 없는 사람만,
+        # 그 [행 추가] 의 사람 찾기 창에서 하나로 확실할 때만 앱이 고른다(attendees, 실측 2026-11-11).
         inside = [p for p in people if p.kind in ("part", "internal")]
         reasons: dict[str, str] = {}
         left = _missing_inside(inside, _inside_names(popup))
@@ -1554,6 +1561,34 @@ def _minutes_once(page, frame, item: card.CardItem, log, ask: Ask, wait, message
             result.review += picked.review
             reasons = picked.left
             left = _missing_inside(inside, _inside_names(popup))
+        # 학번으로 못 찾았거나 찾은 사람의 이름이 다른 내부참석자는 건너뛰고 외부참석자로 — 소속에 그 학번, 성명에 이름, 검토필요
+        # (담당자 2026-12-18 "학번이 검색되지 않은 학생, 학번 검색이 되었는데 같은행의 이름과 검색했을 때 나온 이름이 다른 경우: 해당 학번을 소속으로
+        # 이름을 성명란에 입력하고 검토필요 표시" · "건너뛴 사람만큼 외부참석자에 입력")
+        skipped = [p for p in left if p.kind == "internal"]
+        left = [p for p in left if p.kind != "internal"]
+        externals = [p for p in people if p.kind == "external"]
+        for p in skipped:
+            why = reasons.get(p.name) or "인적정보조회에서 찾지 못함"
+            if p.emp_no:
+                externals.append(replace(p, kind="external", org=p.emp_no, note="", hint="", by_name=False))
+                result.review.append(f"{p.name}(학번 · 사번 {p.emp_no}): {why} — 내부참석자로 넣지 않고 외부참석자(소속에 그 학번)로 넣었습니다. "
+                                     "검토필요: 회의록등록에서 실제 소속 · 성명으로 고치거나 내부참석자로 바꾸세요")
+            else:                               # 회의록 없는 회의비에서 이름으로 찾다 못 찾은 사람 — 소속은 명단 그대로
+                org = p.org.strip() or part_mod.NO_ORG
+                externals.append(replace(p, kind="external", org=org, note="", hint="", by_name=False))
+                result.review.append(f"{p.name}: 이름으로 찾지 못함({why}) — 내부참석자로 넣지 않고 외부참석자(소속 '{org}')로 넣었습니다. "
+                                     "검토필요: 회의록등록에서 실제 소속 · 성명으로 고치거나 내부참석자로 바꾸세요")
+        if skipped:
+            log(f"  인적정보조회에서 못 찾은(또는 이름이 다른) 내부참석자 {len(skipped)}명 — 외부참석자(소속 = 학번 · 번호가 없으면 명단의 소속)로 넣고 검토필요")
+            result.lines.append(f"내부참석자로 못 넣은 {len(skipped)}명은 외부참석자(소속 = 학번)로 — 검토필요")
+        added = _add_externals(popup, externals, log, wait)
+        if added < len(externals):
+            missing.append(f"외부참석자 {len(externals) - added}명을 넣지 못함")
+        result.review += [f"{p.name}: {p.hint}" for p in people if p.kind == "external" and p.hint]
+        out_count = _state(popup, ["OUT_COUNT"])["OUT_COUNT"]
+        total_out = len(_external_names(popup))
+        if total_out and parse_amount(out_count) != total_out:
+            _set(popup, "text", "OUT_COUNT", str(total_out))
 
         # 사람 수 — 회의비 · 다과비는 1인 한도(#CFRC_LIMITED_AMT 5만원)로 나눈 수 이상이어야 저장된다(담당자 2026-11-11: 16만원이면 4명 이상).
         # 회의록의 사람을 다 못 넣었거나 그 수에 모자라면 참여인력선택에서 아무나 골라 채우고 일단 저장 — 못 정한 사람 · 임의로 넣은 사람은 확인할 것으로

@@ -62,6 +62,8 @@ FORBIDDEN_TEXTS = ("선택없음", "외부인 등록")
 COL_NO, COL_NAME = "k_EMP_NO", "k_EMP_NM"
 ACTIVE_WORDS = ("재직", "재학", "복학", "재입학")   # k_WORK_STS_NM — 제적 · 졸업 · 퇴직 · 수료 · 휴학 · 휴직은 아님
 NOT_LISTED = "참여인력선택 목록에 없음"
+NO_NOT_FOUND = "그 학번 · 사번으로 찾은 사람이 없음"
+NAME_DIFFERS = "그 학번 · 사번으로 찾은 사람의 이름이 회의록과 다름"
 
 # 두 창 알아보기 — 숨은 #RTN_FUNC 가 그 창의 되돌림 함수(실측)
 PART_PROBE_JS = """() => { const f = document.querySelector('#RTN_FUNC');
@@ -216,8 +218,16 @@ def choose_person(rows: list[dict], person: part_mod.Attendee) -> tuple[int | No
     name = _squash(person.name)
     same = [i for i, c in enumerate(rows) if _squash(c.get(COL_NAME)) == name]
     if person.emp_no:                                       # 번호(직번 · 학번 · 사번)로 찾은 것 — 번호 · 이름이 둘 다 맞는 줄 하나
-        hit = [i for i in same if _digits(rows[i].get(COL_NO)) == _digits(person.emp_no)]
-        return (hit[0], "번호 · 이름으로", False) if len(hit) == 1 else (None, f"번호 · 이름이 맞는 줄 {len(hit)}개", False)
+        want = _digits(person.emp_no)
+        hit = [i for i in same if _digits(rows[i].get(COL_NO)) == want]
+        if len(hit) == 1:
+            return hit[0], "번호 · 이름으로", False
+        if hit:
+            return None, f"번호 · 이름이 맞는 줄 {len(hit)}개", False
+        # 까닭을 가른다 — 그 번호의 사람이 없음 / 번호는 있는데 이름이 다름(담당자 2026-12-18 — 둘 다 건너뛰고 외부참석자로, 검토필요)
+        if any(_digits(c.get(COL_NO)) == want for c in rows):
+            return None, NAME_DIFFERS, False
+        return None, NO_NOT_FOUND, False
     if not same:
         return None, "이름이 같은 사람이 없음", False
     key = _org_key(person.org)
@@ -378,13 +388,20 @@ def _find(popup, person: part_mod.Attendee, multi: bool, log: Callable[[str], No
     what_no = "직번" if person.no_from == part_mod.ROSTER else "번호"
     # (무엇, 검색어, 고르는 규칙) — 검색어가 None 이면 검색하지 않고 연 그대로의 목록에서
     attempts: list[tuple[str, str | None, Callable]] = []
-    if no and multi:
-        attempts.append((what_no, no, lambda cells: choose_person(cells, person)))
-    elif no:
-        attempts.append((what_no, None, lambda cells: (*choose_part_by_no(cells, person), False)))
-    by_name_person = replace(person, emp_no="") if multi else person   # 번호로 못 찾았으면 이름 · 소속으로(인적정보조회)
-    attempts.append(("이름", person.name, (lambda cells: choose_person(cells, by_name_person)) if multi
-                     else (lambda cells: (*choose_part(cells, person), False))))
+    if multi:
+        # 내부참석자는 학번 · 사번으로만 찾는다 — 못 찾거나 이름이 다르면 건너뛴다(담당자 2026-12-18 "학번 검색이 되지 않으면 건너뛰기").
+        # 이름으로 다시 찾지 않는다(전에는 이름 · 소속으로 다시 찾았다 — 엉뚱한 동명이인이 들어갈 수 있었다)
+        if no:
+            attempts.append((what_no, no, lambda cells: choose_person(cells, person)))
+        elif person.by_name:
+            # 회의록 없는 회의비의 결과보고 · 서명부 명단 — 번호가 없어 이름(· 소속)으로(담당자 2026-12-18)
+            attempts.append(("이름", person.name, lambda cells: choose_person(cells, person)))
+        else:
+            return None, [], {}, "학번 · 사번이 없음", ""
+    else:
+        if no:
+            attempts.append((what_no, None, lambda cells: (*choose_part_by_no(cells, person), False)))
+        attempts.append(("이름", person.name, lambda cells: (*choose_part(cells, person), False)))
     index = None
     rows: list[dict] = []
     tops: dict = {}
@@ -640,28 +657,30 @@ def on_part_list(rows: list[dict], person: part_mod.Attendee) -> tuple[str | Non
 
 
 def regroup(rows: list[dict], people: list[part_mod.Attendee], skip=()) -> tuple[list[part_mod.Attendee], int, list[str]]:
-    """내부참석자 가운데 그 과제의 참여인력 목록에 이름이 있는 사람을 참여인력으로(목록의 사번으로 찾게) — (새 목록, 돌린 수, 기록 줄).
-    담당자 2026-11-12 "이름이 참여인력 명단에 있으면 참여인력으로 봐주세요" · "소속이 강원대나 데이터보안활용사업단일때만 참여인력으로 보기" —
-    외부참석자(소속이 다른 학교 · 회사)는 목록에 같은 이름이 있어도 동명이인으로 보고 돌리지 않는다(classify 가 소속으로 이미 나눴다).
+    """참여인력이 아닌 사람(내부 · 외부참석자) 가운데 그 과제의 ERP 참여인력 목록에 이름이 있는 사람을 참여인력으로(목록의 사번으로 찾게) — (새 목록, 돌린 수, 기록 줄).
+    담당자 2026-12-18 "이름에서 참여인력과 동일하면 참여인력으로 등록(참여인력 먼저 등록)" — 이름과 학번 · 사번만 본다(소속으로 거르지 않는다.
+    2026-11-12 ~ 12-16 에는 소속이 학교 밖인 외부참석자는 돌리지 않았다). 소속이 학교 밖으로 보이면 '확인할 것' 을 남긴다.
     skip 은 이미 회의록등록 창의 표에 든 이름(띄어쓰기 뺀 것) — 건드리지 않는다. 기록 줄에는 이름을 쓰지 않는다('N번째 사람' — 로그 보내기로 나간다)."""
     out, moved, notes = [], 0, []
     skip = {_squash(n) for n in skip}
     for order, person in enumerate(people, 1):
-        if person.kind != "internal" or _squash(person.name) in skip:
+        if person.kind == "part" or _squash(person.name) in skip:
             out.append(person)
             continue
         emp_no, how = on_part_list(rows, person)
         if emp_no is None:
-            notes.append(f"{order}번째 사람: 내부참석자로 — {how}")
+            notes.append(f"{order}번째 사람: {person.kind_name}로 — {how}")
             out.append(person)
             continue
         notes.append(f"{order}번째 사람: 참여인력으로 — {how}")
         if "사번이 다름" in how:
-            hint = "증빙의 학번 · 사번이 ERP 참여인력 목록의 사번과 다르지만 이름이 목록에 있어 참여인력으로 넣음 — 같은 사람인지 확인하세요"
+            hint = "회의록의 학번 · 사번이 ERP 참여인력 목록의 사번과 다르지만 이름이 목록에 있어 참여인력으로 넣음 — 같은 사람인지 확인하세요"
         elif "소속은" in how:
             hint = "ERP 참여인력 목록에서 이름으로 참여인력으로 넣었지만 그 목록의 소속이 회의록과 다름 — 같은 사람인지 확인하세요"
+        elif person.kind == "external" and person.org not in ("", part_mod.NO_ORG) and not part_mod.is_internal_org(person.org):
+            hint = f"소속이 '{person.org}'(학교 밖으로 보임)인데 이름이 ERP 참여인력 목록에 있어 참여인력으로 넣음 — 동명이인인지 확인하세요"
         else:
-            hint = person.hint
+            hint = ""
         out.append(replace(person, kind="part", emp_no=emp_no or person.emp_no, hint=hint, note="",
                            no_from=f"{ERP_PART_LIST}({how})" if emp_no else person.no_from))
         moved += 1
@@ -677,7 +696,7 @@ def add(minutes, people: list[part_mod.Attendee], log: Callable[[str], None], wa
     batch: list[int] = []                                     # 인적정보조회 창 하나에서 넣을 사람의 차례
     moved: set[int] = set()                                   # 참여인력 목록에 없어 내부참석자로 넘어온 사람
     for order, person in enumerate(people):
-        if person.kind == "internal" and person.note:            # 참여연구원 명단에 같은 이름이 여럿 — 직번을 보고 사람이
+        if person.note:                                          # 참여인력 명단에 같은 이름이 여럿 — 직번을 보고 사람이
             report.left[person.name] = person.note
             continue
         if person.kind == "internal":

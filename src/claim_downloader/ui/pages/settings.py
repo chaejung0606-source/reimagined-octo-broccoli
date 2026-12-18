@@ -185,6 +185,16 @@ class SettingsPage(QWidget):
         self.participants_field.add_button(pick_part)
         self.participants_field.add_button(clear_part)
         claim_card.add(self.participants_field)
+        # 앱이 참여인력을 가릴 때 쓰는 명단(과제마다 기억한 ERP 참여인력 목록 + 이 명단 파일)을 엑셀로 꺼내 검토(담당자 2026-12-18
+        # "참여인력 명단 제가 다시 검토할 수 있게 파일을 주세요" — 실명 · 사번이 든 명단이라 저장소가 아니라 이 PC 에서 만든다)
+        review_row = QHBoxLayout()
+        self.review_part_button = QPushButton("참여인력 명단 엑셀로 받기")
+        self.review_part_button.setToolTip("카드 회의비 참석자를 나눌 때 앱이 쓰는 참여인력 명단 — 과제마다 ERP 참여인력선택 창에서 읽어 둔 목록과 "
+                                           "위 참여연구원 명단 파일을 엑셀 한 장으로 저장하고 엽니다")
+        self.review_part_button.clicked.connect(self._export_participants)
+        review_row.addWidget(self.review_part_button)
+        review_row.addStretch(1)
+        claim_card.add_layout(review_row)
         column.addWidget(claim_card)
 
         # 출장증빙 — 출장자 이름마다 차량 연료(담당자 2026-11-10 "설정에서 연료 종류 설정할 수 있도록 기능추가")
@@ -493,6 +503,37 @@ class SettingsPage(QWidget):
         self.purchase_field.set_error(
             f"남은 공간이 {purchase.size_text(free)} 뿐이라 여기에는 받지 않습니다 — 공간이 넉넉한 곳(네이버 MYBOX 등)을 고르세요"
             if free < purchase.reserve_for(home) else "")
+
+    def _export_participants(self) -> None:
+        """참여인력 명단을 엑셀로 — 바탕화면(없으면 사용자 폴더)에 '참여인력 명단_yymmdd.xlsx' 를 권하고 저장한 뒤 연다. 덮어쓰지 않게 이름을 고르게 한다."""
+        from ...claims import participants as part_mod
+        from ...navigate import load_projects
+        from ..folder_picker import desktops
+        path_setting = self.participants.text().strip()
+        names = {p.no: p.name for p in load_projects()[0]}
+        if not part_mod.review_rows(path_setting, names):
+            QMessageBox.information(self, "참여인력 명단", "앱에 남은 참여인력 명단이 아직 없습니다.\n\n카드 회의비를 ERP 에 한 번 넣으면 그 과제의 ERP 참여인력 목록을 "
+                                    "앱이 기억합니다. 참여연구원 명단 파일을 위에 넣어 두어도 그 파일의 사람이 함께 나옵니다.")
+            return
+        places = [d for d in desktops() if os.path.isdir(d)] or [os.path.expanduser("~")]
+        start = os.path.join(places[0], part_mod.review_name())
+        n = 2
+        while os.path.exists(start):
+            start = os.path.join(places[0], part_mod.review_name().replace(".xlsx", f"_{n}.xlsx"))
+            n += 1
+        path, _ = QFileDialog.getSaveFileName(self, "참여인력 명단 엑셀로 받기", start, "엑셀 (*.xlsx)")
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            count = part_mod.export_review(path, path_setting, names)
+        except Exception as error:  # noqa: BLE001 — 열려 있는 파일 · 권한 등
+            QMessageBox.warning(self, "참여인력 명단", f"엑셀을 만들지 못했습니다 — {error}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        QMessageBox.information(self, "참여인력 명단", f"{count}줄을 저장했습니다:\n{path}\n\n'어디서' 칸에 ERP 참여인력 목록(과제마다 · 읽은 때)인지 "
+                                "참여연구원 명단 파일인지 적혀 있습니다. ERP 목록은 카드 회의비를 넣을 때마다 새로 읽어 바뀝니다.")
 
     def _browse_participants(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

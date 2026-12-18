@@ -636,6 +636,12 @@ class Minutes:
     # 참석자의 학번 · 사번(띄어쓰기 뺀 이름 → 번호)과 그 출처 — ERP 에서 사람을 번호로 먼저 찾는다(담당자 2026-11-11, idnums)
     numbers: dict[str, str] = field(default_factory=dict)
     number_from: dict[str, str] = field(default_factory=dict)
+    # 번호를 회의록 파일이 아닌 다른 서류(결제 건 폴더의 서명부 · 명단 · 청구서 폴더의 신청 엑셀)에서 찾은 사람(띄어쓰기 뺀 이름) —
+    # 회의참석자 등록은 회의록 명단의 그 사람 줄에 적힌 학번 · 사번만 본다(담당자 2026-12-18). 이 번호는 미리 보기 · 확인할 것에 알리기만 한다
+    side_numbers: set = field(default_factory=set)
+    # 회의록이 따로 없어 결과보고 · 서명부 · 계획(또는 AI 가 그 문서들)로 명단을 읽었다 — 그 명단에는 학번 · 사번이 없을 수 있어 번호 없는 사람도
+    # 내부참석자를 이름으로 찾는다(담당자 2026-12-18 "회의록이 없다면 결과보고나 서명부에 명단이 있을텐데 … 그럴땐 내부참석자도 이름으로 검색하기")
+    stand_in: bool = False
 
 
 # 회의록등록 창의 칸 이름 — 미리 보기 · 확인할 것 글에 쓴다
@@ -1610,7 +1616,8 @@ def claim_number_files(folder: str) -> list[str]:
             if n.lower().endswith(NUMBER_SUFFIXES) and not n.startswith(("~$", ".")) and os.path.isfile(os.path.join(folder, n))][:CLAIM_NUMBER_FILES]
 
 
-def attendee_numbers(minutes: Minutes, files: list[str], read_text=pdf_text, extra: list[str] = (), cache: dict | None = None) -> None:
+def attendee_numbers(minutes: Minutes, files: list[str], read_text=pdf_text, extra: list[str] = (), cache: dict | None = None,
+                     own: list[str] = ()) -> None:
     """회의록 참석자 가운데 번호가 없는 사람 — 결제 건 폴더의 다른 서류(서명부 · 학생이 낸 회의록 PDF · 참석자 명단 엑셀 …)와
     청구서 폴더의 신청 엑셀 · 명단(extra)에서 그 이름과 같은 줄에 적힌 학번 · 사번(idnums.numbers_for_names — 한 사람에 번호가 둘이면 쓰지 않는다).
     회의록 생성의 .hwpx 자체는 minutes_rows 가 봤다. cache 는 청구서 폴더 파일의 글(결제 건마다 다시 읽지 않게)."""
@@ -1620,7 +1627,10 @@ def attendee_numbers(minutes: Minutes, files: list[str], read_text=pdf_text, ext
     # 회의록 파일 자체도 본다 — 학생이 낸 회의록 PDF 는 AI 가 참석자를 읽지만, 그 글자의 '구분 | 이름 | 학과 | 학번 | 연락처' 줄에서
     # 학번을 앱이 직접 읽는 것이 더 확실하다(담당자 2026-11-12 회의록 그림). .hwpx 회의록은 minutes_rows 가 이미 읽어 번호가 있는 사람은 names 에서 빠졌다
     mine = os.path.normcase(os.path.normpath(minutes.path)) if minutes.path else ""
-    own = [p for p in files if mine and os.path.normcase(os.path.normpath(p)) == mine]
+    # own — 회의록 대신 명단을 읽은 문서들(회의록 없는 회의비의 결과보고 · 서명부) — 그 문서의 번호도 '회의록 명단' 의 번호로 본다
+    mine_all = {mine} | {os.path.normcase(os.path.normpath(p)) for p in own}
+    mine_all.discard("")
+    own = [p for p in files if os.path.normcase(os.path.normpath(p)) in mine_all]
     paths = [p for p in own + [p for p in files if p not in own] if p.lower().endswith(NUMBER_SUFFIXES)][:NUMBER_FILES]
     paths += [p for p in extra if p not in paths]
     cache = {} if cache is None else cache
@@ -1633,9 +1643,10 @@ def attendee_numbers(minutes: Minutes, files: list[str], read_text=pdf_text, ext
     for key, no in found.items():
         if key in minutes.numbers or no in minutes.numbers.values():
             continue                           # 다른 출처가 그 번호를 다른 사람에게 붙였다 — 이름으로 찾게 둔다
-        where = next((os.path.basename(p) for p, t in texts.items() if (key, no) in
-                      {(_squash(n), x) for n, x in idnums.pairs_in_text(t, names)}), "증빙")
-        minutes.numbers[key], minutes.number_from[key] = no, where
+        source = next((p for p, t in texts.items() if (key, no) in {(_squash(n), x) for n, x in idnums.pairs_in_text(t, names)}), "")
+        minutes.numbers[key], minutes.number_from[key] = no, os.path.basename(source) if source else "증빙"
+        if not (source and os.path.normcase(os.path.normpath(source)) in mine_all):
+            minutes.side_numbers.add(key)          # 회의록 파일 밖의 서류에서 — 등록에는 쓰지 않는다(classify)
 
 
 def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: str = "", read_text=pdf_text, ai_lookup=None,
@@ -1732,7 +1743,8 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
             minutes_files.append(from_pdf.path)
     # 회의록 그림(이름에 '회의록' 이 든 사진 · 스캔)이 있으면 그것이 회의록 — AI 가 읽는다
     minutes_named = any("회의록" in os.path.basename(p).replace(" ", "") for p in item.files)
-    if parsed.req_div == "17" and not minutes_files and minutes is None and not minutes_named:
+    no_minutes = parsed.req_div == "17" and not minutes_files and minutes is None and not minutes_named
+    if no_minutes:
         # 회의록이 따로 없는 회의비 — 특강 · 행사 계획(안) · 결과보고 · 서명부로(담당자 2026-12-14). 영수증 · 공문으로 쓴 파일은 빼고
         from_event, event_log, item.event_docs = event_minutes(item.files, skip=item.receipts, read_text=read_text)
         item.read_log += event_log
@@ -1748,9 +1760,12 @@ def read_item(folder: str, period: tuple[dt.date, dt.date] | None, code_hint: st
         if ai_meeting.path and ai_meeting.path not in minutes_files:
             minutes_files.append(ai_meeting.path)
     fill_end(minutes)                           # 회의록 · AI 어디에도 끝 시각이 없을 때만 — 그래서 AI 를 다시 부르지도 않는다
+    if minutes is not None and no_minutes:
+        minutes.stand_in = True                 # 회의록 없는 회의비 — 결과보고 · 서명부(또는 AI 가 그것들)로 읽은 명단
     if minutes is not None and minutes.attendees:
-        # 서명부 · 회의록 PDF · 참석자 명단 엑셀 · 청구서 폴더의 신청 엑셀의 '이름 학번' — ERP 에서 번호로 먼저 찾게
-        attendee_numbers(minutes, item.files, read_text, extra=number_files, cache=number_cache)
+        # 서명부 · 회의록 PDF · 참석자 명단 엑셀 · 청구서 폴더의 신청 엑셀의 '이름 학번' — 회의록 명단에 적힌 번호만 등록에 쓴다(side_numbers)
+        attendee_numbers(minutes, item.files, read_text, extra=number_files, cache=number_cache,
+                         own=item.event_docs if minutes.stand_in else ())
     if minutes_files:
         item.minutes = minutes.path if minutes and minutes.path else minutes_files[0]
         item.meeting = minutes
