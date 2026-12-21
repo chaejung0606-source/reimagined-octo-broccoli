@@ -205,6 +205,14 @@ class SessionWorker(QObject):
         self._resume_ok = ok
         self._resume.set()
 
+    def request_skip(self, index: int) -> None:
+        """증빙 다운로드의 [이 건 넘기기](담당자 2026-12-21) — 받던 건(download 에 넘긴 차례 index)을 그만 받고 다음 건부터.
+        이 스레드가 기다리는 자리마다 본다(session.wants_skip · erp.process_one · purchase.run). 번호로 넘기므로 누르는 사이 다음 건으로
+        넘어갔으면 다음 건은 그대로 받는다."""
+        session = self._session
+        if session is not None:
+            session.skip_request = int(index)
+
     def answer_skip(self) -> None:
         """노란 띠의 [이 건 넘기기](담당자 2026-12-16 "그냥 다음 건 먼저 입력할 수 있게 넘기는 기능") — 기다리던 물음이 SkipItem 을 일으켜
         건마다 도는 고리(card_erp._run · scholarship.run)가 그 건을 넘기고 다음 건으로 간다."""

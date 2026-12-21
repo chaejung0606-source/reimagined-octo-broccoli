@@ -37,6 +37,7 @@ AMOUNT_COL = 8
 TEXT_COLS = (3, 4, 5, 6, 15)      # 번호 · 날짜 — 시트가 숫자 · 날짜로 바꾸지 않게 글자 서식
 WIDTHS = [150, 90, 45, 110, 170, 90, 360, 100, 150, 60, 70, 70, 260, 320, 110]
 INSPECT_PREFIXES = ("검사처리/", "검사처리 줄", "물품")      # CaseResult.failed 가운데 검사처리 쪽 것
+SKIPPED_TEXT = "넘김 — 다음 받기에서 다시 받습니다"            # 받는 중 [이 건 넘기기](담당자 2026-12-21)
 LEGEND = "O 받음 · X 못 받음 · △ 받을 것(아직 안 받음) · 회색 = 그 서류의 대상이 아님(까닭은 '못 받은 것 · 까닭' 칸)"
 NOT_CONNECTED = ("구글 시트가 연결돼 있지 않아 다운로드 현황을 시트에 쓰지 못합니다. 설정 → '구글 시트 연동' 에서 한 번 연결하면 "
                  "[다운로드 현황] 한 번으로 시트에 쓰고 엽니다.")
@@ -144,8 +145,9 @@ def claim_mark(row: dict, done: set[str], unwanted: list[dict] | None = None, pr
         kind = skiplist.kind_of(skiplist.kinds(unwanted), row)
         if kind:
             return MARK_NONE, f"결의서구분 '{kind}' 은 청구서출력이 없어 받지 않음"
-        if skiplist.matches(unwanted, row, project):
-            return MARK_NONE, "받지 않는 결의서 목록에 있음(청구서출력 없음)"
+        item = skiplist.find(unwanted, row, project)
+        if item is not None:
+            return MARK_NONE, skiplist.reason_of(item)
     return MARK_WAIT, ""
 
 
@@ -199,8 +201,9 @@ def record_claims(project: str, rows: list[dict], done: set[str], unwanted: list
 
 
 def record_claim_item(row: dict, status: str, detail: str = "") -> None:
-    """받기에서 건 하나의 결과 — session.download 의 notify 와 같은 상태 글(done · failed · unwanted). running · retry 는 적지 않는다."""
-    if row.get("kind") == PURCHASE or status not in ("done", "failed", "unwanted"):
+    """받기에서 건 하나의 결과 — session.download 의 notify 와 같은 상태 글(done · failed · unwanted · skipped). running · retry 는 적지 않는다.
+    skipped 는 [이 건 넘기기](담당자 2026-12-21) — 다음 받기에서 다시 받을 것(△)으로 둔다."""
+    if row.get("kind") == PURCHASE or status not in ("done", "failed", "unwanted", "skipped"):
         return
     project = re.sub(r"\D", "", str(row.get("project") or ""))
     key = claim_key(row)
@@ -216,6 +219,9 @@ def record_claim_item(row: dict, status: str, detail: str = "") -> None:
             entry.files = detail if detail and detail != "이미 받음" else entry.files
         elif status == "failed":
             entry.claim, entry.detail = MARK_FAIL, detail or "못 받음"
+        elif status == "skipped":
+            if entry.claim != MARK_OK:
+                entry.claim, entry.detail = MARK_WAIT, detail or SKIPPED_TEXT
         else:
             entry.claim, entry.detail = MARK_NONE, detail or "청구서출력이 없는 결의서 — 받지 않음"
         old[key] = entry
@@ -288,6 +294,16 @@ def record_purchase_results(cases: list) -> None:
 
 
 def _apply_case(entry: Entry, case) -> None:
+    if getattr(case, "skipped", False):
+        # 받는 중 [이 건 넘기기] — 받다 만 건이다. 다음 받기에서 다시 열어(이미 받은 파일은 건너뜀) 끝까지 받을 것(△)으로 둔다
+        if entry.request != MARK_OK:
+            entry.request = MARK_WAIT
+        if entry.inspect != MARK_OK:
+            entry.inspect = MARK_WAIT
+        entry.detail = SKIPPED_TEXT
+        if case.folder:
+            entry.files = Path(case.folder).name + (f" · 새 파일 {len(case.saved)}개" if case.saved else "")
+        return
     failed = list(case.failed)
     inspect_failed = [f for f in failed if f.startswith(INSPECT_PREFIXES)]
     request_failed = [f for f in failed if f not in inspect_failed]

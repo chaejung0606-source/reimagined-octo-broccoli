@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
@@ -42,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from ... import archive, navigate, parking_sheet, progress, project_folders, purchase, rebudget, settings, skiplist
 from .. import project_box
+from ...claims.skip import SKIP_CHOICE
 from ...targets import volume_warning
 from ..art import Art
 from ..log_button import LogSendButton, warn
@@ -63,8 +65,12 @@ ROW_STATUS = {
     "retry": ("ERP 다시 여는 중", "warning"),       # 로그인이 그대로면 묻지 않고 이어 받는다 — 그때도 '다시 로그인 대기' 로 보였다(2026-11-16 검수)
     "done": ("완료", "success"),
     "failed": ("실패", "danger"),
-    "unwanted": ("받지 않음", "neutral"),      # 청구서출력이 없는 결의서 — 받지 않는 결의서 목록에 넣었다(skiplist)
+    "unwanted": ("받지 않음", "neutral"),      # 청구서출력이 없는 결의서 · 앞으로 받지 않기로 고른 결의서 — 받지 않는 결의서 목록(skiplist)
+    "skipped": ("넘김", "warning"),            # 받는 중 [이 건 넘기기](담당자 2026-12-21) — 다음 [받기] 에서 다시 받는다
 }
+# 표에서 '앞으로 받지 않기' 로 고를 수 있는 줄의 상태 — 받는 중 · 받은 · 이미 뺀 줄은 아니다
+UNWANTABLE = ("waiting", "failed", "skipped")
+UNWANTED_DETAIL = "받지 않기로 함 — 받지 않는 결의서 목록(다음 목록 읽기부터 뺌)"
 
 GUIDE_LOGIN = ("[브라우저 열기] 로 열린 창에서 ERP 에 로그인하세요 — 아이디 · 비밀번호는 저장하지 않습니다. 로그인하면 앱이 고른 과제의 "
                "결의서내역으로 가서 안 받은 청구서를 찾습니다.")
@@ -81,6 +87,9 @@ GUIDE_DETAIL = (
     "이름으로 비목 폴더 바로 아래에 둡니다. 플랫폼에 올린 파일은 직접 '업로드' 폴더로 옮기세요.\n"
     "• 상세화면이 멈추면 ERP 를 새로 열고(로그인이 그대로면 묻지 않고) 같은 건부터 이어받습니다(건당 최대 2번). "
     "청구서출력이 없는 결의서는 건너뛰고 '받지 않는 결의서' 목록에 넣습니다.\n"
+    "• 받는 중 [이 건 넘기기] — 오래 걸리거나 멈춘 건을 그만 받고 다음 건부터 받습니다. 넘긴 건은 표에 '넘김' 으로 남고 다음 [받기] 에서 다시 받습니다.\n"
+    "• 표에서 줄을 고르고 [고른 건 앞으로 받지 않기](오른쪽 단추 메뉴에도) — 그 결의서를 '받지 않는 결의서' 목록에 넣어 다음 목록 읽기부터 뺍니다. "
+    "그 결의서 하나만 빼고, [도구] → [받지 않는 결의서] 에서 다시 뺄 수 있습니다.\n"
     "• 구매요청(계약) 서류 — 위 메뉴 구매·자산 → 구매진행관리에서 고른 과제의 건마다 상세를 열어 구매요청 때 올린 첨부 · 검사처리 첨부 · "
     "물품 사진을 '구매요청(계약) 서류' 폴더에 과제별로 받습니다. 이미 있는 파일은 건너뛰고, 끝까지 받은 건은 다음 목록 읽기에서 뺍니다."
 )
@@ -137,6 +146,9 @@ class DownloadPage(QWidget):
         self._picked = False                  # ② 과제를 골랐는지([다음]) — 그 전에는 ③ · ④ 가 안 보인다
         self._run_ok = 0
         self._run_failed = 0
+        self._run_skipped = 0
+        self._current: int | None = None     # 지금 받는 건(받기에 넘긴 차례) — [이 건 넘기기] 가 가리키는 것
+        self._skip_asked: int | None = None  # [이 건 넘기기] 를 누른 건 — 다음 건이 시작되면 다시 누를 수 있다
         self._attempted = False               # 한 번이라도 받기를 시작했는지 (이어서 작업하기 판단)
         self._auto_run = False                # ③ 을 눌렀다 — 목록을 읽으면 이어서 받는다(받기 전 확인은 그대로)
         self._rebudget_asked = False
@@ -353,6 +365,18 @@ class DownloadPage(QWidget):
         self.stop_button.setToolTip("지금 받는 건을 마치고 멈춥니다")
         self.stop_button.clicked.connect(self._stop)
         actions.addWidget(self.stop_button)
+        # 담당자 2026-12-21 "받는 중 이 건 넘기기" — 오래 걸리거나 멈춘 건을 그만 받고 다음 건부터. 넘긴 건은 다음 [받기] 에서 다시
+        self.skip_button = QPushButton("이 건 넘기기")
+        self.skip_button.setToolTip("지금 받는 건을 그만 받고 다음 건부터 받습니다. 넘긴 건은 표에 '넘김' 으로 남고 다음 [받기] 에서 다시 받습니다")
+        self.skip_button.clicked.connect(self._skip_current)
+        actions.addWidget(self.skip_button)
+        # 담당자 2026-12-21 "이 결의서는 앞으로도 받지 않기" — 표에서 고른 청구서를 받지 않는 결의서 목록에(그 결의서 하나만)
+        self.unwant_button = QPushButton("고른 건 앞으로 받지 않기")
+        self.unwant_button.setObjectName("ghost")
+        self.unwant_button.setToolTip("표에서 고른 청구서를 '받지 않는 결의서' 목록에 넣어 이번 받기와 다음 목록 읽기부터 뺍니다.\n"
+                                      "[도구] → [받지 않는 결의서] 에서 다시 뺄 수 있습니다. 구매요청(계약) 서류 줄은 넣지 않습니다")
+        self.unwant_button.clicked.connect(self._mark_unwanted)
+        actions.addWidget(self.unwant_button)
         actions.addStretch(1)
         self.progress = muted_label("")
         actions.addWidget(self.progress, 0, Qt.AlignVCenter)
@@ -373,9 +397,13 @@ class DownloadPage(QWidget):
         self.resume_button = QPushButton("목록을 띄웠어요 · 계속")
         self.resume_button.setObjectName("primary")
         self.resume_button.clicked.connect(lambda: self._answer_relogin(True))
+        # 상세화면이 멈춰 다시 로그인을 물을 때 — 같은 건을 다시 하지 않고 다음 건부터(물음에 SKIP_CHOICE 가 들 때만 보인다)
+        self.skip_banner_button = QPushButton("이 건 넘기기 · 다음 건 먼저")
+        self.skip_banner_button.clicked.connect(self._skip_from_banner)
         self.abort_button = QPushButton("그만 받기")
         self.abort_button.clicked.connect(lambda: self._answer_relogin(False))
         banner_layout.addWidget(self.resume_button)
+        banner_layout.addWidget(self.skip_banner_button)
         banner_layout.addWidget(self.abort_button)
         self.banner.hide()
         return self.banner
@@ -417,6 +445,9 @@ class DownloadPage(QWidget):
             if width:
                 self.table.setColumnWidth(col, width)
         self.table.horizontalHeaderItem(COL_AMT).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.table.itemSelectionChanged.connect(self._sync_unwant)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
         layout.addWidget(self.table)
         return holder
 
@@ -454,11 +485,14 @@ class DownloadPage(QWidget):
             left = [f"이미 받아 둔 {'청구서 ' if purchases else ''}{skipped}건"] if claims else []
             left += [f"받지 않는 결의서 {excluded}건"] if excluded else []
             left += [f"끝까지 받은 구매 건 {bought}건"] if purchases and bought else []
+            marked = sum(1 for st in self._status if st == "unwanted")
             self.counts.setText(f"받을 {self._target_text()}" + (f" · {' · '.join(left)} 제외" if left else "")
-                                + (f" · 남은 {remaining}건" if self._attempted else ""))
+                                + (f" · 받지 않기로 한 {marked}건" if marked and not self._attempted else "")
+                                + (f" · 남은 {remaining}건" if self._attempted or marked else ""))
         else:
             self.counts.setText("")
         self.progress.setText(f"이번에 받음 {self._run_ok}건" + (f" · 실패 {self._run_failed}건" if self._run_failed else "")
+                              + (f" · 넘김 {self._run_skipped}건" if self._run_skipped else "")
                               if self._attempted else "")
 
     def _target_text(self) -> str:
@@ -601,9 +635,134 @@ class DownloadPage(QWidget):
         self.test_button.setEnabled(can_run)
         self.stop_button.setVisible(running)
         self.stop_button.setEnabled(running)
+        self._sync_skip()
+        self._sync_unwant()
         self.tools_button.setEnabled(not busy)
         self._sync_counts()
         self._sync_flow()
+
+    def _current_row(self) -> int | None:
+        """지금 받는 건의 표 줄 — 받는 중 · ERP 다시 여는 중일 때만."""
+        k = self._current
+        if k is None or not 0 <= k < len(self._running_rows):
+            return None
+        row = self._running_rows[k]
+        return row if row < len(self._status) and self._status[row] in ("running", "retry") else None
+
+    def _sync_skip(self) -> None:
+        downloading = self._busy and bool(self._running_rows)
+        self.skip_button.setVisible(downloading)
+        self.skip_button.setEnabled(downloading and self._current_row() is not None and self._skip_asked != self._current)
+
+    def _skip_current(self) -> None:
+        """[이 건 넘기기] — 받던 건을 그만 받고 다음 건부터(넘긴 건은 '넘김', 다음 [받기] 에서 다시). 브라우저 스레드가 기다리는 자리마다 본다."""
+        row = self._current_row()
+        if row is None:
+            return
+        self._skip_asked = self._current
+        self.worker.request_skip(self._current)
+        self._set_state("넘기는 중", "warning", "이 건을 그만 받고 다음 건부터 받습니다 — 기다리던 화면을 닫는 대로 넘어갑니다…")
+        self._sync_skip()
+
+    def _skip_from_banner(self) -> None:
+        """다시 로그인 띠의 [이 건 넘기기 · 다음 건 먼저] — 로그인한 뒤 누르면 같은 건을 다시 하지 않고 다음 건으로."""
+        self.banner.hide()
+        if self._current_row() is not None:
+            self._skip_asked = self._current
+            self.worker.request_skip(self._current)
+        self.worker.answer_relogin(True)
+        self._sync_skip()
+
+    # ── 앞으로 받지 않기(skiplist.add_manual) ─────────────────────────────
+    def _picked_rows(self) -> list[int]:
+        return sorted({index.row() for index in self.table.selectionModel().selectedRows()}) if self.table.selectionModel() else []
+
+    def _unwantable(self, rows: list[int]) -> list[int]:
+        return [r for r in rows if r < len(self._targets) and self._targets[r].get("kind") != purchase.KIND
+                and self._status[r] in UNWANTABLE]
+
+    def _sync_unwant(self) -> None:
+        shown = self._listed and bool(self._targets) and not self._reading and any(t.get("kind") != purchase.KIND for t in self._targets)
+        self.unwant_button.setVisible(shown)
+        self.unwant_button.setEnabled(shown and bool(self._unwantable(self._picked_rows())))
+
+    def _table_menu(self, pos) -> None:
+        row = self.table.rowAt(pos.y())
+        if row < 0:
+            return
+        if row not in self._picked_rows():
+            self.table.selectRow(row)
+        menu = QMenu(self.table)
+        action = menu.addAction("앞으로 받지 않기 (받지 않는 결의서 목록에 넣기)", self._mark_unwanted)
+        action.setEnabled(bool(self._unwantable(self._picked_rows())))
+        if self._current_row() == row and self.skip_button.isEnabled():
+            menu.addAction("이 건 넘기기 · 다음 건 먼저", self._skip_current)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _mark_unwanted(self) -> None:
+        """표에서 고른 청구서를 받지 않는 결의서 목록에 넣는다(담당자 2026-12-21 "이 결의서는 앞으로도 받지 않기").
+        그 결의서 하나만 뺀다 — 같은 결의서구분의 다른 결의서는 그대로 받는다(skiplist.kinds 에 세지 않음)."""
+        picked = self._picked_rows()
+        rows = self._unwantable(picked)
+        buys = sum(1 for r in picked if r < len(self._targets) and self._targets[r].get("kind") == purchase.KIND)
+        if not rows:
+            QMessageBox.information(
+                self, "앞으로 받지 않기",
+                "표에서 받지 않을 청구서 줄을 고르세요(Ctrl · Shift 로 여럿).\n\n"
+                "받는 중인 줄 · 이미 받은 줄 · 이미 뺀 줄은 고를 수 없습니다."
+                + ("\n구매요청(계약) 서류 줄은 이 목록에 넣지 않습니다." if buys else ""))
+            return
+        preview = "\n".join("· %sNo %s  %s  (%s)" % (f"[{self._folder_label(self._targets[r])}] " if self._targets[r].get("project") else "",
+                                                     self._targets[r].get("no"), (self._targets[r].get("cont") or "")[:36],
+                                                     _money(self._targets[r].get("amt"))) for r in rows[:10])
+        if len(rows) > 10:
+            preview += "\n· … 외 %d건" % (len(rows) - 10)
+        claims = [r for r in rows if "청구" in str(self._targets[r].get("gubun") or "")]
+        warning = (f"\n\n⚠ 결의서구분이 청구(일반청구 · 카드청구 …)인 결의서가 {len(claims)}건 있습니다 — 받지 않으면 그 청구서 PDF 가 "
+                   "보관 폴더에 생기지 않습니다. 맞는지 확인하세요.") if claims else ""
+        answer = QMessageBox.question(
+            self, "앞으로 받지 않기",
+            f"고른 청구서 {len(rows)}건을 앞으로 받지 않을까요?\n\n{preview}\n\n"
+            "'받지 않는 결의서' 목록에 넣어 이번 받기에서 빼고, 다음 목록 읽기부터 받을 목록에 나오지 않게 합니다. "
+            "그 결의서 하나씩만 빼고, 같은 결의서구분의 다른 결의서는 그대로 받습니다.\n"
+            "다시 받으려면 [도구] → [받지 않는 결의서] 에서 빼세요." + warning
+            + (f"\n\n(고른 구매요청(계약) 서류 줄 {buys}건은 넣지 않습니다)" if buys else ""),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        added, failed = 0, []
+        for r in rows:
+            target = self._targets[r]
+            try:
+                ok, why = skiplist.add_manual(target, str(target.get("project") or ""))
+            except OSError as error:
+                ok, why = False, f"목록 파일을 쓰지 못함({error.__class__.__name__})"
+            if not ok and why != "이미 목록에 있음":
+                failed.append(f"No {target.get('no')}: {why}")
+                continue
+            added += 1
+            self._set_status(r, "unwanted", UNWANTED_DETAIL)
+            try:
+                progress.record_claim_item(target, "unwanted", skiplist.MANUAL_REASON)
+            except OSError:
+                pass
+        if added:
+            self._ui_log(f"받지 않기로 고른 결의서 {added}건을 받지 않는 결의서 목록에 넣었습니다 — 다음 목록 읽기부터 뺍니다"
+                         + (" (받는 중이면 그 건에 닿을 때 열지 않고 넘깁니다)" if self._busy and self._running_rows else ""))
+        if failed:
+            QMessageBox.warning(self, "앞으로 받지 않기", "아래 건은 넣지 못했습니다.\n\n" + "\n".join(failed))
+        self.refresh_counts()
+        self._sync_buttons()
+        sheet_sync().push_status(settings.load().out_root)      # 다운로드 현황(구글 시트) — 그 줄이 회색이 된다
+
+    def _ui_log(self, text: str) -> None:
+        """화면에서 한 일을 진행 기록과 _실행로그.txt 에 — 브라우저 스레드의 기록과 같은 꼴."""
+        line = time.strftime("%H:%M:%S ") + text
+        self.log_view.appendPlainText(line)
+        try:
+            settings.append_log(line + "\n")
+        except OSError:
+            pass
 
     # ── 단계 ① · ② ──────────────────────────────────────────────────────
     def _confirm_docs(self) -> None:
@@ -667,7 +826,7 @@ class DownloadPage(QWidget):
         self._attempted = False
         self._selection = None
         self._targets, self._status, self._running_rows = [], [], []
-        self._run_ok = self._run_failed = 0
+        self._run_ok = self._run_failed = self._run_skipped = 0
         self.table.setRowCount(0)
         self.banner.hide()
         self._set_state("준비", "neutral", "")
@@ -877,6 +1036,7 @@ class DownloadPage(QWidget):
             if answer != QMessageBox.Yes:
                 return
         self._running_rows = rows
+        self._current = self._skip_asked = None
         self._attempted = True
         for row in rows:
             self._set_status(row, "waiting")
@@ -958,7 +1118,7 @@ class DownloadPage(QWidget):
         self._reading = False
         self._docs_picked = self._picked = True
         self._attempted = False
-        self._run_ok = self._run_failed = 0
+        self._run_ok = self._run_failed = self._run_skipped = 0
         self._targets = list(selection.targets)
         self._status = ["waiting"] * len(self._targets)
         self._set_headers()
@@ -1050,23 +1210,35 @@ class DownloadPage(QWidget):
         if index >= len(self._running_rows):
             return
         row = self._running_rows[index]
+        was = self._status[row] if row < len(self._status) else ""
         self._set_status(row, status, detail)
         self.table.scrollToItem(self.table.item(row, COL_STATUS))
+        if status in ("running", "retry"):
+            self._current = index
         if status == "done":
             self._run_ok += 1
             self.refresh_counts()
         elif status == "failed":
             self._run_failed += 1
+        elif status == "skipped" and was != "skipped":
+            self._run_skipped += 1
+            self._set_state("받는 중", "info", "넘긴 건은 표에 '넘김' 으로 남고 다음 [받기] 에서 다시 받습니다. 다음 건을 받고 있습니다…")
         self._sync_counts()
+        self._sync_skip()
+        self._sync_unwant()
 
     def _on_finished(self, summary) -> None:
         self.banner.hide()
         self._running_rows = []
+        self._current = self._skip_asked = None
         failed = len(summary.failed)
         remaining = len(self._remaining())
         text = f"성공 {summary.ok}건 · 실패 {failed}건 · 남은 대상 {remaining}건"
         if summary.unwanted:
-            text += f" · 받지 않음 {len(summary.unwanted)}건(청구서출력이 없는 결의서 — 다음부터 목록에서 뺍니다)"
+            text += f" · 받지 않음 {len(summary.unwanted)}건(받지 않는 결의서 목록 — 다음부터 목록에서 뺍니다)"
+        skipped = getattr(summary, "skipped", None) or []
+        if skipped:
+            text += f" · 넘김 {len(skipped)}건(다음 [받기] 에서 다시 받습니다)"
         if summary.stopped:
             text += " — 중간에 멈췄습니다"
         if summary.missing:
@@ -1137,6 +1309,7 @@ class DownloadPage(QWidget):
 
     def _on_relogin(self, message: str) -> None:
         self.banner_text.setText(message)
+        self.skip_banner_button.setVisible(SKIP_CHOICE in message and self._current_row() is not None)
         self.banner.show()
         self.attention.emit()
         self._set_state("다시 로그인", "warning", "아래 띠의 안내를 따른 뒤 [계속] 을 누르세요.")
@@ -1144,27 +1317,68 @@ class DownloadPage(QWidget):
         self.window().activateWindow()
 
     # ── 받지 않는 결의서(skiplist.py) ───────────────────────────────────
+    def _unwanted_row(self, item: dict, removed: bool = False) -> ReportRow:
+        who = "받지 않기로 고름" if skiplist.is_manual(item) else "청구서출력 없음"
+        if removed:
+            return ReportRow("목록에서 뺌", "info", [who, item.get("project", ""), item.get("seq", ""), item.get("gubun", ""),
+                                                   item.get("cont", ""), item.get("at", "")],
+                             detail="목록에서 뺐습니다 — 다음 목록 읽기부터 다시 받을 것에 들어갑니다.")
+        return ReportRow("받지 않음", "neutral",
+                         [who, item.get("project", ""), item.get("seq", ""), item.get("gubun", ""), item.get("cont", ""), item.get("at", "")],
+                         detail=f"까닭: {item.get('reason', '')}" + (f"\n문서번호: {item['docNo']}" if item.get("docNo") else "")
+                         + ("\n사람이 받기 표에서 고른 결의서 — 이 결의서 하나만 뺍니다(같은 결의서구분의 다른 결의서는 받음)." if skiplist.is_manual(item)
+                            else f"\n결의서구분 '{item.get('gubun', '')}' 은 통째로 뺍니다." if item.get("gubun") and skiplist.kinds([item]) else ""))
+
     def _show_unwanted(self) -> None:
         items = skiplist.load()
         kinds = skiplist.kinds(items)
-        rows = [ReportRow("받지 않음", "neutral",
-                          [i.get("project", ""), i.get("seq", ""), i.get("gubun", ""), i.get("cont", ""), i.get("at", "")],
-                          detail=f"까닭: {i.get('reason', '')}" + (f"\n문서번호: {i['docNo']}" if i.get("docNo") else ""))
-                 for i in items]
+        chosen = sum(1 for i in items if skiplist.is_manual(i))
+        removed: set[int] = set()
+
+        def remove(r: int):
+            if r in removed or not 0 <= r < len(items):
+                return None
+            item = items[r]
+            if QMessageBox.question(self, "받지 않는 결의서",
+                                    f"No · 결의 {item.get('seq', '')} '{(item.get('cont') or '')[:40]}' 을 목록에서 뺄까요?\n"
+                                    "다음 목록 읽기부터 다시 받을 것에 들어갑니다."
+                                    + ("" if skiplist.is_manual(item) else
+                                       "\n(청구서출력이 없는 결의서는 다음 받기에서 못 받으면 다시 들어옵니다.)"),
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return None
+            try:
+                done = skiplist.remove(item)
+            except OSError as error:
+                QMessageBox.warning(self, "받지 않는 결의서", f"목록 파일을 쓰지 못했습니다: {error}")
+                return None
+            if not done:
+                return None
+            removed.add(r)
+            self._ui_log(f"받지 않는 결의서 목록에서 결의 {item.get('seq', '')} 를 뺐습니다 — 다음 목록 읽기부터 다시 받을 것에 들어갑니다")
+            return self._unwanted_row(item, removed=True)
+
+        rows = [self._unwanted_row(i) for i in items]
         clear = show_report(
-            self, title="받지 않는 결의서", heading=f"목록 읽기에서 빼는 결의서 {len(items)}건", tone="neutral",
+            self, title="받지 않는 결의서", heading=f"목록 읽기에서 빼는 결의서 {len(items)}건" + (f" (받지 않기로 고른 것 {chosen}건)" if chosen else ""),
+            tone="neutral",
             summary=[("처음부터 빼는 결의서구분: " + " · ".join(f"'{k}'" for k in kinds)
                       + " — 이 구분의 결의서는 새로 올라온 것 · 다른 과제의 것도 모두 받을 목록에 넣지 않습니다.") if kinds
                      else "처음부터 빼는 결의서구분은 아직 없습니다.",
-                     "청구서출력이 없어 받을 수 없는 결의서(잔액조정 · 대체 등)입니다. 받기가 만나면 저절로 여기 들어오고, 그 결의서구분은 다음 목록 읽기부터 통째로 빠집니다.",
-                     "결의서구분에 '청구' 가 든 결의서(일반청구 · 카드청구 · 대량청구)는 들어오지 않습니다 — 못 받으면 다음에 다시 해 봅니다.",
+                     "청구서출력이 없어 받을 수 없는 결의서(잔액조정 · 대체 등)는 받기가 만나면 저절로 여기 들어오고, 그 결의서구분은 다음 목록 읽기부터 통째로 빠집니다.",
+                     "받기 표에서 [고른 건 앞으로 받지 않기] 로 넣은 결의서는 그 결의서 하나만 뺍니다.",
+                     "결의서구분에 '청구' 가 든 결의서(일반청구 · 카드청구 · 대량청구)는 저절로 들어오지 않습니다 — 못 받으면 다음에 다시 해 봅니다.",
                      "처음부터 빼는 것: 진행구분이 '승인' 이 아닌 것 · 문서번호나 지출예정일이 없는 것 · 결의서구분에 '반납' · '자금대체' 가 든 것 · 이미 받은 것(문서번호)."],
-            columns=[("상태", 104), ("과제", 118), ("결의번호", 80), ("결의서구분", 140), ("내용", 300), ("넣은 때", None)], rows=rows,
-            footer="목록을 비우면 다음 받기에서 다시 해 보고, 그래도 못 받으면 다시 들어옵니다.",
-            accept_text="목록 비우기" if items else "")
-        if clear and QMessageBox.question(self, "받지 않는 결의서", f"목록의 {len(items)}건을 비울까요? 다음 받기에서 다시 해 봅니다.",
-                                          QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            columns=[("상태", 104), ("누가", 120), ("과제", 118), ("결의번호", 80), ("결의서구분", 130), ("내용", 260), ("넣은 때", None)], rows=rows,
+            side_detail=bool(items), on_edit=remove if items else None, edit_text="고른 결의서 목록에서 빼기",
+            edit_hint="다시 받을 결의서는 목록에서 빼세요 — 다음 목록 읽기부터 받을 것에 들어갑니다.",
+            footer="목록을 비우면 다음 받기에서 다시 해 보고, 청구서출력이 없는 결의서는 그래도 못 받으면 다시 들어옵니다.",
+            accept_text="목록 비우기" if items and len(removed) < len(items) else "")
+        left = len(items) - len(removed)
+        if clear and left and QMessageBox.question(self, "받지 않는 결의서", f"목록의 {left}건을 모두 비울까요? 다음 받기에서 다시 해 봅니다.",
+                                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             skiplist.clear()
+            self._ui_log(f"받지 않는 결의서 목록 {left}건을 비웠습니다")
+        if removed or clear:
             self.refresh_counts()
 
     def _forget_purchase_done(self) -> None:

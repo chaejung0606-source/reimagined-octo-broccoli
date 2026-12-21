@@ -13,6 +13,10 @@
   없으면 소요시간이 감소" — 구분 단위로 빼는 것을 골랐다). 전에는 결의서마다 한 번씩 열어 보고(건마다 10초 넘게) 나서야 들어와, 같은 구분의
   새 결의서 · 다른 과제의 결의서가 받을 목록에 계속 나왔다. 이제 한 번이라도 청구서출력이 없던 구분(`kinds`)은 그 구분의 모든 결의서를 목록 읽기에서
   빼고, 받는 중에 새로 들어온 구분의 남은 건도 열지 않고 넘긴다. '청구' 가 든 구분은 여기서도 빼지 않는다(why_not).
+- **사람이 고른 결의서도 넣는다**(담당자 2026-12-21 "이 결의서는 앞으로도 받지 않기 — 표에서 고른 건을 '받지 않는 결의서' 목록에 직접 넣어
+  다음부터 목록에 나오지 않게"). 받기 표에서 고른 줄을 `add_manual` 로 넣고 `by`=MANUAL 을 붙인다. 사람이 고른 것은 **그 결의서 하나만** 뺀다 —
+  `kinds`(결의서구분 통째로 빼기)에 세지 않는다(같은 구분의 다른 결의서까지 빠지면 받아야 할 청구서를 놓친다). '청구' 가 든 구분이어도 넣는다(사람이 골랐다).
+  목록 창에서 하나씩 뺄 수 있다(`remove`).
 """
 from __future__ import annotations
 
@@ -30,6 +34,8 @@ RUN_LINE = re.compile(r"════ .* 앱 실행 ════")
 PROJECT_LINE = re.compile(r"^── 과제 (\S+) → ")
 ITEM_LINE = re.compile(r"^\[\d+/\d+\] No (\S*) \(결의 (\d+)(?: · ([^)]*))?\) · (.*)$")
 SKIP_LINE = re.compile(r"^\s*↷ 건너뜀 — (.*) \(결의서구분 '(.*)'\)\s*$")
+MANUAL = "사람"                       # 사람이 받기 표에서 골라 넣은 것(add_manual) — 그 결의서 하나만 뺀다
+MANUAL_REASON = "받지 않기로 함(사람이 고름)"
 
 
 def _digits(value) -> str:
@@ -110,19 +116,36 @@ def load() -> list[dict]:
     return items
 
 
-def matches(items: list[dict], row: dict, project: str = "") -> bool:
-    """이 목록 행이 받지 않는 결의서인지 — 문서번호가 같거나, (문서번호를 모르는 항목이면) 과제번호 + 결의번호가 같으면."""
+def find(items: list[dict], row: dict, project: str = "") -> dict | None:
+    """이 목록 행에 맞는 항목 — 문서번호가 같거나, (문서번호를 모르는 항목이면) 과제번호 + 결의번호가 같으면. 없으면 None."""
     doc = str(row.get("docNo") or "")
     seq = _digits(row.get("seq"))
     prj = _digits(project or row.get("project"))
     for item in items:
         if doc and item.get("docNo"):
             if item["docNo"] == doc:
-                return True
+                return item
             continue
         if prj and seq and item.get("project") == prj and _digits(item.get("seq")) == seq:
-            return True
-    return False
+            return item
+    return None
+
+
+def matches(items: list[dict], row: dict, project: str = "") -> bool:
+    """이 목록 행이 받지 않는 결의서인지(find)."""
+    return find(items, row, project) is not None
+
+
+def is_manual(item: dict | None) -> bool:
+    """사람이 받기 표에서 골라 넣은 항목인지 — 청구서출력이 없어 받기가 넣은 것과 달리 그 결의서 하나만 뺀다."""
+    return bool(item) and item.get("by") == MANUAL
+
+
+def reason_of(item: dict | None) -> str:
+    """다운로드 현황 · 받기 표에 적을 까닭 한 줄."""
+    if is_manual(item):
+        return MANUAL_REASON + " — [도구] → [받지 않는 결의서] 에서 뺄 수 있음"
+    return "받지 않는 결의서 목록에 있음(청구서출력 없음)"
 
 
 def add(row: dict, reason: str, project: str = "") -> tuple[bool, str]:
@@ -146,9 +169,12 @@ def _kind(gubun) -> str:
 
 
 def kinds(items: list[dict]) -> list[str]:
-    """통째로 뺄 결의서구분 — 목록에 든 구분 가운데 '청구' 가 없고 알 수 있는 것(넣은 차례, 같은 구분은 한 번)."""
+    """통째로 뺄 결의서구분 — 목록에 든 구분 가운데 '청구' 가 없고 알 수 있는 것(넣은 차례, 같은 구분은 한 번).
+    사람이 고른 것(is_manual)은 세지 않는다 — 그 결의서 하나만 빼려고 고른 것이다."""
     found: dict[str, str] = {}
     for item in items:
+        if is_manual(item):
+            continue
         gubun = str(item.get("gubun") or "").strip()
         if gubun and not why_not(gubun, "") and _kind(gubun) not in found:
             found[_kind(gubun)] = gubun
@@ -161,6 +187,36 @@ def kind_of(names: list[str], row: dict) -> str:
     if not gubun or "청구" in gubun:
         return ""
     return next((name for name in names if _kind(name) == gubun), "")
+
+
+def add_manual(row: dict, project: str = "") -> tuple[bool, str]:
+    """사람이 받기 표에서 고른 결의서를 넣는다 — (넣었는지, 안 넣은 까닭). 결의서구분이 무엇이든 넣고(사람이 골랐다), 그 결의서 하나만 뺀다."""
+    prj = _digits(project or row.get("project"))
+    doc = str(row.get("docNo") or "")
+    if not doc and not (prj and _digits(row.get("seq"))):
+        return False, "문서번호도 과제번호 · 결의번호도 없어 다음 목록에서 알아볼 수 없음"
+    items = load()
+    if matches(items, row, prj):
+        return False, "이미 목록에 있음"
+    items.append({"project": prj, "seq": _digits(row.get("seq")), "docNo": doc,
+                  "gubun": (row.get("gubun") or "").strip(), "cont": (row.get("cont") or "").strip()[:80],
+                  "reason": MANUAL_REASON, "by": MANUAL, "at": time.strftime("%Y-%m-%d %H:%M")})
+    _save(items)
+    return True, ""
+
+
+def _same(a: dict, b: dict) -> bool:
+    return all(str(a.get(k) or "") == str(b.get(k) or "") for k in ("project", "seq", "docNo", "at", "by"))
+
+
+def remove(item: dict) -> bool:
+    """목록에서 한 건을 뺀다(목록 창의 [고른 결의서 빼기]) — 다음 목록 읽기부터 다시 받을 것에 들어간다. 뺐는지."""
+    items = load()
+    keep = [i for i in items if not _same(i, item)]
+    if len(keep) == len(items):
+        return False
+    _save(keep)
+    return True
 
 
 def clear() -> None:

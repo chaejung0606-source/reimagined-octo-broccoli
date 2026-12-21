@@ -12,6 +12,7 @@ Playwright 동기 API 는 시작한 스레드에서만 써야 한다. 그래서 
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import re
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from .claims import form as claim_form
 from .claims import reattach as claim_reattach
 from .claims import scholarship as claim_scholarship
+from .claims.skip import SKIP_CHOICE, SkipItem
 from . import archive, diagnose, erp, logout as logout_mod, naming, navigate, progress, project_folders, purchase, settings as settings_mod, skiplist
 from .reconcile import reconcile
 from .targets import Selection, select_targets
@@ -118,11 +120,25 @@ class RunSummary:
     stopped: bool = False
     missing: list[dict] = field(default_factory=list)   # 엑셀 대조 누락
     unwanted: list[dict] = field(default_factory=list)  # 청구서출력이 없어 받지 않는 결의서 목록에 넣은 건(skiplist) — 실패가 아니다
+    skipped: list[dict] = field(default_factory=list)   # 받는 중 [이 건 넘기기] 로 넘긴 건 — 실패가 아니고 다음 받기에서 다시 받는다
     purchase: object = None                             # 구매요청(계약) 서류 결과(purchase.PurchaseSummary) — 그 줄이 있었을 때만
 
 
-# on_item(번호, 상태, 설명) — 상태: 'running' | 'done' | 'retry' | 'failed' | 'unwanted'(받지 않는 결의서 목록에 넣음)
+# on_item(번호, 상태, 설명) — 상태: 'running' | 'done' | 'retry' | 'failed' | 'unwanted'(받지 않는 결의서 목록에 넣음) | 'skipped'(넘김)
 ItemCallback = Callable[[int, str, str], None]
+
+# 상세화면이 멈춰 다시 로그인을 물을 때 띠에 [이 건 넘기기] 를 보인다(ui/pages/download.py — 물음에 SKIP_CHOICE 가 들 때만)
+DOWNLOAD_SKIP_NOTE = f" 이 건은 나중에 받으려면 {SKIP_CHOICE} — 로그인한 뒤 누르면 다음 건부터 받고, 넘긴 건은 다음 받기에서 다시 받습니다."
+SKIPPED_LOG = "      ↷ 넘김 — [이 건 넘기기] 를 눌렀습니다. 다음 받기에서 다시 받습니다"
+
+
+def _takes(fn, name: str) -> bool:
+    """fn 이 그 이름의 키워드를 받는지 — 받기 화면 조작(process)을 갈아 끼운 시험용 가짜는 should_skip 을 모를 수 있다."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is p.VAR_KEYWORD for p in params)
 
 
 def _has_own_dialog_handler(page) -> bool:
@@ -168,6 +184,9 @@ class ErpSession:
         # 미실측 창을 사람에게 넘기는 동안 그 창들의 화면 구조를 저절로 남긴다(screen_watch.py) — (Watch, 넘길 때의 ERP 작업 창)
         self._watch = None
         self._watch_main = None
+        # 받는 중 [이 건 넘기기](담당자 2026-12-21) — 넘길 건의 번호(download 의 targets 차례). 화면 스레드가 넣고(ui/worker.request_skip)
+        # 이 스레드가 기다리는 자리마다 본다(wants_skip). 번호로 두어, 누르는 사이 다음 건으로 넘어가도 다음 건을 넘기지 않는다.
+        self.skip_request: int | None = None
 
     # ── 준비 ─────────────────────────────────────────────────────────────
     def prepare(self) -> archive.ScanReport:
@@ -1589,19 +1608,26 @@ class ErpSession:
         if unwanted:
             # 청구서출력이 없어 받을 수 없는 결의서(담당자 2026-10-21 "받지 않아도 되는 결의서 목록") — 받을 것에서 뺀다.
             # 목록에 든 결의서구분은 통째로(담당자 2026-10-22 — 같은 구분의 새 결의서를 또 열어 보느라 시간이 들었다)
+            # 사람이 받기 표에서 고른 결의서(담당자 2026-12-21 "앞으로도 받지 않기")는 그 결의서 하나만 — 구분으로 빼지 않는다(skiplist.kinds)
             names = skiplist.kinds(unwanted)
             by_kind: dict[str, int] = {}
             keep = []
+            chosen = 0
             for r in sel.targets:
                 kind = skiplist.kind_of(names, r)
                 if kind:
                     by_kind[kind] = by_kind.get(kind, 0) + 1
-                elif not skiplist.matches(unwanted, r, listed):
+                    continue
+                item = skiplist.find(unwanted, r, listed)
+                if item is None:
                     keep.append(r)
+                elif skiplist.is_manual(item):
+                    chosen += 1
             sel.excluded = len(sel.targets) - len(keep)
             sel.targets = keep
             if sel.excluded:
-                self.log(f"받지 않는 결의서 {sel.excluded}건은 뺐습니다 (청구서출력이 없는 결의서 — 받기 화면 [도구] → [받지 않는 결의서] 에서 봅니다)"
+                self.log(f"받지 않는 결의서 {sel.excluded}건은 뺐습니다 (청구서출력이 없는 결의서"
+                         + (f" · 받지 않기로 고른 결의서 {chosen}건" if chosen else "") + " — 받기 화면 [도구] → [받지 않는 결의서] 에서 봅니다)"
                          + ("" if not by_kind else " — 결의서구분으로 뺀 것: " + " · ".join(f"'{k}' {n}건" for k, n in by_kind.items())))
         sel.projects = [listed] if listed else []
         for row in sel.targets:
@@ -1828,9 +1854,20 @@ class ErpSession:
         return total
 
     # ── 받기 ─────────────────────────────────────────────────────────────
+    def wants_skip(self, index: int) -> bool:
+        """그 건을 넘기라고 했는지 — [이 건 넘기기] 를 누를 때 받던 건의 번호와 같을 때만."""
+        request = self.skip_request
+        return request is not None and request == index
+
+    def _skip_item(self, i: int, row: dict, summary: "RunSummary", notify) -> None:
+        self.log(SKIPPED_LOG)
+        summary.skipped.append(row)
+        notify(i, "skipped", progress.SKIPPED_TEXT)
+
     def download(self, targets: list[dict], on_item: ItemCallback | None = None, project_no: str = "") -> RunSummary:
         cfg = self._load_settings()
         report = on_item or (lambda *_: None)
+        self.skip_request = None
 
         def notify(i: int, status: str, detail: str) -> None:
             report(i, status, detail)
@@ -1902,7 +1939,17 @@ class ErpSession:
                 notify(i, "failed", why_doc)
                 i += 1
                 continue
-            kind = skiplist.kind_of(skiplist.kinds(skiplist.load()), row)
+            unwanted = skiplist.load()
+            kind = skiplist.kind_of(skiplist.kinds(unwanted), row)
+            chosen = skiplist.find(unwanted, row, project)
+            if chosen is not None and skiplist.is_manual(chosen):
+                # 받는 중에 표에서 '앞으로 받지 않기' 로 고른 결의서 — 열지 않고 넘긴다(담당자 2026-12-21)
+                self.log("[%d/%d] No %s (결의 %s) — 받지 않기로 고른 결의서라 열지 않고 넘깁니다" % (
+                    i + 1, len(targets), row.get("no"), row.get("seq")))
+                summary.unwanted.append(row)
+                notify(i, "unwanted", skiplist.MANUAL_REASON)
+                i += 1
+                continue
             if kind:
                 # 이번 받기에서 같은 구분의 결의서가 청구서출력이 없다고 들어왔다 — 남은 건은 열어 보지 않고 넘긴다(담당자 2026-10-22)
                 self.log("[%d/%d] No %s (결의 %s · %s) — 받지 않는 결의서구분이라 열지 않고 넘깁니다" % (
@@ -1917,13 +1964,26 @@ class ErpSession:
                 notify(i, "done", "이미 받음")
                 i += 1
                 continue
+            if self.wants_skip(i):
+                # 멈춰 ERP 를 새로 연 뒤(다시 로그인 띠에서) [이 건 넘기기] — 같은 건을 다시 하지 않고 다음 건으로
+                self._skip_item(i, row, summary, notify)
+                current = None
+                i += 1
+                continue
             notify(i, "running", "")
             self.log("[%d/%d] No %s (결의 %s%s) · %s" % (
                 i + 1, len(targets), row.get("no"), row.get("seq"),
                 f" · {row.get('gubun')}" if row.get("gubun") else "", (row.get("cont") or "")[:30]))
+            extra = {"should_skip": (lambda k=i: self.wants_skip(k))} if _takes(self._process, "should_skip") else {}
             try:
                 _code, dest = self._process(self.page, row, str(root), cfg.name_format,
-                                            cfg.wait_sec, self.log)
+                                            cfg.wait_sec, self.log, **extra)
+            except SkipItem:
+                # 받는 중 [이 건 넘기기] — 이 건이 연 창은 닫았다(erp.process_one). 그 과제의 목록을 다시 앞에 두고 다음 건으로
+                self._skip_item(i, row, summary, notify)
+                current = None
+                i += 1
+                continue
             except erp.NoPrintScreen as error:
                 # 청구서가 아닌 결의서(잔액조정 · 대체 …) — 다시 해도 같으니 건너뛰고, 그 과제의 결의서 목록을 다시 앞에 둔 뒤 다음 건으로
                 # (2026-10-21 실제: 이것을 멈춤으로 보고 ERP 를 새로 열어 다시 로그인을 물었다)
@@ -1954,6 +2014,12 @@ class ErpSession:
                     summary.stopped = True
                     self.log("브라우저가 닫혀 받기를 멈춥니다.")
                     break
+                if self.wants_skip(i):
+                    # 기다리다 끊긴 사이 [이 건 넘기기] 를 눌렀다 — 다시 하지 않는다
+                    self._skip_item(i, row, summary, notify)
+                    current = None
+                    i += 1
+                    continue
                 key = row.get("docNo") or str(i)
                 if cfg.freeze_reload and retried.get(key, 0) < MAX_RETRY and erp.is_freeze_error(msg):
                     retried[key] = retried.get(key, 0) + 1
@@ -1970,7 +2036,7 @@ class ErpSession:
                         continue
                     if not self.ask_relogin(
                             "상세화면이 멈춰 ERP 를 새로 열었습니다. 다시 로그인하고 "
-                            "'결의서내역' 목록을 띄운 뒤 계속하세요."):
+                            "'결의서내역' 목록을 띄운 뒤 계속하세요." + DOWNLOAD_SKIP_NOTE):
                         summary.failed.append(row)
                         notify(i, "failed", msg)
                         summary.stopped = True
@@ -1994,7 +2060,8 @@ class ErpSession:
             self.log("── 구매요청(계약) 서류 %d건 — 구매·자산 메뉴에서 받습니다" % len(purchase_idx))
             picked = [targets[i] for i in purchase_idx]
             psum = purchase.run(self.page.context, self.page, picked, cfg.out_root, self.log, self._wait,
-                                lambda k, status, detail: notify(purchase_idx[k], status, detail), self.should_stop)
+                                lambda k, status, detail: notify(purchase_idx[k], status, detail), self.should_stop,
+                                should_skip=lambda k: self.wants_skip(purchase_idx[k]))
             summary.purchase = psum
             try:
                 progress.record_purchase_results(psum.cases)                 # 다운로드 현황 — 구매요청 · 검사처리 칸
@@ -2003,12 +2070,15 @@ class ErpSession:
             summary.ok += psum.ok
             failed_req = {c.req_no for c in psum.failed}
             summary.failed += [t for t in picked if str(t.get("req_no") or "") in failed_req]
+            skipped_req = {c.req_no for c in psum.skipped}
+            summary.skipped += [t for t in picked if str(t.get("req_no") or "") in skipped_req]
             summary.stopped = summary.stopped or psum.stopped
         elif purchase_idx:
             # 멈춤 — 손대지 않은 구매 건은 '실패' 가 아니라 남은 대상으로 둔다(전에는 모두 실패로 세어 '일부 실패' 가 떴다, 2026-11-16 검수)
             self.log("── 멈춤 요청으로 구매요청(계약) 서류 %d건은 받지 않았습니다 — 다시 [받기] 를 누르면 받습니다" % len(purchase_idx))
         self.log("── 끝: 성공 %d건 / 실패 %d건" % (summary.ok, len(summary.failed))
-                 + (" / 받지 않음 %d건(청구서출력이 없는 결의서 — 받지 않는 결의서 목록)" % len(summary.unwanted) if summary.unwanted else ""))
+                 + (" / 받지 않음 %d건(받지 않는 결의서 목록)" % len(summary.unwanted) if summary.unwanted else "")
+                 + (" / 넘김 %d건(다음 받기에서 다시)" % len(summary.skipped) if summary.skipped else ""))
         for r in summary.failed:
             if r.get("kind") == purchase.KIND:
                 self.log("   실패: 구매요구 %s %s" % (r.get("req_no"), (r.get("cont") or "")[:30]))

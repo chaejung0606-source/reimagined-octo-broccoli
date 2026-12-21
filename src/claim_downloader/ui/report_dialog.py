@@ -101,7 +101,8 @@ class ReportDialog(QDialog):
                  rows: list[ReportRow] | None = None, notes: list[str] | None = None, notes_title: str = "확인할 것",
                  footer: str = "", accept_text: str = "", close_text: str = "닫기",
                  side_detail: bool = False, stretch: int | None = None, detail_title: str = "자세히 — 표에서 줄을 고르세요",
-                 embedded: bool = False, on_edit=None, edit_text: str = "고른 줄 고치기"):
+                 embedded: bool = False, on_edit=None, edit_text: str = "고른 줄 고치기",
+                 edit_hint: str = "값이 틀렸으면 고치세요 — 줄을 두 번 눌러도 됩니다. 고친 값은 폴더를 다시 읽어도 남습니다."):
         super().__init__(parent)
         # on_edit(줄 번호) → 고친 뒤의 ReportRow(없으면 그대로) — 카드 미리 보기에서 틀린 값을 고친다(담당자 2026-12-14)
         self._on_edit = on_edit
@@ -211,7 +212,7 @@ class ReportDialog(QDialog):
                 side.addWidget(self.detail, 1)
                 if on_edit is not None:
                     line = QHBoxLayout()
-                    hint = WrapLabel("값이 틀렸으면 고치세요 — 줄을 두 번 눌러도 됩니다. 고친 값은 폴더를 다시 읽어도 남습니다.")
+                    hint = WrapLabel(edit_hint)
                     hint.setObjectName("muted")
                     line.addWidget(hint, 1)
                     self.edit_button = QPushButton(edit_text)
@@ -381,7 +382,7 @@ def _plain(value):
 def report_to_data(kwargs: dict) -> dict:
     """show_report 에 넘긴 값 → JSON. 줄(ReportRow) · 확인할 것(checks.Note — 무엇 · 어디서 · 할 일 · 무게)을 그대로 담는다.
     묻는 창의 단추(accept_text)는 담지 않는다 — 다시 볼 때는 닫기만."""
-    out = {k: v for k, v in kwargs.items() if k not in ("rows", "notes", "columns", "accept_text", "close_text", "on_edit", "edit_text")}
+    out = {k: v for k, v in kwargs.items() if k not in ("rows", "notes", "columns", "accept_text", "close_text", "on_edit", "edit_text", "edit_hint")}
     out["columns"] = [[name, width] for name, width in kwargs.get("columns") or []]
     out["rows"] = [{"status": r.status, "tone": r.tone, "cells": [str(c) for c in r.cells], "detail": r.detail,
                     "tips": {str(k): v for k, v in r.tips.items()}, "right": list(r.right), "html": r.html, "key": _plain(r.key)}

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import inspect
 import mimetypes
 import os
 import json
@@ -323,7 +324,7 @@ def remember_done(results: list["CaseResult"], home: str | Path = "", closed: se
     (2026-11-16 검수). 계약이 취소된 건(closed)은 검사처리가 오지 않으므로 그대로 적는다."""
     done = load_done()
     for r in results:
-        if r.ok and r.req_no and (r.inspected or r.req_no in closed):
+        if r.ok and not r.skipped and r.req_no and (r.inspected or r.req_no in closed):
             done[r.req_no] = {"at": time.strftime("%Y-%m-%d %H:%M"), "files": len(r.saved) + r.existed, "title": r.title, "v": DONE_VERSION,
                           "home": str(home)}
     tmp = done_path().with_suffix(".tmp")
@@ -599,8 +600,11 @@ class CaseResult:
     inspect_seen: int = 0                                 # 검사처리 화면에 있던 첨부 · 물품 수(받았든 이미 있든) — 다운로드 현황의 검사처리 칸
     note: str = ""                                        # 건 전체의 까닭(과제 폴더 없음 · 상세를 못 띄움 …)
     ok: bool = True
+    skipped: bool = False                                 # 받는 중 [이 건 넘기기](담당자 2026-12-21) — 받다 만 건, 다음 받기에서 다시 연다
 
     def summary(self) -> str:
+        if self.skipped:
+            return "넘김 — 다음 받기에서 다시 받습니다" + (f"(이번에 받은 파일 {len(self.saved)}개는 그대로)" if self.saved else "")
         parts = []
         if self.saved:
             parts.append(f"새 파일 {len(self.saved)}개")
@@ -626,11 +630,15 @@ class PurchaseSummary:
 
     @property
     def ok(self) -> int:
-        return sum(1 for c in self.cases if c.ok)
+        return sum(1 for c in self.cases if c.ok and not c.skipped)
 
     @property
     def failed(self) -> list[CaseResult]:
-        return [c for c in self.cases if not c.ok]
+        return [c for c in self.cases if not c.ok and not c.skipped]
+
+    @property
+    def skipped(self) -> list[CaseResult]:
+        return [c for c in self.cases if c.skipped]
 
     @property
     def files(self) -> int:
@@ -974,8 +982,12 @@ def _save(page, base_url: str, href: str, dest: Path, log: Callable[[str], None]
 
 
 def _save_files(page, base_url: str, files: list[dict], folder: Path, result: CaseResult, log: Callable[[str], None],
-                prefix: str = "", frame=None) -> None:
+                prefix: str = "", frame=None, should_skip: Callable[[], bool] | None = None) -> None:
     for f in files:
+        if should_skip is not None and should_skip():
+            # 받는 중 [이 건 넘기기] — 파일과 파일 사이에서 그만둔다(받은 파일은 다 쓴 것이라 그대로 둔다)
+            result.skipped = True
+            return
         name = file_name(f.get("name", ""))
         dest = folder / name
         got, size = _save(page, base_url, f.get("href", ""), dest, log, frame)
@@ -1012,8 +1024,9 @@ def settled_detail(frame, wait: Callable[[float], None]) -> dict:
 
 
 def receive_case(context, page, frame, target: dict, out_root: str, log: Callable[[str], None],
-                 wait: Callable[[float], None]) -> tuple[CaseResult, object]:
-    """구매진행관리 목록에서 한 건 — chk → [상세조회/변경] → 증빙문서 링크 받기 → [진행관리목록]. (결과, 다시 뜬 목록 프레임 또는 None)."""
+                 wait: Callable[[float], None], should_skip: Callable[[], bool] | None = None) -> tuple[CaseResult, object]:
+    """구매진행관리 목록에서 한 건 — chk → [상세조회/변경] → 증빙문서 링크 받기 → [진행관리목록]. (결과, 다시 뜬 목록 프레임 또는 None).
+    받는 중 [이 건 넘기기](should_skip)면 남은 파일은 받지 않고 result.skipped — 목록으로는 똑같이 돌아간다."""
     req_no = str(target.get("req_no") or "")
     result = CaseResult(req_no, target.get("cont", ""), target.get("project", ""))
     detail, why = open_detail(context, frame, req_no, log, wait)
@@ -1032,7 +1045,7 @@ def receive_case(context, page, frame, target: dict, out_root: str, log: Callabl
         result.folder = str(folder)
         files = info.get("files") or []
         log(f"      구매요구서작성 — 증빙문서 {len(files)}개 → {folder.name}")
-        _save_files(page, _frame_url(detail), files, folder, result, log, frame=detail)
+        _save_files(page, _frame_url(detail), files, folder, result, log, frame=detail, should_skip=should_skip)
     return result, back_to_list(context, detail, log, wait)
 
 
@@ -1214,8 +1227,11 @@ def open_inspection(context, log: Callable[[str], None], wait: Callable[[float],
 
 def inspect_cases(context, page, cases: dict[str, CaseResult], folders: dict[str, Path], start: str, end: str,
                   log: Callable[[str], None], wait: Callable[[float], None], should_stop: Callable[[], bool],
-                  summary: PurchaseSummary) -> None:
-    """검사처리 화면 — 계약일자 범위마다 목록을 읽고, 받은 건(구매요구번호)의 줄을 골라 첨부 · 물품 사진을 그 건 폴더의 '검사처리' 에."""
+                  summary: PurchaseSummary, on_case: Callable[[str], None] | None = None,
+                  should_skip: Callable[[str], bool] | None = None) -> None:
+    """검사처리 화면 — 계약일자 범위마다 목록을 읽고, 받은 건(구매요구번호)의 줄을 골라 첨부 · 물품 사진을 그 건 폴더의 '검사처리' 에.
+    on_case(구매요구번호) — 그 건을 받기 시작할 때(받기 표의 그 줄을 '받는 중' 으로 — [이 건 넘기기] 가 그 건을 가리키게),
+    should_skip(구매요구번호) — 받는 중 [이 건 넘기기] 면 그 건의 남은 검사처리 첨부 · 물품 사진은 받지 않는다(result.skipped)."""
     frame, why = open_inspection(context, log, wait)
     if frame is None:
         summary.note = why
@@ -1240,8 +1256,11 @@ def inspect_cases(context, page, cases: dict[str, CaseResult], folders: dict[str
                 return
             result = cases[row["req_no"]]
             folder = folders.get(row["req_no"])
-            if folder is None:
+            if folder is None or result.skipped:
                 continue
+            skip = (lambda req=row["req_no"]: should_skip(req)) if should_skip is not None else None
+            if on_case is not None:
+                on_case(row["req_no"])
             ok, why = select_inspection(frame, row, wait)
             if not ok:
                 result.failed.append(f"검사처리 줄({row.get('cont_nm', '')[:20]}): {why}")
@@ -1253,15 +1272,33 @@ def inspect_cases(context, page, cases: dict[str, CaseResult], folders: dict[str
             items = _eval(frame, ITEMS_JS) or []
             result.inspect_seen += len(files) + len(items)
             log(f"      검사처리 '{row.get('cont_nm', '')[:30]}' — 첨부 {len(files)}개 · 물품 {len(items)}개")
-            _save_files(page, _frame_url(frame), files, folder / INSPECT_DIR, result, log, prefix=INSPECT_DIR + "/", frame=frame)
+            _save_files(page, _frame_url(frame), files, folder / INSPECT_DIR, result, log, prefix=INSPECT_DIR + "/", frame=frame,
+                        should_skip=skip)
             optional = no_photo_contract(row)
             for item in items:
+                if result.skipped or (skip is not None and skip()):
+                    result.skipped = True
+                    break
                 item_photos(context, page, frame, item, folder, result, log, wait, optional=optional)
+            if result.skipped:
+                log(f"      ↷ 넘김 — 구매요구 {result.req_no} 의 남은 검사처리 서류는 다음 받기에서 받습니다")
+
+
+def _takes(fn, name: str) -> bool:
+    """fn 이 그 이름의 키워드를 받는지 — 시험이 receive_case 를 가짜로 바꿔 끼우면 should_skip 을 모를 수 있다."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is p.VAR_KEYWORD for p in params)
 
 
 def run(context, page, targets: list[dict], out_root: str, log: Callable[[str], None], wait: Callable[[float], None],
-        notify: Callable[[int, str, str], None], should_stop: Callable[[], bool] = lambda: False) -> PurchaseSummary:
-    """받기 표의 구매 줄들(as_target 모양)을 받는다. notify(표 번호, 상태, 글)는 청구서 받기와 같은 신호."""
+        notify: Callable[[int, str, str], None], should_stop: Callable[[], bool] = lambda: False,
+        should_skip: Callable[[int], bool] = lambda i: False) -> PurchaseSummary:
+    """받기 표의 구매 줄들(as_target 모양)을 받는다. notify(표 번호, 상태, 글)는 청구서 받기와 같은 신호.
+    should_skip(표 번호) — 받는 중 [이 건 넘기기](담당자 2026-12-21). 그 건은 파일과 파일 사이에서 그만두고 '넘김'(skipped) — 받은 기록에 적지 않아
+    다음 받기에서 다시 연다(이미 받은 파일은 건너뜀)."""
     summary = PurchaseSummary()
     if not targets:
         return summary
@@ -1345,7 +1382,8 @@ def run(context, page, targets: list[dict], out_root: str, log: Callable[[str], 
                 notify(i, "failed", why)
                 continue
         try:
-            result, frame = receive_case(context, page, frame, target, out_root, log, wait)
+            extra = {"should_skip": (lambda k=i: should_skip(k))} if _takes(receive_case, "should_skip") else {}
+            result, frame = receive_case(context, page, frame, target, out_root, log, wait, **extra)
         except DiskFull as error:
             why = f"{error} — 설정 → '구매요청(계약) 서류 저장 위치' 를 공간이 넉넉한 드라이브(네이버 MYBOX 등)로 바꾸세요"
             log("⚠ " + why)
@@ -1356,13 +1394,20 @@ def run(context, page, targets: list[dict], out_root: str, log: Callable[[str], 
             break
         summary.cases.append(result)
         cases[result.req_no] = result
+        if result.skipped:
+            log(f"      ↷ 넘김 — [이 건 넘기기] 를 눌렀습니다. 구매요구 {result.req_no} 는 다음 받기에서 다시 받습니다")
+            notify(i, "skipped", result.summary())
+            continue
         if result.folder:
             folders[result.req_no] = Path(result.folder)
         # 실패는 끝에서 한 번만 알린다 — 여기서도 'failed' 를 보내면 화면이 같은 건의 실패를 두 번 셌다(2026-11-16 검수)
         notify(i, "running", result.summary() + (" · 검사처리 확인 중" if result.ok else ""))
+    index_of = {str(targets[i].get("req_no") or ""): i for i in order}
     if folders and not summary.stopped and start:
         try:
-            inspect_cases(context, page, cases, folders, start, end, log, wait, should_stop, summary)
+            inspect_cases(context, page, cases, folders, start, end, log, wait, should_stop, summary,
+                          on_case=lambda req: notify(index_of[req], "running", "검사처리 받는 중") if req in index_of else None,
+                          should_skip=lambda req: req in index_of and should_skip(index_of[req]))
         except DiskFull as error:
             summary.note = f"{error} — 설정 → '구매요청(계약) 서류 저장 위치' 를 공간이 넉넉한 드라이브(네이버 MYBOX 등)로 바꾸세요"
             summary.stopped = True
@@ -1371,7 +1416,7 @@ def run(context, page, targets: list[dict], out_root: str, log: Callable[[str], 
         req_no = str(targets[i].get("req_no") or "")
         result = cases.get(req_no)
         if result is not None:
-            notify(i, "done" if result.ok else "failed", result.summary())
+            notify(i, "skipped" if result.skipped else "done" if result.ok else "failed", result.summary())
     if not summary.stopped:
         try:
             closed = {str(t.get("req_no") or "") for t in targets
@@ -1385,7 +1430,8 @@ def run(context, page, targets: list[dict], out_root: str, log: Callable[[str], 
         more = f" 외 {len(result.failed) - 3}개" if len(result.failed) > 3 else ""
         log(f"   ✖ 구매요구 {result.req_no} — {' / '.join(reasons) or '까닭 모름'}{more}")
     log("── 구매요청(계약) 서류 끝: 건 %d · 새 파일 %d개(%s) · 못 받은 건 %d"
-        % (len(summary.cases), summary.files, size_text(summary.size), len(summary.failed)))
+        % (len(summary.cases), summary.files, size_text(summary.size), len(summary.failed))
+        + (" · 넘긴 건 %d(다음 받기에서 다시)" % len(summary.skipped) if summary.skipped else ""))
     after = free_space(home)
     if after is not None:
         log(f"   저장 위치 남은 공간 {size_text(after)}")
