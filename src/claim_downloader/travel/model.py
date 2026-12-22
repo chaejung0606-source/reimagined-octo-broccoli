@@ -1143,6 +1143,8 @@ def for_traveler(trip: Trip, name: str, names: list[str], fuel: str | None = Non
     return out
 
 
+# 이보다 긴 출장기간은 날짜(해)를 잘못 읽거나 고른 것일 수 있다 — ② 기간 옆 · 확인할 것에 알린다(담당자 2026-12-22: 2026-12-15 ~ 2027-12-11)
+LONG_TRIP_DAYS = 31
 FIT_MAX_DAYS = 14   # 증빙 일자로 넓힐 때 이보다 긴 기간이 되면 넓히지 않는다(먼 날짜의 다른 출장 증빙이 섞인 것)
 
 
@@ -1257,6 +1259,8 @@ def short_date(d: date) -> str:
 def review(trip: Trip) -> list[str]:
     """출장자별 증빙 확인(담당자 2026-11-10 "출장자별로 증빙 확인") — 막지 않는 알림. 체류 빠진 날 · 기간 밖 날짜 · 교통비 · 자차 이동경로 · 숙박 박 수."""
     out = list(trip.notes)
+    if trip.start and trip.end and trip.days > LONG_TRIP_DAYS:
+        out.append(f"출장기간이 {trip.days}일({period_text(trip.start, trip.end)})입니다 — 날짜(해)를 잘못 고르지 않았는지 ② 출장기간을 보세요")
     if not trip.stay:
         out.append("체류 증빙이 없습니다")
     if trip.start and trip.end:

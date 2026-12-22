@@ -217,6 +217,29 @@ def _normalize(text: str) -> str:
     return text
 
 
+# 출장 하나로 볼 수 있는 가장 긴 기간(일). 해가 없는 끝 날짜가 시작보다 앞이면 해를 넘긴 출장('12. 30. ~ 1. 2.')으로 보는데,
+# 그렇게 넘긴 기간이 이보다 길면 해를 넘긴 것이 아니다 — 2026-12-22 담당자 그림: '… 12. 15. ~ 12. 11.' 꼴을 다음 해로 넘겨
+# 출장기간이 2026-12-15 ~ 2027-12-11(362일)이 됐다. 그런 기간은 끝이 시작보다 앞인 채로 돌려주고 읽은 쪽이 알린다(backward_note)
+PERIOD_MAX_DAYS = 60
+
+
+def _next_year_end(start: date, month: int, day: int) -> date | None:
+    """해가 없는 끝 날짜가 시작보다 앞일 때 — 다음 해로 넘겨 PERIOD_MAX_DAYS 안이면 그 날, 아니면 같은 해 그대로(끝이 시작보다 앞)."""
+    same = _make(start.year, month, day)
+    later = _make(start.year + 1, month, day)
+    if later and (later - start).days <= PERIOD_MAX_DAYS:
+        return later
+    return same
+
+
+def backward_note(start: date | None, end: date | None) -> str:
+    """끝 날짜가 시작보다 앞인 기간 — 앞뒤를 바꿔 쓴다는 알림(신청서 · 표를 사람이 보게)."""
+    if not (start and end and end < start):
+        return ""
+    return (f"출장기간 글의 끝 날짜({end:%Y-%m-%d})가 시작({start:%Y-%m-%d})보다 앞이라 앞뒤를 바꿔 {end:%Y-%m-%d} ~ {start:%Y-%m-%d} 로 "
+            "넣었습니다 — 신청서를 보고 출장기간을 확인하세요")
+
+
 # 해가 없는 기간 — '11. 10.(화) ~ 11. 12.(목)' · '11월 10일 ~ 12일' · '11.10 부터 11.12'
 _MD_RANGE = re.compile(r"(?<![\d.])(\d{1,2})\s*[.월/]\s*(\d{1,2})\s*일?[^~∼〜\n]{0,24}?(?:[~∼〜]|부터)\s*(?:(\d{1,2})\s*[.월/]\s*)?(\d{1,2})(?!\d)")
 
@@ -237,7 +260,7 @@ def parse_period(text: str, year: int | None = None) -> tuple[date | None, date 
         month = int(m.group(3)) if m.group(3) else start.month
         end = _make(year, month, int(m.group(4)))
         if end and end < start:
-            end = _make(year + 1, month, int(m.group(4)))
+            end = _next_year_end(start, month, int(m.group(4)))
         return start, end or start
     start, after = full[0]
     if len(full) > 1:
@@ -248,7 +271,7 @@ def parse_period(text: str, year: int | None = None) -> tuple[date | None, date 
     if m:
         end = _make(start.year, int(m.group(1)), int(m.group(2)))
         if end and end < start:
-            end = _make(start.year + 1, int(m.group(1)), int(m.group(2)))
+            end = _next_year_end(start, int(m.group(1)), int(m.group(2)))
         return start, end or start
     m = re.search(r"(?:[~∼〜]|부터)\s*(\d{1,2})\s*일", tail)
     if m:
@@ -603,7 +626,11 @@ def _parse_lines(lines: list[str], path: Path | None = None) -> Application:
     if app.start is None:
         app.notes.append("출장기간을 찾지 못했습니다 — 직접 고르세요")
     if app.end and app.start and app.end < app.start:
+        app.notes.append(backward_note(app.start, app.end))
         app.start, app.end = app.end, app.start
+    if app.start and app.end and (app.end - app.start).days > PERIOD_MAX_DAYS:
+        app.notes.append(f"출장기간이 {(app.end - app.start).days + 1}일({app.start:%Y-%m-%d} ~ {app.end:%Y-%m-%d})로 읽혔습니다 — "
+                         "신청서를 보고 출장기간을 고치세요")
     return app
 
 
@@ -683,6 +710,8 @@ def _row_trips(lines: list[str], names: list[str]) -> list[TripEntry]:
         start, end = parse_period(m.group(0))
         if not start:
             continue
+        if end and end < start:
+            start, end = end, start          # 끝 날짜가 앞인 줄(앞뒤를 바꿔 적음) — 신청서 한 장의 기간처럼 바꿔 쓴다
         rest = hit[1] if hit else line
         rest = rest.replace(m.group(0), " ")
         rest = re.sub(r"\d{1,2}:\d{2}|\([월화수목금토일]\)|(?<![가-힣])\d+(?![가-힣])", " ", rest)

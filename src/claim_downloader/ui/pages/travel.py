@@ -1046,6 +1046,11 @@ class TravelPage(QWidget):
             edit.setCalendarPopup(True)
             edit.setDisplayFormat("yyyy-MM-dd")
             edit.dateChanged.connect(self._on_dates)
+        # 기간 옆에 며칠인지 — 해를 잘못 읽거나 고른 기간(2026-12-15 ~ 2027-12-11, 담당자 2026-12-22)이 눈에 띄게
+        self.days_label = QLabel("")                    # 한 줄 — 칸 옆에서 줄바꿈하지 않게(WrapLabel 아님)
+        self.days_label.setObjectName("muted")
+        self.days_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._show_days()
         # 출발지는 늘 사업단 자리로 채워 둔다(담당자 2026-10-27) — 다른 곳에서 떠나는 출장만 고친다
         self.origin_edit = QLineEdit(settings.load().travel_origin)
         self.origin_edit.setPlaceholderText("예: 강원대학교 춘천캠퍼스")
@@ -1076,7 +1081,7 @@ class TravelPage(QWidget):
         fuel_col.addLayout(self.fuel_rows)
         fuel_col.addWidget(muted_label("자차로 간 사람만 연료를 고르세요 — 동승했거나 대중교통이면 '해당없음'(자차 증빙이 없어도 됩니다)."))
         self.fuel_boxes: dict[str, QComboBox] = {}
-        rows = (("출장자", self.name_edit), ("출장기간", self._pair(self.start_edit, "~", self.end_edit)),
+        rows = (("출장자", self.name_edit), ("출장기간", self._pair(self.start_edit, "~", self.end_edit, self.days_label)),
                 ("출발지", self.origin_edit), ("출장지(목적지)", self.dest_edit), ("차량 연료", fuel_holder))
         for i, (label, widget) in enumerate(rows):
             grid.addWidget(QLabel(label), i, 0, Qt.AlignTop if widget is fuel_holder else Qt.AlignVCenter)
@@ -1632,7 +1637,8 @@ class TravelPage(QWidget):
         self._ask_reason.clear()
         self._routes.clear()
         self._from_text = []
-        today = self.start_edit.date().toPython(), self.end_edit.date().toPython()
+        # 기간을 모르면 오늘 — 앞 폴더의 기간이 칸에 남아 있어도 그것을 이 폴더의 기간으로 쓰지 않는다
+        today = date.today(), date.today()
         groups: list[dict] = []
         chosen = 0
         if app and app.trips:
@@ -1945,12 +1951,21 @@ class TravelPage(QWidget):
     def _on_dates(self) -> None:
         if self.end_edit.date() < self.start_edit.date():
             self.end_edit.setDate(self.start_edit.date())
+        self._show_days()
         self._store_group()
         if model.STAY in getattr(self, "tables", {}):
             self._apply_dates()                          # 하루 출장이면 빈 일자를 그 날로
         if hasattr(self, "group_table") and self._groups:
             self._fill_group_table()
         self._sync()
+
+    def _show_days(self) -> None:
+        """출장기간 옆 '3일(2박)' — 너무 길면(model.LONG_TRIP_DAYS) 주황 글로 날짜를 확인하게 한다."""
+        days = self.start_edit.date().daysTo(self.end_edit.date()) + 1
+        long = days > model.LONG_TRIP_DAYS
+        self.days_label.setText(f"{days}일 — 날짜(해)를 확인하세요" if long else f"{days}일" + (f"({days - 1}박)" if days > 1 else ""))
+        self.days_label.setStyleSheet(f"color: {COLORS['warning']}; font-weight: 600;" if long else "")
+        self.days_label.setToolTip(f"출장기간이 {days}일입니다 — 신청서의 출장기간과 같은지 보세요" if long else "")
 
     def _drivers(self) -> list[str]:
         """자차 출장자 — 차량 연료를 고른 사람(담당자 2026-11-16 "자차 이동경로는 연료를 선택한 출장자만 검색하도록").
