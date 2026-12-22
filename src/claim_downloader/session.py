@@ -1626,7 +1626,7 @@ class ErpSession:
             sel.excluded = len(sel.targets) - len(keep)
             sel.targets = keep
             if sel.excluded:
-                self.log(f"받지 않는 결의서 {sel.excluded}건은 뺐습니다 (청구서출력이 없는 결의서"
+                self.log(f"받지 않는 결의서 {sel.excluded}건은 받지 않고 표에 '받지 않음' 으로 둡니다 (청구서출력이 없는 결의서"
                          + (f" · 받지 않기로 고른 결의서 {chosen}건" if chosen else "") + " — 받기 화면 [도구] → [받지 않는 결의서] 에서 봅니다)"
                          + ("" if not by_kind else " — 결의서구분으로 뺀 것: " + " · ".join(f"'{k}' {n}건" for k, n in by_kind.items())))
         sel.projects = [listed] if listed else []
@@ -1650,7 +1650,15 @@ class ErpSession:
                 self.log("⚠ " + why)
                 sel.blocked.append((listed, why))
                 sel.targets = []
+        if root is not None and not sel.blocked:
+            # 받지 않는 결의서(반납요구 · 간접비 징수 · 자금대체 · 청구서출력 없음 …)는 목록에서 빼지 않고 표에 '받지 않음' 으로 남긴다 —
+            # 받을 것 · 받은 것 · 받지 않는 것을 합치면 승인된 결의서가 다 보이게(담당자 2026-12-22 "전체예산도 일치"). 다운로드 현황과 같은 규칙
+            for r in rows:
+                mark, why = progress.claim_mark(r, self.done, unwanted, listed)
+                if mark == progress.MARK_SKIP:
+                    sel.unwanted.append(dict(r, project=listed, why=why))
         self.log("대상 %d건 (이미 보관된 %d건은 건너뜀)" % (len(sel.targets), sel.skipped)
+                 + (f" · 받지 않는 결의서 {len(sel.unwanted)}건은 '받지 않음' 으로 표에" if sel.unwanted else "")
                  + (f" → {root}" if root is not None and sel.targets else ""))
         try:
             # 다운로드 현황(구글 시트 탭) — 목록의 모든 줄을 받을 것인지 · 왜 아닌지로(progress.py, 담당자 2026-10-23)
@@ -1720,6 +1728,7 @@ class ErpSession:
                 total.blocked.append((no, str(error).splitlines()[0]))
                 continue
             total.targets += sel.targets
+            total.unwanted += sel.unwanted
             total.skipped += sel.skipped
             total.excluded += sel.excluded
             total.projects += sel.projects
@@ -1831,6 +1840,7 @@ class ErpSession:
         if claims:
             sel = self.read_lists(projects) if len(projects) != 1 else self.read_list(projects[0])
             total.targets += sel.targets
+            total.unwanted += sel.unwanted
             total.skipped += sel.skipped
             total.excluded += sel.excluded
             total.projects += sel.projects
@@ -1995,7 +2005,7 @@ class ErpSession:
                 except OSError as error:
                     added, why_not = False, f"목록 파일을 쓰지 못해서({error.__class__.__name__})"
                 if added:
-                    self.log("      → 받지 않는 결의서 목록에 넣었습니다 — 다음 목록 읽기부터 뺍니다")
+                    self.log("      → 받지 않는 결의서 목록에 넣었습니다 — 다음부터 열어 보지 않고 표에 '받지 않음' 으로 둡니다")
                     summary.unwanted.append(row)
                     notify(i, "unwanted", "청구서출력이 없는 결의서 — 받지 않는 결의서 목록에 넣음")
                 else:

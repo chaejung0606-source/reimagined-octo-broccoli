@@ -20,6 +20,9 @@ class Selection:
     blocked: list[tuple[str, str]] = field(default_factory=list)   # (과제번호, 까닭) — 과제 폴더가 없거나 목록을 못 띄워 받지 않는 과제
     excluded: int = 0     # 받지 않는 결의서(skiplist.py — 청구서출력이 없어 받을 수 없는 것)라 뺀 건
     purchase_done: int = 0    # 구매요청(계약) — 지난 받기에서 끝까지 받아 다시 열지 않는 구매 건(purchase.load_done)
+    # 받지 않는 결의서(반납 · 자금대체 · 청구서출력 없음 · 받지 않기로 고름 · 문서번호나 지출예정일이 없는 승인 결의서) — 받지는 않되
+    # 목록에서 빼지 않고 받기 표에 '받지 않음' 으로 보인다(담당자 2026-12-22). 줄마다 'why' 에 까닭(progress.claim_mark)
+    unwanted: list[dict] = field(default_factory=list)
 
 
 def select_targets(rows: list[dict], done: set[str]) -> Selection:

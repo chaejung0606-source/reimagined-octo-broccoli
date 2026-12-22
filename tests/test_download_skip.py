@@ -390,3 +390,39 @@ def test_download_screen_skip_button_and_unwanted_rows(tmp_path, monkeypatch):
         assert fresh.status == "목록에서 뺌" and skiplist.load() == []
     finally:
         _close(page)
+
+
+def test_download_screen_keeps_not_received_documents_in_the_table(tmp_path, monkeypatch):
+    """담당자 2026-12-22 "반납요구서, 간접비 징수 등 … 목록에서 삭제하지 말고 그냥 다운받지 않았다고 표시" — 받을 건 뒤에 '받지 않음' 줄로
+    까닭과 함께 남고, [받기] · 건수 · 앞으로 받지 않기 · 남은 건에는 들지 않는다."""
+    from test_download_words import _page
+    from test_log_button import _close, _qt_app
+    _qt_app()
+    from claim_downloader.targets import Selection
+    from claim_downloader.ui.pages import download as download_page
+
+    page = _page(tmp_path, claims=True, purchases=False)
+    sent = []
+    monkeypatch.setattr(page.worker, "download", lambda targets, project="": sent.append([t["no"] for t in targets]))
+    monkeypatch.setattr(download_page.QMessageBox, "question", lambda *a, **k: download_page.QMessageBox.Yes)
+    returned = dict(_claim("8", "D-8", "반납요구"), why="결의서구분 '반납요구' — 반납 · 자금대체는 받지 않음")
+    levy = dict(_claim("9", "D-9", "징수결의"), expDt="", why="지출예정일 없음 — 받지 않음")
+    try:
+        page._on_listed(Selection(targets=[_claim("1", "D-1"), _claim("2", "D-2")], skipped=3, unwanted=[returned, levy]))
+        assert page.table.rowCount() == 4 and page._status == ["waiting", "waiting", "unwanted", "unwanted"]
+        assert page.table.item(2, download_page.COL_STATUS).text() == "받지 않음"
+        assert "반납" in page.table.item(2, download_page.COL_FILE).text() and "지출예정일" in page.table.item(3, download_page.COL_FILE).text()
+        assert page.counts.text() == "받을 청구서 2건 · 받지 않음 2건(표에 남김) · 이미 받아 둔 3건 제외"
+        assert page._remaining() == [0, 1]
+        page.table.selectRow(2)
+        assert page._unwantable(page._picked_rows()) == []                 # 이미 '받지 않음' 인 줄은 고를 수 없다
+        page._download(limit=0)
+        assert sent == [["1", "2"]] and page._running_rows == [0, 1]
+        # 받을 건이 없어도 받지 않는 결의서는 표에 보인다
+        page._busy = False
+        page._on_listed(Selection(targets=[], skipped=3, unwanted=[returned]))
+        assert page.table.rowCount() == 1 and page.list_stack.currentIndex() == 1
+        assert page.counts.text() == "받을 청구서 0건 · 받지 않음 1건(표에 남김) · 이미 받아 둔 3건 제외"
+        assert "받지 않는 결의서 1건은 표에 '받지 않음' 으로" in page._guide and page._remaining() == []
+    finally:
+        _close(page)

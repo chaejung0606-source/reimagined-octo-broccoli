@@ -6,7 +6,8 @@
 "건별로 청구서, 구매요청, 검사처리 항목에 다운로드했으면 O로 못했으면 X로 해당 건이 청구서 다운로드 대상이 아니면 회색으로".
 
 - 건 = 결의서내역의 한 줄(청구서) 또는 구매진행관리의 한 줄(구매요청(계약) 서류). 줄마다 세 칸 — 청구서 · 구매요청 · 검사처리 — 에 표시:
-  O 받음 · X 못 받음 · △ 받을 것(아직 안 받음) · 빈칸 = 그 서류의 대상이 아님(시트에서 회색, 까닭은 '못 받은 것 · 까닭' 칸).
+  O 받음 · X 못 받음 · △ 받을 것(아직 안 받음) · 받지 않음 = 받지 않는 결의서(반납 · 자금대체 · 청구서출력 없음 … — 목록에서 빼지 않고 남김, 2026-12-22) ·
+  빈칸 = 그 서류의 대상이 아님(둘 다 시트에서 회색, 까닭은 '못 받은 것 · 까닭' 칸).
   결의서 줄은 청구서 칸만, 구매요구 줄은 구매요청(구매요구서작성의 증빙문서) · 검사처리(검사처리 첨부 + 물품 사진) 칸만 뜻이 있다.
 - 쌓는 때(브라우저 스레드, session.py): 결의서 목록을 읽을 때(record_claims — 목록의 모든 줄, 받을 것인지 · 왜 아닌지) · 건을 받을 때마다(record_claim_item) ·
   구매진행관리를 읽을 때(record_purchases) · 구매 건을 받은 뒤(record_purchase_results). ERP 가 기준이다 — 목록을 다시 읽으면 그 과제의 줄은 새 목록으로
@@ -30,15 +31,19 @@ from .minutes.logbook import log
 SHEET = "다운로드 현황"
 CLAIM, PURCHASE = "claim", "purchase"
 MARK_OK, MARK_FAIL, MARK_WAIT, MARK_NONE = "O", "X", "△", ""
+# 받지 않는 결의서(반납 · 자금대체 · 청구서출력 없음 · 받지 않기로 고름 · 지출예정일 없음 …) — 목록에서 빼지 않고 그 줄에 글로 남긴다
+# (담당자 2026-12-22 "반납요구서, 간접비 징수 등 … 목록에서 삭제하지 말고 그냥 다운받지 않았다고 표시해두면은 전체예산도 일치"). 시트의 색은 빈칸과 같은 회색.
+MARK_SKIP = "받지 않음"
 HEAD = ["과제", "서류", "No", "번호", "문서번호", "일자", "내용", "금액", "구분 · 진행", "청구서", "구매요청", "검사처리",
         "받은 파일 · 폴더", "못 받은 것 · 까닭", "마지막 확인"]
 MARK_COLS = (10, 11, 12)          # 시트의 칸 번호(1부터) — 스크립트가 O/X 색을 입히는 칸
 AMOUNT_COL = 8
 TEXT_COLS = (3, 4, 5, 6, 15)      # 번호 · 날짜 — 시트가 숫자 · 날짜로 바꾸지 않게 글자 서식
-WIDTHS = [150, 90, 45, 110, 170, 90, 360, 100, 150, 60, 70, 70, 260, 320, 110]
+WIDTHS = [150, 90, 45, 110, 170, 90, 360, 100, 150, 90, 70, 70, 260, 320, 110]      # 청구서 칸은 '받지 않음' 이 들어가게
 INSPECT_PREFIXES = ("검사처리/", "검사처리 줄", "물품")      # CaseResult.failed 가운데 검사처리 쪽 것
 SKIPPED_TEXT = "넘김 — 다음 받기에서 다시 받습니다"            # 받는 중 [이 건 넘기기](담당자 2026-12-21)
-LEGEND = "O 받음 · X 못 받음 · △ 받을 것(아직 안 받음) · 회색 = 그 서류의 대상이 아님(까닭은 '못 받은 것 · 까닭' 칸)"
+LEGEND = ("O 받음 · X 못 받음 · △ 받을 것(아직 안 받음) · 받지 않음 = 받지 않는 결의서(반납 · 자금대체 · 청구서출력 없음 등) · "
+          "회색 빈칸 = 그 서류의 대상이 아님(승인 전 등) — 까닭은 '못 받은 것 · 까닭' 칸")
 NOT_CONNECTED = ("구글 시트가 연결돼 있지 않아 다운로드 현황을 시트에 쓰지 못합니다. 설정 → '구글 시트 연동' 에서 한 번 연결하면 "
                  "[다운로드 현황] 한 번으로 시트에 쓰고 엽니다.")
 OLD_SCRIPT = ("구글 시트의 스크립트가 옛 판이라 '다운로드 현황' 탭을 쓰지 못합니다. 설정 → '구글 시트 연동' 의 [스크립트 복사] 로 새 글을 복사해 "
@@ -127,27 +132,29 @@ def claim_key(row: dict) -> str:
 
 
 def claim_mark(row: dict, done: set[str], unwanted: list[dict] | None = None, project: str = "") -> tuple[str, str]:
-    """목록의 한 줄이 받을 것인지 — (표시, 까닭). targets.select_targets · session.read_list 의 거르기와 같은 규칙."""
+    """목록의 한 줄이 받을 것인지 — (표시, 까닭). targets.select_targets · session.read_list 의 거르기와 같은 규칙.
+    받지 않는 결의서(반납 · 자금대체 · 문서번호나 지출예정일이 없는 승인 결의서 · 받지 않는 결의서 목록)는 MARK_SKIP — 받기 표와 다운로드 현황에
+    '받지 않음' 으로 남는다(목록에서 빼지 않는다, 담당자 2026-12-22). 승인 전 결의서는 빈칸(승인되면 받을 것)."""
     gubun = str(row.get("gubun") or "")
     if re.search(r"반납|자금대체", gubun):
-        return MARK_NONE, f"결의서구분 '{gubun}' — 반납 · 자금대체는 받지 않음"
+        return MARK_SKIP, f"결의서구분 '{gubun}' — 반납 · 자금대체는 받지 않음"
     state = str(row.get("state") or "").replace(" ", "")
     if state != "승인":
         return MARK_NONE, f"진행구분 '{state or '없음'}' — 승인된 결의서만 받음"
     if not row.get("docNo"):
-        return MARK_NONE, "문서번호 없음 — 받지 않음"
+        return MARK_SKIP, "문서번호 없음 — 받지 않음"
     if not row.get("expDt"):
-        return MARK_NONE, "지출예정일 없음 — 받지 않음"
+        return MARK_SKIP, "지출예정일 없음 — 받지 않음"
     if row["docNo"] in done:
         return MARK_OK, ""
     unwanted = skiplist.load() if unwanted is None else unwanted
     if unwanted:
         kind = skiplist.kind_of(skiplist.kinds(unwanted), row)
         if kind:
-            return MARK_NONE, f"결의서구분 '{kind}' 은 청구서출력이 없어 받지 않음"
+            return MARK_SKIP, f"결의서구분 '{kind}' 은 청구서출력이 없어 받지 않음"
         item = skiplist.find(unwanted, row, project)
         if item is not None:
-            return MARK_NONE, skiplist.reason_of(item)
+            return MARK_SKIP, skiplist.reason_of(item)
     return MARK_WAIT, ""
 
 
@@ -223,7 +230,7 @@ def record_claim_item(row: dict, status: str, detail: str = "") -> None:
             if entry.claim != MARK_OK:
                 entry.claim, entry.detail = MARK_WAIT, detail or SKIPPED_TEXT
         else:
-            entry.claim, entry.detail = MARK_NONE, detail or "청구서출력이 없는 결의서 — 받지 않음"
+            entry.claim, entry.detail = MARK_SKIP, detail or "청구서출력이 없는 결의서 — 받지 않음"
         old[key] = entry
         return old
 
@@ -380,17 +387,15 @@ def entries(out_root: str = "") -> list[tuple[str, Entry]]:
 
 
 def counts(items: list[tuple[str, Entry]]) -> dict[str, dict[str, int]]:
-    out = {CLAIM: {MARK_OK: 0, MARK_FAIL: 0, MARK_WAIT: 0, "n": 0}, PURCHASE: {MARK_OK: 0, MARK_FAIL: 0, MARK_WAIT: 0, "n": 0}}
+    out = {kind: {MARK_OK: 0, MARK_FAIL: 0, MARK_WAIT: 0, MARK_SKIP: 0, "n": 0} for kind in (CLAIM, PURCHASE)}
     for _label, e in items:
         bucket = out[e.kind]
         bucket["n"] += 1
         marks = (e.claim,) if e.kind == CLAIM else (e.request, e.inspect)
-        if MARK_FAIL in marks:
-            bucket[MARK_FAIL] += 1
-        elif MARK_WAIT in marks:
-            bucket[MARK_WAIT] += 1
-        elif MARK_OK in marks:
-            bucket[MARK_OK] += 1
+        for mark in (MARK_FAIL, MARK_WAIT, MARK_OK, MARK_SKIP):
+            if mark in marks:
+                bucket[mark] += 1
+                break
     return out
 
 
@@ -401,7 +406,8 @@ def summary_text(out_root: str = "") -> str:
 
     def part(kind: str, name: str) -> str:
         b = c[kind]
-        return f"{name} {b['n']}건(O {b[MARK_OK]} · X {b[MARK_FAIL]} · △ {b[MARK_WAIT]})"
+        return (f"{name} {b['n']}건(O {b[MARK_OK]} · X {b[MARK_FAIL]} · △ {b[MARK_WAIT]}"
+                + (f" · 받지 않음 {b[MARK_SKIP]}" if b[MARK_SKIP] else "") + ")")
     return f"과제 {projects}개 · " + part(CLAIM, "청구서") + " · " + part(PURCHASE, "구매요청(계약)")
 
 

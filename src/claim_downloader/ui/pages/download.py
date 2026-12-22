@@ -65,12 +65,12 @@ ROW_STATUS = {
     "retry": ("ERP 다시 여는 중", "warning"),       # 로그인이 그대로면 묻지 않고 이어 받는다 — 그때도 '다시 로그인 대기' 로 보였다(2026-11-16 검수)
     "done": ("완료", "success"),
     "failed": ("실패", "danger"),
-    "unwanted": ("받지 않음", "neutral"),      # 청구서출력이 없는 결의서 · 앞으로 받지 않기로 고른 결의서 — 받지 않는 결의서 목록(skiplist)
+    "unwanted": ("받지 않음", "neutral"),      # 반납 · 자금대체 · 청구서출력 없음 · 받지 않기로 고름 — 목록에서 빼지 않고 이렇게 남긴다(2026-12-22)
     "skipped": ("넘김", "warning"),            # 받는 중 [이 건 넘기기](담당자 2026-12-21) — 다음 [받기] 에서 다시 받는다
 }
 # 표에서 '앞으로 받지 않기' 로 고를 수 있는 줄의 상태 — 받는 중 · 받은 · 이미 뺀 줄은 아니다
 UNWANTABLE = ("waiting", "failed", "skipped")
-UNWANTED_DETAIL = "받지 않기로 함 — 받지 않는 결의서 목록(다음 목록 읽기부터 뺌)"
+UNWANTED_DETAIL = "받지 않기로 함 — 받지 않는 결의서 목록(다음부터 열어 보지 않고 '받지 않음' 으로 둠)"
 
 GUIDE_LOGIN = ("[브라우저 열기] 로 열린 창에서 ERP 에 로그인하세요 — 아이디 · 비밀번호는 저장하지 않습니다. 로그인하면 앱이 고른 과제의 "
                "결의서내역으로 가서 안 받은 청구서를 찾습니다.")
@@ -82,13 +82,14 @@ GUIDE_DETAIL = (
     "• ② 어느 과제 — 과제(폴더 만든 과제 모두 · 여러 과제 · 하나)를 고릅니다. 구매요청(계약) 서류는 이 과제의 기간으로 일자 범위를 둡니다.\n"
     "• ③ ERP 에 로그인 — 앱이 새 브라우저 창을 엽니다. 평소 쓰는 Edge/크롬이 아니라 이 창에서 로그인해야 합니다. "
     "아이디·비밀번호는 어디에도 저장하지 않습니다. 로그인하면 고른 과제의 결의서내역 목록을 끝까지 읽어 "
-    "승인 + 문서번호 + 지출예정일 조건의 건만 고르고, 문서번호가 보관 폴더에 이미 있는 건은 뺍니다.\n"
+    "승인 + 문서번호 + 지출예정일 조건의 건만 고르고, 문서번호가 보관 폴더에 이미 있는 건은 뺍니다. 반납요구 · 자금대체 · 청구서출력이 없는 결의서"
+    "(간접비 징수 · 잔액조정 등)는 받지 않되 목록에서 빼지 않고 표 아래에 '받지 않음' 과 까닭으로 남깁니다.\n"
     "• ④ 받기 — 건마다 상세조회 → 청구서출력 → PDF 저장. 비목을 판정해 '0N_(지출예정일) 적요_이체자_(금액).pdf' "
     "이름으로 비목 폴더 바로 아래에 둡니다. 플랫폼에 올린 파일은 직접 '업로드' 폴더로 옮기세요.\n"
     "• 상세화면이 멈추면 ERP 를 새로 열고(로그인이 그대로면 묻지 않고) 같은 건부터 이어받습니다(건당 최대 2번). "
-    "청구서출력이 없는 결의서는 건너뛰고 '받지 않는 결의서' 목록에 넣습니다.\n"
+    "청구서출력이 없는 결의서는 건너뛰고 '받지 않는 결의서' 목록에 넣습니다(다음부터 열어 보지 않고 '받지 않음' 으로 표시).\n"
     "• 받는 중 [이 건 넘기기] — 오래 걸리거나 멈춘 건을 그만 받고 다음 건부터 받습니다. 넘긴 건은 표에 '넘김' 으로 남고 다음 [받기] 에서 다시 받습니다.\n"
-    "• 표에서 줄을 고르고 [고른 건 앞으로 받지 않기](오른쪽 단추 메뉴에도) — 그 결의서를 '받지 않는 결의서' 목록에 넣어 다음 목록 읽기부터 뺍니다. "
+    "• 표에서 줄을 고르고 [고른 건 앞으로 받지 않기](오른쪽 단추 메뉴에도) — 그 결의서를 '받지 않는 결의서' 목록에 넣어 다음부터 받지 않고 '받지 않음' 으로 둡니다. "
     "그 결의서 하나만 빼고, [도구] → [받지 않는 결의서] 에서 다시 뺄 수 있습니다.\n"
     "• 구매요청(계약) 서류 — 위 메뉴 구매·자산 → 구매진행관리에서 고른 과제의 건마다 상세를 열어 구매요청 때 올린 첨부 · 검사처리 첨부 · "
     "물품 사진을 '구매요청(계약) 서류' 폴더에 과제별로 받습니다. 이미 있는 파일은 건너뛰고, 끝까지 받은 건은 다음 목록 읽기에서 뺍니다."
@@ -134,7 +135,8 @@ class DownloadPage(QWidget):
         self._owns_worker = worker is None
         self._busy = False
         self._browser_open = False
-        self._targets: list[dict] = []
+        self._targets: list[dict] = []      # 받을 건(앞 self._wanted 줄) + 받지 않는 결의서(뒤 — '받지 않음' 으로 보이기만, 2026-12-22)
+        self._wanted = 0
         self._status: list[str] = []
         self._running_rows: list[int] = []   # 이번 받기 순번 → 표의 행
         self._archive_ok = True
@@ -373,7 +375,7 @@ class DownloadPage(QWidget):
         # 담당자 2026-12-21 "이 결의서는 앞으로도 받지 않기" — 표에서 고른 청구서를 받지 않는 결의서 목록에(그 결의서 하나만)
         self.unwant_button = QPushButton("고른 건 앞으로 받지 않기")
         self.unwant_button.setObjectName("ghost")
-        self.unwant_button.setToolTip("표에서 고른 청구서를 '받지 않는 결의서' 목록에 넣어 이번 받기와 다음 목록 읽기부터 뺍니다.\n"
+        self.unwant_button.setToolTip("표에서 고른 청구서를 '받지 않는 결의서' 목록에 넣어 이번 받기와 다음부터 받지 않습니다(표에는 '받지 않음' 으로 남음).\n"
                                       "[도구] → [받지 않는 결의서] 에서 다시 뺄 수 있습니다. 구매요청(계약) 서류 줄은 넣지 않습니다")
         self.unwant_button.clicked.connect(self._mark_unwanted)
         actions.addWidget(self.unwant_button)
@@ -475,7 +477,6 @@ class DownloadPage(QWidget):
     def _sync_counts(self) -> None:
         """④ 의 건수 한 줄과 진행 한 줄 — 같은 목록 기준으로 센다."""
         skipped = self._selection.skipped if self._selection else 0
-        excluded = self._selection.excluded if self._selection else 0
         remaining = len(self._remaining())
         bought = self._selection.purchase_done if self._selection else 0
         if self._reading and not self._listed:
@@ -483,10 +484,11 @@ class DownloadPage(QWidget):
         elif self._listed:
             claims, purchases = self._docs()
             left = [f"이미 받아 둔 {'청구서 ' if purchases else ''}{skipped}건"] if claims else []
-            left += [f"받지 않는 결의서 {excluded}건"] if excluded else []
             left += [f"끝까지 받은 구매 건 {bought}건"] if purchases and bought else []
-            marked = sum(1 for st in self._status if st == "unwanted")
-            self.counts.setText(f"받을 {self._target_text()}" + (f" · {' · '.join(left)} 제외" if left else "")
+            marked = sum(1 for st in self._status[:self._wanted] if st == "unwanted")
+            kept = len(self._targets) - self._wanted
+            self.counts.setText(f"받을 {self._target_text()}" + (f" · 받지 않음 {kept}건(표에 남김)" if kept else "")
+                                + (f" · {' · '.join(left)} 제외" if left else "")
                                 + (f" · 받지 않기로 한 {marked}건" if marked and not self._attempted else "")
                                 + (f" · 남은 {remaining}건" if self._attempted or marked else ""))
         else:
@@ -497,11 +499,12 @@ class DownloadPage(QWidget):
 
     def _target_text(self) -> str:
         """받을 것 — '청구서 3건' · '구매요청(계약) 서류 2건' · '서류 5건(청구서 3 · 구매요청(계약) 2)'."""
-        buys = sum(1 for t in self._targets if t.get("kind") == purchase.KIND)
-        claims = len(self._targets) - buys
+        wanted = self._targets[:self._wanted]
+        buys = sum(1 for t in wanted if t.get("kind") == purchase.KIND)
+        claims = len(wanted) - buys
         if buys and claims:
-            return f"서류 {len(self._targets)}건(청구서 {claims} · 구매요청(계약) {buys})"
-        return f"{self._noun()} {len(self._targets)}건"
+            return f"서류 {len(wanted)}건(청구서 {claims} · 구매요청(계약) {buys})"
+        return f"{self._noun()} {len(wanted)}건"
 
     def _sync_empty(self) -> None:
         """받을 목록 자리에 무엇을 보일지 — 처음 안내 · 받을 것 없음 · 표."""
@@ -709,7 +712,7 @@ class DownloadPage(QWidget):
             QMessageBox.information(
                 self, "앞으로 받지 않기",
                 "표에서 받지 않을 청구서 줄을 고르세요(Ctrl · Shift 로 여럿).\n\n"
-                "받는 중인 줄 · 이미 받은 줄 · 이미 뺀 줄은 고를 수 없습니다."
+                "받는 중인 줄 · 이미 받은 줄 · 이미 '받지 않음' 인 줄은 고를 수 없습니다."
                 + ("\n구매요청(계약) 서류 줄은 이 목록에 넣지 않습니다." if buys else ""))
             return
         preview = "\n".join("· %sNo %s  %s  (%s)" % (f"[{self._folder_label(self._targets[r])}] " if self._targets[r].get("project") else "",
@@ -723,7 +726,7 @@ class DownloadPage(QWidget):
         answer = QMessageBox.question(
             self, "앞으로 받지 않기",
             f"고른 청구서 {len(rows)}건을 앞으로 받지 않을까요?\n\n{preview}\n\n"
-            "'받지 않는 결의서' 목록에 넣어 이번 받기에서 빼고, 다음 목록 읽기부터 받을 목록에 나오지 않게 합니다. "
+            "'받지 않는 결의서' 목록에 넣어 이번 받기와 다음부터 받지 않습니다 — 목록에서 빼지 않고 표에 '받지 않음' 으로 남습니다. "
             "그 결의서 하나씩만 빼고, 같은 결의서구분의 다른 결의서는 그대로 받습니다.\n"
             "다시 받으려면 [도구] → [받지 않는 결의서] 에서 빼세요." + warning
             + (f"\n\n(고른 구매요청(계약) 서류 줄 {buys}건은 넣지 않습니다)" if buys else ""),
@@ -747,13 +750,13 @@ class DownloadPage(QWidget):
             except OSError:
                 pass
         if added:
-            self._ui_log(f"받지 않기로 고른 결의서 {added}건을 받지 않는 결의서 목록에 넣었습니다 — 다음 목록 읽기부터 뺍니다"
+            self._ui_log(f"받지 않기로 고른 결의서 {added}건을 받지 않는 결의서 목록에 넣었습니다 — 다음부터 받지 않고 표에 '받지 않음' 으로 둡니다"
                          + (" (받는 중이면 그 건에 닿을 때 열지 않고 넘깁니다)" if self._busy and self._running_rows else ""))
         if failed:
             QMessageBox.warning(self, "앞으로 받지 않기", "아래 건은 넣지 못했습니다.\n\n" + "\n".join(failed))
         self.refresh_counts()
         self._sync_buttons()
-        sheet_sync().push_status(settings.load().out_root)      # 다운로드 현황(구글 시트) — 그 줄이 회색이 된다
+        sheet_sync().push_status(settings.load().out_root)      # 다운로드 현황(구글 시트) — 그 줄이 '받지 않음' 이 된다
 
     def _ui_log(self, text: str) -> None:
         """화면에서 한 일을 진행 기록과 _실행로그.txt 에 — 브라우저 스레드의 기록과 같은 꼴."""
@@ -826,6 +829,7 @@ class DownloadPage(QWidget):
         self._attempted = False
         self._selection = None
         self._targets, self._status, self._running_rows = [], [], []
+        self._wanted = 0
         self._run_ok = self._run_failed = self._run_skipped = 0
         self.table.setRowCount(0)
         self.banner.hide()
@@ -957,7 +961,7 @@ class DownloadPage(QWidget):
         if self._listed and not self._busy:
             # 읽어 둔 목록은 앞 과제의 것이다 — 받기 전에 새 과제의 목록을 다시 읽게 한다
             self._listed = False
-            self._targets, self._status = [], []
+            self._targets, self._status, self._wanted = [], [], 0
             self.table.setRowCount(0)
             self._set_state("과제 바뀜", "info", f"과제가 바뀌었습니다. [다음] 을 누르면 {self._project_text()}의 {self._lists_text()}을 읽고 안 받은 {self._noun()}를 찾습니다.")
             self._sync_empty()
@@ -1119,7 +1123,10 @@ class DownloadPage(QWidget):
         self._docs_picked = self._picked = True
         self._attempted = False
         self._run_ok = self._run_failed = self._run_skipped = 0
-        self._targets = list(selection.targets)
+        # 받지 않는 결의서는 받을 건 뒤에 '받지 않음' 으로 — 목록에서 빼지 않는다(담당자 2026-12-22 "전체예산도 일치하고 나중에 파악하기 좋게")
+        kept = list(getattr(selection, "unwanted", None) or [])
+        self._targets = list(selection.targets) + kept
+        self._wanted = len(selection.targets)
         self._status = ["waiting"] * len(self._targets)
         self._set_headers()
         self.table.setRowCount(len(self._targets))
@@ -1135,18 +1142,21 @@ class DownloadPage(QWidget):
                 if col == COL_CONT:
                     item.setToolTip(str(value))   # 말줄임된 내용 전체 보기
                 self.table.setItem(row, col, item)
-            if t.get("kind") == purchase.KIND and t.get("existing"):
+            if row >= self._wanted:
+                self._set_status(row, "unwanted", str(t.get("why") or "받지 않는 결의서"))
+            elif t.get("kind") == purchase.KIND and t.get("existing"):
                 self._set_status(row, "waiting", f"폴더 있음(파일 {t['existing']}개) — 새 파일만 받습니다")
             else:
                 self._set_status(row, "waiting")
         auto, self._auto_run = self._auto_run, False
-        if self._targets:
+        if selection.targets:
             self._set_state("확인 대기", "info", GUIDE_LISTED)
             if auto:
                 QTimer.singleShot(0, lambda: self._download(limit=0))     # 받기 전 확인 창은 그대로(9절)
         else:
             self._set_state("받을 건 없음", "warning" if selection.blocked else "success",
-                            f"{self._project_text()}에 새로 받을 서류가 없습니다(이미 받은 {selection.skipped}건은 건너뜀). "
+                            f"{self._project_text()}에 새로 받을 서류가 없습니다(이미 받은 {selection.skipped}건은 건너뜀"
+                            + (f" · 받지 않는 결의서 {len(kept)}건은 표에 '받지 않음' 으로" if kept else "") + "). "
                             "목록이 바뀌면 [목록 다시 읽기] 를 누르세요.")
         if selection.blocked:
             # 폴더가 없거나 목록을 못 띄운 과제 — 받지 않은 까닭을 알린다(받을 것이 있는 과제는 그대로 받는다)
@@ -1235,7 +1245,7 @@ class DownloadPage(QWidget):
         remaining = len(self._remaining())
         text = f"성공 {summary.ok}건 · 실패 {failed}건 · 남은 대상 {remaining}건"
         if summary.unwanted:
-            text += f" · 받지 않음 {len(summary.unwanted)}건(받지 않는 결의서 목록 — 다음부터 목록에서 뺍니다)"
+            text += f" · 받지 않음 {len(summary.unwanted)}건(받지 않는 결의서 목록에 넣음 — 다음부터 열어 보지 않고 표에 '받지 않음' 으로 둡니다)"
         skipped = getattr(summary, "skipped", None) or []
         if skipped:
             text += f" · 넘김 {len(skipped)}건(다음 [받기] 에서 다시 받습니다)"
@@ -1326,8 +1336,9 @@ class DownloadPage(QWidget):
         return ReportRow("받지 않음", "neutral",
                          [who, item.get("project", ""), item.get("seq", ""), item.get("gubun", ""), item.get("cont", ""), item.get("at", "")],
                          detail=f"까닭: {item.get('reason', '')}" + (f"\n문서번호: {item['docNo']}" if item.get("docNo") else "")
-                         + ("\n사람이 받기 표에서 고른 결의서 — 이 결의서 하나만 뺍니다(같은 결의서구분의 다른 결의서는 받음)." if skiplist.is_manual(item)
-                            else f"\n결의서구분 '{item.get('gubun', '')}' 은 통째로 뺍니다." if item.get("gubun") and skiplist.kinds([item]) else ""))
+                         + ("\n사람이 받기 표에서 고른 결의서 — 이 결의서 하나만 받지 않습니다(같은 결의서구분의 다른 결의서는 받음)." if skiplist.is_manual(item)
+                            else f"\n결의서구분 '{item.get('gubun', '')}' 은 모두 받지 않습니다." if item.get("gubun") and skiplist.kinds([item]) else "")
+                         + "\n받기 표 · 다운로드 현황에는 빼지 않고 '받지 않음' 으로 남습니다.")
 
     def _show_unwanted(self) -> None:
         items = skiplist.load()
@@ -1359,15 +1370,17 @@ class DownloadPage(QWidget):
 
         rows = [self._unwanted_row(i) for i in items]
         clear = show_report(
-            self, title="받지 않는 결의서", heading=f"목록 읽기에서 빼는 결의서 {len(items)}건" + (f" (받지 않기로 고른 것 {chosen}건)" if chosen else ""),
+            self, title="받지 않는 결의서", heading=f"받지 않는 결의서 {len(items)}건" + (f" (받지 않기로 고른 것 {chosen}건)" if chosen else ""),
             tone="neutral",
-            summary=[("처음부터 빼는 결의서구분: " + " · ".join(f"'{k}'" for k in kinds)
-                      + " — 이 구분의 결의서는 새로 올라온 것 · 다른 과제의 것도 모두 받을 목록에 넣지 않습니다.") if kinds
-                     else "처음부터 빼는 결의서구분은 아직 없습니다.",
-                     "청구서출력이 없어 받을 수 없는 결의서(잔액조정 · 대체 등)는 받기가 만나면 저절로 여기 들어오고, 그 결의서구분은 다음 목록 읽기부터 통째로 빠집니다.",
-                     "받기 표에서 [고른 건 앞으로 받지 않기] 로 넣은 결의서는 그 결의서 하나만 뺍니다.",
+            summary=[("처음부터 받지 않는 결의서구분: " + " · ".join(f"'{k}'" for k in kinds)
+                      + " — 이 구분의 결의서는 새로 올라온 것 · 다른 과제의 것도 열어 보지 않고 '받지 않음' 으로 둡니다.") if kinds
+                     else "처음부터 받지 않는 결의서구분은 아직 없습니다.",
+                     "청구서출력이 없어 받을 수 없는 결의서(잔액조정 · 대체 등)는 받기가 만나면 저절로 여기 들어오고, 그 결의서구분은 다음 목록 읽기부터 모두 받지 않습니다.",
+                     "받지 않는 결의서도 목록에서 빼지 않습니다 — 받기 표 아래와 다운로드 현황(구글 시트)에 '받지 않음' 과 까닭으로 남아, 승인된 결의서가 다 보입니다.",
+                     "받기 표에서 [고른 건 앞으로 받지 않기] 로 넣은 결의서는 그 결의서 하나만 받지 않습니다.",
                      "결의서구분에 '청구' 가 든 결의서(일반청구 · 카드청구 · 대량청구)는 저절로 들어오지 않습니다 — 못 받으면 다음에 다시 해 봅니다.",
-                     "처음부터 빼는 것: 진행구분이 '승인' 이 아닌 것 · 문서번호나 지출예정일이 없는 것 · 결의서구분에 '반납' · '자금대체' 가 든 것 · 이미 받은 것(문서번호)."],
+                     "늘 받지 않는 것('받지 않음' 으로 표시): 결의서구분에 '반납' · '자금대체' 가 든 것 · 문서번호나 지출예정일이 없는 승인 결의서. "
+                     "진행구분이 '승인' 이 아닌 것은 승인되면 받고, 이미 받은 것(문서번호)은 다시 받지 않습니다."],
             columns=[("상태", 104), ("누가", 120), ("과제", 118), ("결의번호", 80), ("결의서구분", 130), ("내용", 260), ("넣은 때", None)], rows=rows,
             side_detail=bool(items), on_edit=remove if items else None, edit_text="고른 결의서 목록에서 빼기",
             edit_hint="다시 받을 결의서는 목록에서 빼세요 — 다음 목록 읽기부터 받을 것에 들어갑니다.",
