@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import copy
 from datetime import date
 from pathlib import Path
 
@@ -705,6 +706,15 @@ class TravelPage(QWidget):
         self._ai_filled = 0
         self._ai_stop = ""                       # AI 로 다 못 읽은 까닭('login' · 'limit' · 'balance' · 'none'(Claude Code 없음)) — ④ 위 띠에
         self._ai_left = 0                        # 그때 못 읽은 파일 수
+        # 글자가 없는 출장신청서(그림 · 스캔본)를 AI 로 읽기(담당자 2026-12-22 '국내 출장신청서 (2건).pdf' — 한 칸도 못 읽어 기간이 오늘로 들어갔다)
+        self._app_ai: list[str] = []             # 이 폴더에서 AI 에 맡길 신청서
+        self._app_ai_tried: set = set()          # 맡긴 (파일, 서명) — 실패해도 [처음부터 다시 읽기] 전에는 다시 맡기지 않는다
+        self._app_ai_state = ""                  # '' · reading · done · declined · none(Claude Code 없음) · login · limit · balance · 그 밖의 실패 글
+        self._app_ai_folder = ""                 # 지금 읽는(마지막으로 맡긴) 폴더 — 다른 폴더로 옮긴 뒤 끝나면 ② 를 바꾸지 않는다
+        self._app_ai_runs: list[str] = []        # 맡긴 차례대로의 폴더 — 뒤 스레드가 차례로 끝낸다
+        self._app_ai_got = 0
+        self._groups_at_load: list = []          # 폴더를 읽었을 때의 출장 그룹 — AI 가 다 읽었을 때 사람이 ② 를 고쳤는지 본다
+        self._period_note = ""                   # 신청서에 기간이 없어 폴더 이름 · 오늘 날짜로 넣었을 때 ② 에 알릴 글
         self._done_folders: set[str] = set()     # 출장증빙을 만든 폴더(여러 폴더를 차례로 할 때)
         self._review: application.Application | None = None
         self._goal_of: dict[str, str] = {}       # 출장자마다 출장목적지(신청서 목적지가 분명하지 않아 사람이 적은 것)
@@ -930,6 +940,7 @@ class TravelPage(QWidget):
         self._review, self._apps, self._scan, self._sig = None, [], model.Scan(), {}
         self._groups, self._group_i, self._extra = [], 0, []
         self._from_text = []
+        self._app_ai, self._app_ai_state, self._period_note = [], "", ""
         self._fuel_of.clear()
         self._goal_of.clear()
         self._ask_reason.clear()
@@ -993,6 +1004,7 @@ class TravelPage(QWidget):
             return
         self._done_folders.discard(folder)
         self._clear_current()
+        self._app_ai_tried.clear()
         self.log("출장 폴더를 처음부터 다시 읽습니다")
         self.load_folder(folder)
 
@@ -1585,6 +1597,9 @@ class TravelPage(QWidget):
         self._mark_folders()
         self._apps = application.find(path)
         apps = [application.read(p) for p in self._apps]
+        if str(path) != self._app_ai_folder:
+            self._app_ai_state = ""
+        self._app_ai = [str(a.path) for a in apps if a.wants_ai]
         # 신청서에 출장이 여럿이면 저장 폴더 이름의 날짜로 고른다(담당자 2026-11-10)
         merged = application.select(application.merge(apps), path)
         self._review = merged
@@ -1615,6 +1630,10 @@ class TravelPage(QWidget):
                          f"{' · 만들기' if group['on'] else ''}")
             shown = set()
             for app in apps:
+                if app.unread:
+                    # 글자를 못 읽은 까닭(쪽 수 · 그림 · 오류 — 값은 없음) — 전에는 '찾은 칸: 없음' 뿐이라 왜인지 몰랐다(2026-12-22)
+                    self.log(f"출장신청서 글자를 못 읽음: {app.path.name} — {app.unread}"
+                             + (" · AI(Claude Code)로 읽은 것을 씀" if app.by_ai else ""))
                 if app.shape and tuple(app.shape) not in shown:
                     shown.add(tuple(app.shape))      # 같은 신청서를 사람마다 하위 폴더에 둔 사본은 한 번만
                     # 신청서의 글 모양(이름 · 곳은 □) — 늘 남긴다: 읽은 값이 틀린 때(출장지 '대상여부' · '목', 2026-11-16)도 기록으로 고치게
@@ -1623,7 +1642,13 @@ class TravelPage(QWidget):
                         self.log("  | " + line)
         else:
             self.log(f"출장신청서 없음: {path.name} — 증빙 파일 이름으로 출장자 {len(names)}명")
+        if self._period_note:
+            self.log(f"출장기간: {self._period_note}")
+        self._store_group()
+        self._groups_at_load = copy.deepcopy(self._groups)
         self._go("review")
+        if self._app_ai:
+            QTimer.singleShot(0, self._app_ai_start)
 
     def _fill_info(self, app: application.Application | None, scan: model.Scan) -> list[str]:
         """신청서의 출장마다 출장 그룹(출장자 · 기간 · 출장지)을 짜고 고른 출장의 그룹을 칸에 — 담당자 2026-11-16
@@ -1637,8 +1662,18 @@ class TravelPage(QWidget):
         self._ask_reason.clear()
         self._routes.clear()
         self._from_text = []
-        # 기간을 모르면 오늘 — 앞 폴더의 기간이 칸에 남아 있어도 그것을 이 폴더의 기간으로 쓰지 않는다
-        today = date.today(), date.today()
+        # 기간을 모르면 폴더 이름의 날짜(없으면 오늘) — 앞 폴더의 기간이 칸에 남아 있어도 그것을 이 폴더의 기간으로 쓰지 않는다(2026-12-22)
+        found = application.folder_period(root) if root else None
+        today = (found[0], found[1]) if found else (date.today(), date.today())
+        self._period_note = ""
+        unknown = not (app and any(t.start for t in app.trips)) and not (app and app.start)
+        if unknown:
+            if found:
+                span = f"{found[0]:%Y-%m-%d}" + (f" ~ {found[1]:%m-%d}" if found[1] != found[0] else "")
+                self._period_note = (f"출장신청서에서 출장기간을 읽지 못해 폴더 이름('{found[2]}')의 날짜 {span} 로 넣었습니다 — "
+                                     "신청서와 같은지 보세요")
+            else:
+                self._period_note = "출장신청서에서도 폴더 이름에서도 출장기간을 찾지 못해 오늘 날짜로 넣었습니다 — 출장기간을 고르세요"
         groups: list[dict] = []
         chosen = 0
         if app and app.trips:
@@ -1754,9 +1789,17 @@ class TravelPage(QWidget):
                  if self._extra else "")
         if app is None:
             from_files = f" 증빙 파일 이름 맨 앞에서 출장자 {len(names)}명({', '.join(names)})을 읽었습니다." if names else ""
+            period = f"\n확인: {self._period_note}" if self._period_note else ""
             return ("출장신청서를 찾지 못했습니다 — 파일 이름에 '출장신청' 이 든 PDF(또는 .hwpx)를 이 폴더에 두면 읽습니다." + from_files
-                    + " 출장 정보를 직접 적어 주세요.")
-        lines = [f"출장신청서 {application.file_names(self._apps)} 를 읽었습니다 — 찾은 칸: {', '.join(app.found) or '없음'}."]
+                    + " 출장 정보를 직접 적어 주세요." + period)
+        if not app.found and self._app_ai:
+            lines = [f"출장신청서 {application.file_names(self._apps)} 에서 글자를 읽지 못했습니다(그림 · 스캔본이거나 글자를 꺼낼 수 없는 PDF)."]
+        else:
+            lines = [f"출장신청서 {application.file_names(self._apps)} 를 읽었습니다 — 찾은 칸: {', '.join(app.found) or '없음'}."]
+        if self._app_ai_line():
+            lines.append(self._app_ai_line())
+        if self._period_note and self._app_ai_state != "reading":
+            lines.append(f"확인: {self._period_note}")      # AI 가 읽는 중이면 다 읽은 뒤 신청서의 기간으로 바뀐다
         if len(self._groups) > 1:
             on = [i + 1 for i, g in enumerate(self._groups) if g["on"]]
             lines.append(f"출장 그룹 {len(self._groups)}개 — 만들 그룹: {', '.join(map(str, on))}. 출장자 {len(names)}명: {', '.join(names)}")
@@ -1771,8 +1814,35 @@ class TravelPage(QWidget):
             lines.append(extra)
         # 이름을 신청서 글에서 찾아 그룹마다 넣었으면 '출장자 이름을 찾지 못했습니다' 는 맞지 않는다
         named = self._from_text and all(g["names"] for g in self._groups)
-        lines += [f"확인: {n}" for n in app.notes if not (named and n.startswith("출장자 이름을 찾지"))]
+        reading = self._app_ai_state == "reading"
+        lines += [f"확인: {n}" for n in app.notes if not (named and n.startswith("출장자 이름을 찾지"))
+                  and not (reading and ("글자를 읽지 못했습니다" in n or n.startswith(("출장자 이름을 찾지", "출장기간을 찾지"))))]
         return "\n".join(lines)
+
+    def _app_ai_line(self) -> str:
+        """② 의 한 줄 — 글자가 없는 신청서(그림 · 스캔본)를 AI 로 읽는 중 · 못 읽은 까닭."""
+        if not self._app_ai and self._app_ai_state not in ("done", "declined"):
+            return ""
+        state = self._app_ai_state
+        if state == "reading":
+            return ("그래서 AI(Claude Code)가 신청서를 직접 보고 읽는 중입니다 — 몇십 초 걸립니다. 다 읽으면 출장자 · 기간 · 출장지를 "
+                    "저절로 채웁니다(그 전에 고친 값이 있으면 묻습니다).")
+        if state == "none":
+            return "이 PC 에 Claude Code 가 없어 AI 로도 읽지 못했습니다 — 출장 정보를 직접 적어 주세요."
+        if state == "login":
+            return "Claude 로그인이 풀려 그림 · 스캔본 신청서를 읽지 못했습니다 — 위쪽 AI 단추에서 로그인하면 저절로 다시 읽습니다."
+        if state == "declined":
+            return "AI(Claude Code)로 읽은 신청서 값이 있습니다 — ① 의 [처음부터 다시 읽기] 를 누르면 그 값으로 채웁니다."
+        if state == "done":
+            return ""
+        if state:
+            reason = {"limit": "Claude 사용 한도에 걸림", "balance": "Claude 잔액 부족"}.get(state, state)
+            return (f"그림 · 스캔본 신청서를 AI 로 읽지 못했습니다({reason}) — 출장 정보를 직접 적거나 ① 의 [처음부터 다시 읽기] 로 다시 해 보세요.")
+        return ""
+
+    def _show_review(self) -> None:
+        if self._stage != "folder" and self.folder_edit.text().strip():
+            self.review_label.setText(self._review_text(self._review, self._names(), self._scan))
 
     # ── 출장자 · 목적지 ──────────────────────────────────────────────────
     def _names(self) -> list[str]:
@@ -2139,13 +2209,7 @@ class TravelPage(QWidget):
             return
         for path, _kind in wanted:
             self._ai_tried.add((ai_read.file_key(path), ai_read.signature(path)))
-        if self._ai_worker is None:
-            from ..travel_ai_worker import TravelAiWorker
-            self._ai_worker = TravelAiWorker()
-            # 작업 스레드의 기록은 logbook 이 이미 파일에 쓴다 — 화면 쪽 log 로 한 번 더 쓰면 같은 줄이 두 번 · 시각이 두 번 붙었다
-            self._ai_worker.started.connect(self._on_ai_started)
-            self._ai_worker.done.connect(self._on_ai_done)
-            self._ai_worker.finished.connect(self._on_ai_finished)
+        self._ensure_ai_worker()
         if not self._ai_running:
             self._ai_filled = 0
         self._ai_running += 1
@@ -2154,6 +2218,79 @@ class TravelPage(QWidget):
         self.ai_note.show()
         self._ai_worker.run(wanted)
         self._ai_state_changed()
+
+    def _ensure_ai_worker(self):
+        if self._ai_worker is None:
+            from ..travel_ai_worker import TravelAiWorker
+            self._ai_worker = TravelAiWorker()
+            # 작업 스레드의 기록은 logbook 이 이미 파일에 쓴다 — 화면 쪽 log 로 한 번 더 쓰면 같은 줄이 두 번 · 시각이 두 번 붙었다
+            self._ai_worker.started.connect(self._on_ai_started)
+            self._ai_worker.done.connect(self._on_ai_done)
+            self._ai_worker.finished.connect(self._on_ai_finished)
+            self._ai_worker.app_done.connect(self._on_app_ai_done)
+            self._ai_worker.app_finished.connect(self._on_app_ai_finished)
+        return self._ai_worker
+
+    # ── 그림 · 스캔본 출장신청서 AI 읽기(2026-12-22) ─────────────────────────
+    def _app_ai_start(self) -> None:
+        """글자가 없는 신청서를 AI 에 맡긴다 — 다 읽으면 그 폴더를 다시 읽어(캐시) ② 를 신청서 값으로 채운다."""
+        folder = self.folder_edit.text().strip()
+        wanted = [p for p in self._app_ai if (ai_read.file_key(p), ai_read.signature(p)) not in self._app_ai_tried]
+        if not wanted or self._app_ai_state == "reading":
+            return
+        if not ai_read.available():
+            self._app_ai_state = "none"
+            self._show_review()
+            return
+        for path in wanted:
+            self._app_ai_tried.add((ai_read.file_key(path), ai_read.signature(path)))
+        self._app_ai_state, self._app_ai_folder, self._app_ai_got = "reading", folder, 0
+        self._app_ai_runs.append(folder)
+        self._show_review()
+        self._ensure_ai_worker().run_application(wanted)
+
+    def _on_app_ai_done(self, path: str, data) -> None:
+        if (data or {}).get("trips") and self._app_ai_runs and self._app_ai_runs[0] == self._app_ai_folder:
+            self._app_ai_got += 1
+
+    def _on_app_ai_finished(self, stopped: str) -> None:
+        folder = self._app_ai_runs.pop(0) if self._app_ai_runs else ""
+        if self._app_ai_runs:
+            return                                   # 뒤에 맡긴 읽기가 더 있다 — 그 폴더의 것은 그것이 끝날 때
+        if stopped == "login":
+            from .. import ai_status
+            from ... import ai
+            ai_status.instance().mark(ai.chosen("minutes"), ai.NO_LOGIN, "출장신청서 읽기에서 로그인이 풀림")
+        if folder != self.folder_edit.text().strip():
+            self._app_ai_state = ""                  # 다른 폴더로 옮긴 뒤 끝남 — 다음에 그 폴더를 열면 캐시로 읽는다
+            return
+        if stopped:
+            self._app_ai_state = stopped if stopped in ("login", "limit", "balance") else stopped
+            self._show_review()
+            return
+        if not self._app_ai_got:
+            self._app_ai_state = "AI 도 출장 정보를 찾지 못함"
+            self._show_review()
+            return
+        self._apply_app_ai(folder)
+
+    def _apply_app_ai(self, folder: str) -> None:
+        """AI 가 읽은 신청서로 ② 를 다시 채운다 — 사람이 그동안 ② 를 고쳤거나 ③ 으로 넘어갔으면 묻는다(고친 값이 지워지므로)."""
+        self._store_group()
+        untouched = self._stage == "review" and self._groups == self._groups_at_load
+        if not untouched:
+            answer = QMessageBox.question(
+                self, "출장신청서",
+                "그림 · 스캔본 출장신청서를 AI(Claude Code)로 읽었습니다.\n"
+                "② 의 출장자 · 기간 · 출장지를 신청서 값으로 다시 채울까요?\n(그동안 ② · ③ 에서 고친 값은 지워집니다)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if answer != QMessageBox.Yes:
+                self._app_ai_state = "declined"
+                self._show_review()
+                return
+        self.log("출장신청서를 AI 로 읽어 ② 를 신청서 값으로 다시 채웁니다")
+        self._app_ai_state = "done"
+        self.load_folder(folder)
 
     def ai_busy_text(self) -> str:
         """④ 미리 보기 위 띠 — AI 가 읽는 중이거나 못 읽었을 때. 읽는 중에 칠한 칸을 먼저 고치면 다 읽은 뒤 영수증을 일자별로
@@ -2179,6 +2316,11 @@ class TravelPage(QWidget):
         """로그인이 풀려 못 읽은 그림 영수증 — 위쪽 AI 단추가 '로그인됨' 이 되는 대로 다시 맡긴다(카드청구와 같게)."""
         from .. import ai_status
         from ... import ai
+        if self._app_ai_state == "login" and ai_status.instance().for_use("minutes").state == ai.OK:
+            self.log("출장신청서 AI 읽기: Claude 로그인이 확인돼 그림 · 스캔본 신청서를 다시 읽습니다")
+            self._app_ai_state = ""
+            self._app_ai_tried.clear()
+            self._app_ai_start()
         if self._ai_stop != "login" or self._ai_running or ai_status.instance().for_use("minutes").state != ai.OK:
             return
         self.log("출장 AI 읽기: Claude 로그인이 확인돼 못 읽은 그림 영수증을 다시 읽습니다")

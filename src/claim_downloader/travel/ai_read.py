@@ -314,3 +314,134 @@ def read(files: list[tuple[str, str]], model_name: str | None = None) -> dict:
 
 def batches(files: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
     return [files[i:i + BATCH] for i in range(0, len(files), BATCH)]
+
+
+# ── 그림 · 스캔본 출장신청서 ─────────────────────────────────────────────────
+# 담당자 2026-12-21 ~ 22: '국내 출장신청서 (2건).pdf' 에서 글자를 하나도 못 읽어 출장자 · 기간 · 출장지가 비고 출장기간이 오늘 날짜로 들어갔다.
+# 글자가 없는 신청서 PDF 는 영수증처럼 Claude Code 로 읽는다 — 결과(이름 · 기간 · 출장지)는 같은 캐시 파일에 'app|' 열쇠로 남긴다(다시 읽지 않게).
+# 읽은 값은 application.from_ai 가 글자로 읽은 신청서와 같은 길로 보낸다. 기록에는 값을 남기지 않는다(application_found_text — 수만).
+APP_V = 1
+
+
+def _app_key(path) -> str:
+    return "app|" + file_key(path)
+
+
+def lookup_application(path) -> dict | None:
+    """그 신청서를 전에 AI 로 읽었고 파일이 그대로면 그 결과."""
+    entry = _load().get(_app_key(path))
+    if not isinstance(entry, dict) or entry.get("sig") != signature(path):
+        return None
+    data = entry.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def remember_application(path, data: dict) -> None:
+    items = _load()
+    items[_app_key(path)] = {"sig": signature(path), "at": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "v": APP_V, "data": data}
+    _save(items)
+
+
+def build_application_prompt(path: str, json_path: str) -> str:
+    return (
+        "당신은 대학 사업단의 출장비 서류를 정리하는 도구입니다.\n"
+        f"아래 파일 하나만 읽으세요 — 국내 출장신청서(내부결재 공문)입니다. 글자가 그림(스캔)이라 쪽마다 직접 보고 읽으세요. 다른 파일은 보지 마세요.\n"
+        f"- {path}\n"
+        "결과를 정확히 '" + json_path + "' 경로에 UTF-8 JSON 파일로 저장하세요(Write 도구 사용).\n"
+        "JSON 스키마:\n"
+        '{"trips": [{"travelers": ["출장자 이름"], "start": "YYYY-MM-DD", "end": "YYYY-MM-DD", "places": ["출장지"], '
+        '"purpose": "출장목적", "origin": "출발지"}]}\n'
+        "[규칙]\n"
+        "- 한 파일에 출장이 여럿일 수 있습니다(양식이 되풀이되거나, 표에 출장이 줄마다). 출장마다 trips 에 하나씩 담으세요 — 출장기간이나 출장자가 다르면 따로입니다.\n"
+        "- travelers 는 출장을 가는 사람(출장자 · 성명 칸)의 이름만 적힌 그대로 담으세요. 결재 · 기안 · 검토 · 협조 · 시행 · 접수 칸의 사람은 넣지 마세요. 직급은 빼세요.\n"
+        "- start · end 는 출장기간의 첫날 · 끝날입니다. 신청일 · 시행일 · 결재일이 아닙니다. 하루 출장이면 둘이 같습니다.\n"
+        "  해가 적혀 있지 않으면 문서의 다른 날짜(시행일 등)의 해를 쓰세요.\n"
+        "- places 는 출장지(목적지 · 방문기관) 글을 적힌 그대로 — 괄호 속 지역도 그대로(예: '강원가명정보활용지원센터 (원주)'). 여비지급 대상여부 '예' 같은 다른 칸 글은 넣지 마세요.\n"
+        "- purpose 는 출장목적, origin 은 출발지가 적혀 있을 때만(없으면 빈 문자열).\n"
+        "- 보이지 않는 값은 빈 문자열 · 빈 목록으로 두세요. 지어내지 마세요.\n"
+        "임시 파일이 필요하면 '" + os.path.dirname(json_path) + "' 안에만 만드세요. 신청서가 있는 폴더에는 어떤 파일도 만들지 마세요.\n"
+        "위 JSON 파일 하나만 저장하고 다른 파일은 고치거나 지우지 마세요.\n"
+    )
+
+
+def clean_application(data) -> dict:
+    """AI 결과 → {"trips": [...]} — 글자 칸은 길이를 자르고, 날짜는 YYYY-MM-DD 로."""
+    out = []
+    trips = data.get("trips") if isinstance(data, dict) else None
+    for raw in trips if isinstance(trips, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        trip = {}
+        for key in ("start", "end"):
+            day = model.guess_day(_text(raw.get(key)), dt.date.today().year) if _text(raw.get(key)) else None
+            trip[key] = day.isoformat() if day else ""
+        trip["travelers"] = [_text(n)[:20] for n in raw.get("travelers") or [] if _text(n)][:30]
+        places = raw.get("places") or []
+        trip["places"] = [_text(p)[:120] for p in (places if isinstance(places, list) else [places]) if _text(p)][:8]
+        trip["purpose"] = _text(raw.get("purpose"))[:120]
+        trip["origin"] = _text(raw.get("origin"))[:60]
+        out.append(trip)
+    return {"trips": out[:12]}
+
+
+def application_found_text(data: dict) -> str:
+    """기록에 남길 한 줄 — 값은 적지 않는다."""
+    trips = (data or {}).get("trips") or []
+    people = sum(len(t.get("travelers") or []) for t in trips)
+    dated = sum(1 for t in trips if t.get("start"))
+    placed = sum(1 for t in trips if t.get("places"))
+    return f"출장 {len(trips)}건 · 출장자 {people}명 · 기간 있음 {dated} · 출장지 있음 {placed}"
+
+
+def read_application(path, model_name: str | None = None) -> dict:
+    """그림 · 스캔본 출장신청서 하나를 Claude Code 로 읽는다. 실패하면 BackendError(kind 'login' · 'limit' · 'balance' 면 남은 것도 그만)."""
+    exe = find_claude()
+    if not exe:
+        raise BackendError("claude 명령을 찾을 수 없음")
+    model_name = settings.load().minutes_model if model_name is None else model_name
+    tmp = tempfile.mkdtemp(prefix="travel_app_")
+    json_path = os.path.join(tmp, "application.json")
+    cli_args = [
+        "-p", build_application_prompt(str(path), json_path),
+        "--output-format", "json",
+        "--permission-mode", "acceptEdits",
+        "--allowedTools", "Read,Glob,Grep,Write,Edit,Bash,PowerShell",
+        "--add-dir", os.path.dirname(str(path)),
+    ]
+    if model_name:
+        cli_args += ["--model", model_name]
+    try:
+        r = subprocess.run(claude_command(exe, cli_args), **_run_kwargs(tmp, TIMEOUT_SEC))
+    except FileNotFoundError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise BackendError("claude 실행 파일을 열 수 없음")
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise BackendError("시간 초과")
+    except Exception as error:  # noqa: BLE001
+        shutil.rmtree(tmp, ignore_errors=True)
+        log("출장신청서 AI 읽기 실행 오류\n" + traceback.format_exc())
+        raise BackendError("실행 오류: " + str(error)[:60])
+    data = None
+    if not os.path.exists(json_path):
+        found = glob.glob(os.path.join(tmp, "*.json"))
+        json_path = found[0] if found else ""
+    if json_path and os.path.exists(json_path):
+        try:
+            text = _read_text(json_path)
+        except Exception:  # noqa: BLE001
+            text = ""
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = _extract_json(text)
+    if data is None:
+        outer = _extract_json(r.stdout)
+        if isinstance(outer, dict) and outer.get("result"):
+            data = _extract_json(str(outer.get("result")))
+    shutil.rmtree(tmp, ignore_errors=True)
+    if not isinstance(data, dict):
+        # stdout 에는 신청서 글(이름 · 곳)이 섞일 수 있어 남기지 않는다
+        log("출장신청서 AI 읽기 결과 없음: rc=%s · %s\nstderr=%s" % (r.returncode, _failure_reason(r), (r.stderr or "")[:600]))
+        raise BackendError(_failure_reason(r))
+    return clean_application(data)

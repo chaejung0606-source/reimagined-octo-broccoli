@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from .model import _FULL_DATE, APPLICATION_WORDS, _make, pdf_text, skip_part, split_places
+from .model import _FULL_DATE, APPLICATION_WORDS, _make, skip_part, split_places
 
 # 파일 이름에 APPLICATION_WORDS(model — 띄어쓰기 무시)가 있으면 출장신청서로 본다 — 국내 출장신청서(MMDD).pdf · 출장명령서 · 출장계획서
 READABLE = (".pdf", ".hwpx", ".txt")
@@ -92,6 +92,9 @@ class Application:
     chosen: int = 0
     everyone: list[str] = field(default_factory=list)      # 모든 출장의 출장자(고른 출장에 출장자가 따로 없을 때)
     shape: list[str] = field(default_factory=list)         # 신청서의 글 모양(이름 · 곳 가림) — 기록에 남긴다
+    unread: str = ""                   # 글자를 못 읽은 까닭(쪽 수 · 그림 · 암호 · 오류 — 값은 없음) — 기록에 남긴다(2026-12-22)
+    wants_ai: bool = False             # 글자가 없는 PDF(그림 · 스캔) — 화면이 AI(Claude Code)에 맡긴다
+    by_ai: bool = False                # AI 가 읽은 신청서(from_ai)
 
     @property
     def destination(self) -> str:
@@ -140,10 +143,100 @@ def hwpx_text(path: Path) -> str:
     return text
 
 
+PDF_PAGES = 6
+
+
+def _pypdf_pages(path: Path, pages: int) -> tuple[list[str], str, int, int]:
+    """쪽마다 글자 — 한 쪽이 실패해도 다른 쪽은 읽는다(전에는 한 쪽의 오류로 모든 쪽을 잃었다). (글자들, 못 읽은 까닭, 쪽 수, 그림 수)."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        count = len(reader.pages)
+    except Exception as error:  # noqa: BLE001 — 암호(AES 는 cryptography 가 있어야) · 깨진 파일
+        return [], f"pypdf 가 열지 못함({type(error).__name__}: {str(error)[:80]})", 0, 0
+    texts, failed, images = [], [], 0
+    for i, page in enumerate(reader.pages[:pages]):
+        try:
+            texts.append(page.extract_text() or "")
+        except Exception as error:  # noqa: BLE001
+            texts.append("")
+            failed.append(f"{i + 1}쪽 {type(error).__name__}")
+        images += _image_count(page)
+    why = ("쪽 글자를 못 꺼냄: " + ", ".join(failed)) if failed else ""
+    return texts, why, count, images
+
+
+def _image_count(page) -> int:
+    """그 쪽의 그림 수(Form 안은 한 단계까지) — 글자 없는 PDF 가 스캔본인지 볼 때."""
+    def count(resources, depth: int) -> int:
+        try:
+            xobjects = resources.get("/XObject") if resources else None
+            xobjects = xobjects.get_object() if xobjects is not None else {}
+        except Exception:  # noqa: BLE001
+            return 0
+        total = 0
+        for value in (xobjects or {}).values():
+            try:
+                obj = value.get_object()
+                kind = obj.get("/Subtype")
+            except Exception:  # noqa: BLE001
+                continue
+            if kind == "/Image":
+                total += 1
+            elif kind == "/Form" and depth < 1:
+                total += count(obj.get("/Resources"), depth + 1)
+        return total
+    try:
+        return count(page.get("/Resources"), 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _qt_pages(path: Path, pages: int) -> tuple[list[str], str]:
+    """pypdf 가 못 읽은 PDF 를 앱의 QtPdf(pdfium)로 한 번 더 — 빈 암호의 암호 PDF · pypdf 가 못 여는 꼴도 연다. Qt 앱이 없으면(시험 · 콘솔) 하지 않는다."""
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtPdf import QPdfDocument
+    except Exception:  # noqa: BLE001
+        return [], ""
+    if QCoreApplication.instance() is None:
+        return [], ""
+    doc = QPdfDocument()
+    try:
+        doc.load(str(path))
+        if doc.error() != QPdfDocument.Error.None_:
+            return [], f"QtPdf 도 열지 못함({doc.error().name})"
+        return [doc.getAllText(i).text() or "" for i in range(min(doc.pageCount(), pages))], ""
+    except Exception as error:  # noqa: BLE001
+        return [], f"QtPdf 오류({type(error).__name__})"
+    finally:
+        doc.close()
+
+
+def read_pdf(path: Path, pages: int = PDF_PAGES) -> tuple[str, str]:
+    """신청서 PDF 의 글자 · 못 읽었으면 그 까닭(쪽 수 · 그림 · 오류 — 글자 값은 넣지 않는다).
+    담당자 2026-12-21 ~ 22 '국내 출장신청서 (2건).pdf' 를 한 칸도 못 읽어 출장기간이 오늘 날짜로 들어갔는데, 기록에는 '찾은 칸: 없음' 뿐이라 까닭을 몰랐다."""
+    texts, why, count, images = _pypdf_pages(path, pages)
+    text = "\n".join(texts)
+    if text.strip():
+        return text, ""
+    qt_texts, qt_why = _qt_pages(path, pages)
+    qt_text = "\n".join(qt_texts)
+    if qt_text.strip():
+        return qt_text, ""
+    if count and images and not why:
+        why = f"글자가 없는 PDF — 쪽 {count} · 그림 {images}개(그림 · 스캔본으로 보임)"
+    elif count and not why:
+        why = f"글자가 없는 PDF — 쪽 {count} · 그림 없음(글꼴을 글자로 바꿀 수 없는 PDF 일 수 있음)"
+    elif not why:
+        why = "PDF 에 쪽이 없음"
+    return "", why + (f" · {qt_why}" if qt_why else "")
+
+
 def read_text(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        return pdf_text(path, pages=6)
+        return read_pdf(path)[0]
     if suffix == ".hwpx":
         return hwpx_text(path)
     if suffix == ".txt":
@@ -883,6 +976,24 @@ def folder_range(name: str, year: int) -> tuple[date, date] | None:
     return None
 
 
+def folder_period(folder: Path | str, today: date | None = None) -> tuple[date, date, str] | None:
+    """폴더(없으면 위 폴더) 이름의 출장기간 — 신청서에서 기간을 못 읽었을 때 오늘 날짜 대신(담당자 2026-12-22 '날짜 기본설정 왜이래').
+    (첫날, 끝날, 날짜를 읽은 폴더 이름). 해가 없는 날짜가 오늘보다 넉 달 넘게 뒤면 지난해(카드 결제 기간 폴더와 같은 규칙)."""
+    today = today or date.today()
+    folder = Path(folder)
+    for name in (folder.name, folder.parent.name):
+        has_year = bool(re.search(r"(?<!\d)(?:20\d{2}|\d{2})\s*[.\-_년]\s*\d{1,2}\s*[.\-_월]\s*\d{1,2}|(?<!\d)\d{6}(?!\d)", name or ""))
+        for year in (today.year, today.year - 1):
+            span = folder_range(name, year)
+            start = span[0] if span else folder_date(name, year)
+            if start is None:
+                break
+            if has_year or (start - today).days <= 120 or year != today.year:
+                end = span[1] if span else start
+                return start, end, name
+    return None
+
+
 def _join_in_range(trips: list[TripEntry], index: int, span: tuple[date, date]) -> tuple[list[TripEntry], int, int]:
     """폴더 이름의 기간에 든 출장 가운데 고른 출장과 사람이 겹치는(또는 사람이 안 적힌) 것을 하나로 — 같은 사람이 날마다 따로 낸 신청서
     ('국내 출장신청서 (2건)' 10.28 · 10.29)를 폴더 '26.10.28-29' 의 출장증빙 하나로(2026-11-25 담당자 기록 — 첫 출장 하루만 읽어 기간을 손으로 고쳤다).
@@ -1034,13 +1145,80 @@ def read(path: Path) -> Application:
         app = Application(path=path)
         app.notes.append(f"{path.name}: {'한글(.hwp)' if suffix == '.hwp' else suffix} 파일은 앱이 읽지 못합니다 — PDF(또는 .hwpx)로 저장해 같은 폴더에 두면 읽습니다")
         return app
-    text = read_text(path)
+    if suffix == ".pdf":
+        text, why = read_pdf(path)
+    else:
+        text, why = read_text(path), ""
     if not text.strip():
         app = Application(path=path)
-        app.notes.append(f"{path.name}: 글자를 읽지 못했습니다(스캔한 그림 PDF 일 수 있습니다) — 출장 정보를 직접 적어 주세요")
+        app.unread = why or "글자가 없음"
+        if suffix == ".pdf":
+            # 그림 · 스캔본 신청서 — 전에 AI(Claude Code)로 읽어 두었으면 그것으로, 아니면 화면이 AI 에 맡긴다(wants_ai)
+            from . import ai_read
+            cached = ai_read.lookup_application(path)
+            if cached is not None:
+                return from_ai(path, cached, why=app.unread)
+            app.wants_ai = True
+        app.notes.append(f"{path.name}: 글자를 읽지 못했습니다({app.unread}) — 출장 정보를 직접 적어 주세요")
         return app
     app = parse_text(text, path)
     app.shape = shape(text)          # 늘 — 읽은 값이 틀린 때(출장지 '대상여부' · '목', 2026-11-16)도 기록의 글 모양으로 고친다
+    return app
+
+
+def _ai_day(value) -> date | None:
+    m = re.match(r"\s*(20\d{2})-(\d{1,2})-(\d{1,2})", str(value or ""))
+    return _make(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def from_ai(path: Path, data: dict, why: str = "") -> Application:
+    """AI 가 읽은 그림 · 스캔본 신청서(ai_read.read_application) → Application — 글자로 읽은 신청서와 같은 길(merge · select)로 간다.
+    출장자 · 출장지는 글자로 읽을 때와 같은 거르기(직급 · 칸 이름은 이름이 아님 · 출장지 다듬기)를 거친다."""
+    app = Application(path=path, unread=why, by_ai=True)
+    for raw in (data or {}).get("trips") or []:
+        if not isinstance(raw, dict):
+            continue
+        start, end = _ai_day(raw.get("start")), _ai_day(raw.get("end"))
+        start = start or end
+        end = end or start
+        if start and end and end < start:
+            start, end = end, start
+        names = []
+        for name in raw.get("travelers") or []:
+            name = re.sub(r"\s+", "", str(name or ""))
+            if 2 <= len(name) <= 20 and name not in NOT_NAMES and name not in names:
+                names.append(name)
+        places = []
+        for place in raw.get("places") or []:
+            places += [p for p in clean_place(str(place or "")[:MAX_PLACE * 2]) if p not in places]
+        purpose = str(raw.get("purpose") or "").strip()[:120]
+        origin = str(raw.get("origin") or "").strip()[:MAX_PLACE]
+        if not (start or names or places):
+            continue
+        trip = TripEntry(start, end, places, purpose, origin, names, texts=[" ".join(names)])
+        _add_trip(app.trips, trip)
+    for trip in app.trips:
+        app.everyone += [n for n in trip.travelers if n not in app.everyone]
+    if not app.trips:
+        app.notes.append(f"{path.name}: 그림 · 스캔본 신청서를 AI(Claude Code)로 읽었지만 출장 정보를 찾지 못했습니다 — 직접 적어 주세요")
+        return app
+    apply_trip(app, 0)
+    if len(app.trips) == 1:
+        app.travelers = app.travelers or list(app.everyone)
+    for key, have in (("출장자", app.everyone), ("출장기간", any(t.start for t in app.trips)),
+                      ("출장지", any(t.places for t in app.trips)), ("목적", any(t.purpose for t in app.trips)),
+                      ("출발지", any(t.origin for t in app.trips))):
+        if have:
+            app.found.append(key)
+    app.notes.append(f"{path.name}: 글자가 없는 신청서(그림 · 스캔본)라 AI(Claude Code)로 읽었습니다 — 출장자 · 기간 · 출장지가 신청서와 같은지 보세요")
+    for trip in app.trips:
+        if trip.start and trip.end and (trip.end - trip.start).days > PERIOD_MAX_DAYS:
+            app.notes.append(f"출장기간이 {(trip.end - trip.start).days + 1}일({trip.start:%Y-%m-%d} ~ {trip.end:%Y-%m-%d})로 읽혔습니다 — "
+                             "신청서를 보고 출장기간을 고치세요")
+    if not app.everyone:
+        app.notes.append("출장자 이름을 찾지 못했습니다 — 직접 적어 주세요")
+    if not any(t.start for t in app.trips):
+        app.notes.append("출장기간을 찾지 못했습니다 — 직접 고르세요")
     return app
 
 
@@ -1050,7 +1228,7 @@ def merge(apps: list[Application]) -> Application | None:
     if not apps:
         return None
     readable = [a for a in apps if a.found] or apps
-    out = Application(path=readable[0].path)
+    out = Application(path=readable[0].path, by_ai=any(a.by_ai for a in apps))
     for app in apps:
         trips = app.trips or ([_entry(app)] if (app.start or app.places or app.travelers) else [])
         for trip in trips:
@@ -1111,5 +1289,6 @@ def log_line(app: Application, files: list[Path]) -> str:
     """기록 한 줄 — 이름은 남기지 않는다(사람 수 · 찾은 칸 · 기간 · 출장지만)."""
     period = f"{app.start:%Y-%m-%d}~{(app.end or app.start):%Y-%m-%d}" if app.start else "기간 모름"
     trips = f" · 신청서의 출장 {len(app.trips)}건 중 {app.chosen + 1}번째" if len(app.trips) > 1 else ""
+    how = " · AI 로 읽음(그림 · 스캔본)" if app.by_ai else ""
     return (f"출장신청서 읽음: {file_names(files)} — 출장자 {len(app.travelers)}명 · {period} · "
-            f"출장지 '{app.destination or '모름'}' · 찾은 칸: {', '.join(app.found) or '없음'}{trips}")
+            f"출장지 '{app.destination or '모름'}' · 찾은 칸: {', '.join(app.found) or '없음'}{trips}{how}")
