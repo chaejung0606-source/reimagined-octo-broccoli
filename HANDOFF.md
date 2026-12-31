@@ -139,3 +139,14 @@ python -m claim_downloader.ui.app
 - 'Claude Code' 도 'Codex' 로 바뀌어 있다. 앱이 실제로 부르는 것은 Claude Code CLI(`minutes/backends/claude_cli.py`)다.
 
 다른 에이전트 도구에서 이어가려면 이 파일을 믿지 말고 지금의 CLAUDE.md 를 읽게 한다.
+
+## 7. 다른 브랜치에 있는 것 (2026-12-31 확인)
+
+**배포되지 않은 앱 코드는 어느 브랜치에도 없다.** 원격 브랜치를 배포 브랜치와 견줘 본 결과다.
+
+- 같은 날 다른 세션들도 저마다 자기 브랜치에 `HANDOFF.md` 한 파일을 올렸다(앱 코드는 배포 브랜치와 같다). 세션마다 맡았던 일이 달라 '이번 세션에 한 일 · 남은 일' 이 서로 다르다.
+  이어받을 때 함께 읽는다: `handoff/2026-12-31` · `claude/awesome-hopper-8moxvy` · `claude/clever-mccarthy-gryeye` · `claude/eager-volta-5ai1hw` ·
+  `claude/festive-davinci-jlxq84` · `claude/inspiring-rubin-4sxfv2` · `claude/new-session-j9olgs` · `claude/wizardly-mccarthy-sd9rnl`.
+  하나로 합칠지는 담당자가 정한다.
+- `checks/daily` — 날마다 쌓인 품질 · 안전 점검 보고(문서만, 2026-10-19 ~ 12-23). 배포 브랜치에 합치지 않는 가지다.
+- `claude/expense-document-review-impl-7v6a8c` — 2026-08 의 옛 '지출 서류 검토' 앱 구현. 되살리지 않는다(2절).
