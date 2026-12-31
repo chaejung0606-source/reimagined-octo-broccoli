@@ -12,7 +12,7 @@
       회의록규칙.txt    회의록 작성 규칙 (minutes/rules.py). 기본값 파일과 쌍으로.
       _과제목록.json    로그인 뒤 과제현황에서 읽은 과제(설정의 과제 고르기)
       _화면구조.txt     진단 모드 결과 — 열린 ERP 화면의 입력 요소 (새 화면 실측용) · _화면구조_모음.txt 저장할 때마다 쌓은 것
-      일반청구규칙.txt  일반청구 추출 규칙 (claims/rules.py) · _청구입력기록.json 채운 폴더 기록
+      _청구입력기록.json  ERP 에 넣은 명단 · 카드 폴더 기록 (claims/record.py)
       장학금규칙.txt    장학금 청구 대표적요·행 적요 규칙 (claims/scholarship.py)
       혁신인재지원금규칙.txt  혁신인재지원금 청구 규칙 (같은 모양, 대표적요 03_)
       _주차로그인.json  주차등록 사이트 자동 로그인(아이디 · 윈도우 DPAPI 로 감싼 비밀번호) — parking.py. ERP 로그인은 어디에도 두지 않는다
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -48,9 +49,9 @@ class Settings:
     # 처음엔 구글 드라이브를 권했으나 무료 15GB 가 다 차 그 기능을 없애고 네이버 MYBOX 를 쓴다(담당자 2026-10-22). 23절
     purchase_root: str = ""
     excel_path: str = ""           # 누락 검토용 ERP 청구내역 엑셀. 비우면 건너뜀
-    # 기본은 비목 번호를 앞에 붙인다 '0N_(YYMMDD) …'. 담당자가 이 형식으로 받기를 원했다.
-    # True 면 '(YYMMDD) …' — 2026년도 기존 보관본 형식.
-    name_date_first: bool = False
+    # 파일 이름 꼴 — naming.NAME_FORMATS. 기본 '(YYMMDD) 0N_적요…'(담당자 2026-10-26). 'code_date' 는 '0N_(YYMMDD) 적요…'(10-12 ~ 10-26 기본),
+    # 'date' 는 '(YYMMDD) 적요…'(2026년도 옛 보관본). 옛 config.json 의 name_date_first 는 읽지 않는다 — 담당자가 새 꼴을 바랐다.
+    name_format: str = "date_code"
     wait_sec: float = 2.0          # 건당 여유(초)
     freeze_reload: bool = True     # 상세화면 멈춤 시 새로고침 후 이어받기
     # 받기 화면에서 브라우저를 연 뒤 결의서내역 목록이 보이면 [목록 읽기] 를 저절로 — 읽기만 한다(2026-10-15 추가 기능)
@@ -76,16 +77,29 @@ class Settings:
     # 회의록 생성 (minutes/). 이메일은 Claude 로그인 화면에 미리 채워 넣는 용도 — 비밀번호는 없다.
     claude_email: str = ""
     minutes_backend: str = "claude-cli"   # 회의록 생성에 쓸 AI 플랫폼 — minutes/backends 의 key (설정 → AI 플랫폼)
-    claim_backend: str = "claude-cli"     # 일반청구 [내용 읽기] 에 쓸 AI 플랫폼 — claims/extract 의 key (ai.py)
     minutes_model: str = ""               # 비우면 백엔드의 기본 모델
-    # 일반청구 팝업(입금처·세금계산서)에서 결과가 하나로 확실하면 앱이 골라 [확인]까지 누른다. 애매하면 사람(담당자 결정 2026-10-13).
+    # 일반청구 팝업(소득자 · 국적)에서 결과가 하나로 확실하면 앱이 골라 [확인]까지 누른다. 애매하면 사람(담당자 결정 2026-10-13).
     claim_auto_pick: bool = True
-    # 세금계산서 조회 팝업의 '계산서수신메일' — 목록에 산학협력단 전체 계산서가 다 떠서 내 메일로 걸러야 내 건만 보인다
-    # (담당자 설명 2026-10-13). 사용자별 값이라 코드에 두지 않는다. 비우면 메일 없이 사업자번호로만 조회한다.
-    taxbill_email: str = ""
     # 카드청구 회의비의 참석자를 참여인력 · 내부참석자로 가를 ERP '참여연구원 현황표'(엑셀 · PDF). 실명 · 직번이 든 사용자 파일이라
     # 위치만 둔다. 비우면 카드 폴더 · 그 위 폴더에서 이름에 '참여연구원' 이 든 파일을 찾는다(claims/participants.find_file)
     participants_file: str = ""
+    # 출장증빙자료 만들기(travel/, 28절) — 출발지는 늘 이 장소로 미리 채운다(담당자 2026-10-27 "출발지는 기본적으로 강원대학교 춘천캠퍼스").
+    # 출장마다 화면에서 고칠 수 있고, 기본값을 바꾸려면 config.json 의 이 값을 고친다
+    travel_origin: str = "강원대학교 춘천캠퍼스"
+    # 출장자 이름마다 차량 연료 — 한 줄에 '이름=연료'(담당자 2026-11-10 "설정에서 연료 종류 설정할 수 있도록" · "이름으로 사람을 구별").
+    # 출장증빙의 자차 쪽에 적고, 출장증빙 화면에서 고르면 여기에도 남는다(travel.model.parse_fuels)
+    travel_fuels: str = ""
+    # 연료 보기 — ERP 출장명령부(국내)교통비 창의 '연비/전비/수소' 보기를 화면 구조 기록에서 찾아 '|' 로 이어 남긴 것(travel/fuels.py)
+    travel_fuel_options: str = ""
+    # 네이버 지도에서 찾은 곳(이름 · 좌표 · id) — 한 번 찾은 곳(늘 같은 출발지 등)은 다시 검색하지 않는다. 사람이 브라우저에서 띄운 길찾기 화면의
+    # 주소에서도 배운다(travel/navermap.py). JSON {'찾은 이름(띄어쓰기 · 문장부호 뺌)': {name, x, y, id, address}}
+    travel_places: str = ""
+    # 출장증빙의 [폴더 추가] 가 처음 여는 출장비 폴더(담당자 2026-11-10). 비우면 바탕화면의 '…지출진행' 폴더 안 '…출장비…' 폴더(travel.model.trip_root)
+    travel_root: str = ""
+    # 출장증빙 화면에서 마지막으로 쓴 길 — 'manual' 이면 [직접 만들기 (서식만)] 으로 연다(담당자 2026-12-18, ui/travel_manual.py)
+    travel_mode: str = ""
+    # 일반청구 '카드' 의 [지출 폴더 추가] · [상위 폴더 추가] 가 처음 여는 카드 폴더(담당자 2026-11-11). 비우면 바탕화면의 '…지출진행' 안 '…카드…' 폴더(work_folders.find)
+    card_root: str = ""
     # 주차등록 사이트(parking.py) — 담당자 요청 2026-10-21. 로그인 정보는 여기가 아니라 _주차로그인.json(비밀번호는 윈도우 DPAPI 로 감쌈)에
     parking_url: str = "https://traffic.kangwon.ac.kr/login"
     parking_auto_login: bool = True        # 로그인 정보가 있으면 사이트를 열 때 한 번 자동 로그인(담당자 허락 2026-10-21)
@@ -122,6 +136,20 @@ def log_path() -> Path:
     return data_dir() / "_실행로그.txt"
 
 
+# 기록 쓰기는 한 번에 하나씩 — 화면 스레드와 작업 스레드가 같은 때 덧붙이면 윈도우에서 같은 자리에 겹쳐 써 줄이 깨졌다
+# ('16:34:48 출장 AI 읽기 …' 뒤에 '�음 1)' 처럼 앞 줄의 꼬리만 남음, 2026-11-25 담당자 기록)
+_LOG_LOCK = threading.Lock()
+
+
+def append_log(text: str, path: Path | None = None) -> None:
+    """_실행로그.txt 에 덧붙인다(줄바꿈은 부르는 쪽이). 못 쓰면 조용히 넘긴다 — 기록 때문에 일이 멈추면 안 된다."""
+    try:
+        with _LOG_LOCK, open(path or log_path(), "a", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        pass
+
+
 def parking_ledger_path() -> Path:
     """공무확인증 관리대장(parking_ledger.py) — 사용자 이름 · 차량번호가 있어 저장소 · 배포에서 뺀다."""
     return data_dir() / "_공무확인증관리대장.json"
@@ -135,6 +163,11 @@ def parking_readings_path() -> Path:
 def parking_sheet_path() -> Path:
     """공무확인증 관리대장의 구글 시트 연동(parking_sheet.py) — 웹 앱 주소 · 토큰. 그 둘이면 시트를 읽고 쓸 수 있어 저장소 · 배포에서 뺀다."""
     return data_dir() / "_구글시트연동.json"
+
+
+def external_people_path() -> Path:
+    """회의록 외부참석자 명단(minutes/externals.py) — 구글 시트 '외부참석자' 탭에서 읽은 이름 · 소속의 사본과 마지막으로 넣은 사람. 저장소 · 배포에서 뺀다."""
+    return data_dir() / "_외부참석자.json"
 
 
 def progress_path() -> Path:
@@ -162,17 +195,8 @@ def structure_book_path() -> Path:
     return data_dir() / "_화면구조_모음.txt"
 
 
-def claims_rules_path() -> Path:
-    """일반청구 추출 규칙 (claims/rules.py). 회의록 규칙과 같은 방식의 쌍."""
-    return data_dir() / "일반청구규칙.txt"
-
-
-def claims_rules_base_path() -> Path:
-    return data_dir() / "일반청구규칙.기본값.txt"
-
-
 def scholarship_rules_path() -> Path:
-    """장학금 청구 적요 규칙 (claims/scholarship.py). 일반청구 규칙과 같은 방식의 쌍."""
+    """장학금 청구 적요 규칙 (claims/scholarship.py). 회의록 규칙과 같은 방식의 쌍(담당자 파일 · 기본값 파일)."""
     return data_dir() / "장학금규칙.txt"
 
 
@@ -187,15 +211,6 @@ def innovation_rules_path() -> Path:
 
 def innovation_rules_base_path() -> Path:
     return data_dir() / "혁신인재지원금규칙.기본값.txt"
-
-
-def personal_rules_path() -> Path:
-    """개인 지급(일반청구 탭 · 증빙 기타) 적요 규칙 — 장학금과 같은 모양, 대표적요의 바탕이 지급 공문 제목."""
-    return data_dir() / "개인지급규칙.txt"
-
-
-def personal_rules_base_path() -> Path:
-    return data_dir() / "개인지급규칙.기본값.txt"
 
 
 def claim_record_path() -> Path:

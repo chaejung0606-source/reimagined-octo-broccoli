@@ -43,15 +43,18 @@ def test_claim_marks_follow_the_download_rules(isolated_home):
     assert progress.claim_mark(make_row(docNo="202408470003-20261008-2"), done, []) == ("△", "")
     mark, why = progress.claim_mark(make_row(state="신청"), done, [])
     assert mark == "" and "승인" in why
+    # 받지 않는 결의서는 빈칸이 아니라 '받지 않음' — 목록에서 빼지 않고 그렇게 남긴다(담당자 2026-12-22)
     mark, why = progress.claim_mark(make_row(gubun="반납요구"), done, [])
-    assert mark == "" and "반납" in why
+    assert mark == progress.MARK_SKIP == "받지 않음" and "반납" in why
+    mark, why = progress.claim_mark(make_row(gubun="반납요구", state="신청"), done, [])
+    assert mark == "받지 않음" and "반납" in why
     mark, why = progress.claim_mark(make_row(docNo=""), done, [])
-    assert mark == "" and "문서번호" in why
+    assert mark == "받지 않음" and "문서번호" in why
     mark, why = progress.claim_mark(make_row(expDt=""), done, [])
-    assert mark == "" and "지출예정일" in why
+    assert mark == "받지 않음" and "지출예정일" in why
     unwanted = [{"project": "202408470003", "seq": "7", "docNo": "", "gubun": "잔액조정", "cont": "", "reason": "청구서출력 없음", "at": ""}]
     mark, why = progress.claim_mark(make_row(gubun="잔액조정", docNo="202408470003-20261008-9"), done, unwanted)
-    assert mark == "" and "잔액조정" in why and "청구서출력" in why
+    assert mark == "받지 않음" and "잔액조정" in why and "청구서출력" in why
 
 
 def test_list_read_keeps_a_failure_until_the_claim_is_received(isolated_home, tmp_path):
@@ -79,11 +82,30 @@ def test_list_read_keeps_a_failure_until_the_claim_is_received(isolated_home, tm
     progress.record_claim_item(dict(rows[1], project="202408470003"), "done", "09_(261010) 둘째_(1,000).pdf")
     items = {e.key: e for _l, e in progress.entries(str(tmp_path))}
     assert items["202408470003-20261008-2"].claim == "O" and items["202408470003-20261008-2"].files == "09_(261010) 둘째_(1,000).pdf"
-    # 목록에서 사라진 줄은 빠지고, 받지 않는 결의서(unwanted)는 회색
+    # 목록에서 사라진 줄은 빠지고, 받지 않는 결의서(unwanted)는 '받지 않음'(시트에서 회색)
     progress.record_claims("202408470003", rows[:1], {"202408470003-20261008-1"}, [], root)
     assert [e.key for _l, e in progress.entries(str(tmp_path))] == ["202408470003-20261008-1"]
     progress.record_claim_item(dict(rows[0], project="202408470003"), "unwanted", "청구서출력이 없는 결의서")
-    assert progress.entries(str(tmp_path))[0][1].claim == ""
+    assert progress.entries(str(tmp_path))[0][1].claim == "받지 않음"
+
+
+def test_returns_and_levies_stay_in_the_status_table_marked_not_received(isolated_home):
+    """담당자 2026-12-22 "반납요구서, 간접비 징수 등 … 목록에서 삭제하지 말고 그냥 다운받지 않았다고 표시해두면은 전체예산도 일치" —
+    다운로드 현황 표에 그대로 남고 청구서 칸에 '받지 않음', 건수 줄에도 센다. 승인 전 결의서는 빈칸(승인되면 받을 것)."""
+    rows = [make_row(no="1", seq="101", docNo="202408470003-20261008-1"),
+            make_row(no="2", seq="102", docNo="202408470003-20261008-2", gubun="반납요구", cont="03_집행 잔액 반납", amt="120000"),
+            make_row(no="3", seq="103", docNo="202408470003-20261008-3", gubun="징수결의", expDt="", cont="간접비 징수", amt="500000"),
+            make_row(no="4", seq="104", docNo="", state="신청")]
+    progress.record_claims("202408470003", rows, {"202408470003-20261008-1"}, [])
+    head, table, legend = progress.table()
+    marks = {r[2]: r[head.index("청구서")] for r in table}
+    assert len(table) == 4 and marks == {"1": "O", "2": "받지 않음", "3": "받지 않음", "4": ""}
+    amounts = {r[2]: r[head.index("금액")] for r in table}
+    assert amounts["2"] == 120000 and amounts["3"] == 500000          # 금액도 그대로 — 표의 합이 전체 집행액과 맞게
+    why = {r[2]: r[head.index("못 받은 것 · 까닭")] for r in table}
+    assert "반납" in why["2"] and "지출예정일" in why["3"] and "승인" in why["4"]
+    assert "받지 않음 2" in legend and "받지 않음 = 받지 않는 결의서" in legend
+    assert progress.WIDTHS[head.index("청구서")] >= 90
 
 
 def test_blocked_project_rows_are_gray_with_the_reason(isolated_home):

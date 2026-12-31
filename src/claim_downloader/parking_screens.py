@@ -9,6 +9,9 @@
   (그 차의 줄이 누를 수 있는 것 하나면 그 줄) → '보유 할인권' 의 '공무확인증'(하나) → '할인 선택' 의 '공무확인증'(고르기 칸의 보기 하나 또는
   누를 것 하나) → 골라졌는지 → [종료](하나). 어느 단계든 0개 · 여럿 · 사이트의 실패 알림이면 **[종료] 전에** 멈추고, 그 화면 모양을 남기게 한다
   (session.py 가 _화면구조_모음.txt 에 — 차량번호는 가림). 그 파일로 실측을 대신해 고친다.
+  **실제 할인 적용 화면에는 차량번호 글 칸이 없고 숫자 키패드(menu · 1~9 · C · 0 · ←)가 있었다**(담당자 기록 2026-12-09 — 그때까지 '글 칸이 없음' 으로
+  멈췄다). 그래서 글 칸이 없으면 0~9 가 한 벌씩 든 묶음을 찾아 차량번호 뒤 4자리(화면에 'N자리' 안내가 있으면 그만큼)를 차례로 누르고, 그 번호로
+  끝나는 번호판(12가3456 꼴)이 보이기를 기다린다. 그다음 차례는 글 칸 화면과 같다(그 화면들은 아직 실측 전).
 - 할인 내역: 화면을 열고 보이는 표(줄이 가장 많은 것)의 머리글 · 줄을 읽기만 한다. 쪽 넘기기 · 기간 바꾸기 · [조회] 는 누르지 않는다 —
   사이트가 처음 보여 주는 쪽만.
 차량번호는 앱 화면에만 보이고 기록 · 파일에는 남기지 않는다(mask_cars). Playwright 를 들여오지 않는다 — 창(page)은 session.py 가 넘겨준다.
@@ -154,7 +157,7 @@ NOT_LOGGED_IN = "주차 사이트에 로그인돼 있지 않습니다 — 설정
 
 
 def car_number(text: str) -> str:
-    """차량번호는 띄어쓰기만 뗀다 — 사이트가 받는 꼴(전체 · 뒤 4자리)은 실측 전이라 바꾸지 않는다."""
+    """차량번호는 띄어쓰기만 뗀다. 글 칸이면 그대로 넣고, 숫자 키패드 화면이면 뒤 4자리(화면 안내의 N자리)만 누른다(apply_discount)."""
     return re.sub(r"\s+", "", str(text or ""))
 
 
@@ -202,10 +205,14 @@ SCAN_APPLY_JS = """(arg) => {
       const options = Array.from(s.options).map((o, j) => ({index: j, text: clean(o.text)})).filter(o => squash(o.text).includes(word));
       const chosen = s.selectedIndex >= 0 ? clean(s.options[s.selectedIndex].text) : '';
       return {options, chosen, section: sectionOf(s)}; });
-  const body = squash(document.body.innerText);
-  const cars = car ? minimal(all.filter(e => { const t = squash(e.textContent); return t.includes(car) && t.length <= 80
-    && vis(e) && !inMenu(e) && clickable(e) && !(carInput && (e.contains(carInput) || e === carInput)); }))
-    .map((e, i) => { e.setAttribute('data-coss-apply', 'car-' + i); return 1; }).length : 0;
+  // 차량번호가 숫자뿐이면(뒤 4자리 · 키패드) 번호판 꼴(12가3456)이 그 숫자로 끝나는 글만 그 차로 본다 — 키패드의 '1 2 3 4 5 6 …' ·
+  // 번호 칸에 보이는 숫자 · 금액 글자를 그 차로 보지 않게. 한글이 든 전체 번호면 그 번호가 든 글.
+  const digitsOnly = /^\\d+$/.test(car);
+  const plates = t => t.match(/\\d{2,3}[가-힣]\\d{4}/g) || [];
+  const carIn = t => digitsOnly ? plates(t).some(p => p.replace(/[가-힣]/, '').endsWith(car)) : t.includes(car);
+  const shown = car ? all.filter(e => { const t = squash(e.textContent); return t.length <= 80 && carIn(t) && vis(e) && !inMenu(e); }) : [];
+  const cars = minimal(shown.filter(e => clickable(e) && !(carInput && (e.contains(carInput) || e === carInput))))
+    .map((e, i) => { e.setAttribute('data-coss-apply', 'car-' + i); return 1; }).length;
   const named = re => Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]'))
     .filter(b => vis(b) && !inMenu(b) && !b.disabled && re.test(squash(b.innerText || b.value)));
   const finishes = named(/^종료(하기)?$/);
@@ -215,9 +222,40 @@ SCAN_APPLY_JS = """(arg) => {
   const pickText = leafHeads.filter(([h, t]) => !/보유/.test(t)).map(([h]) => {
     let p = h.parentElement; for (let i = 0; i < 3 && p && squash(p.textContent).length < 12; i++) p = p.parentElement;
     return squash(p ? p.textContent : ''); }).join(' ');
-  return {carShown: !!car && body.includes(car), cars, tickets, selects, finishes: finishes.length, searches: searches.length,
+  return {carShown: shown.length > 0 || (!!car && !digitsOnly && squash(document.body.innerText).includes(car)), cars, tickets, selects, finishes: finishes.length, searches: searches.length,
     heads: leafHeads.map(([h, t]) => t).slice(0, 6), pickHasWord: pickText.includes(word)};
 }""" % (_VIS, _CLEAN, _MAIN)
+
+# 키패드 화면 — 실제 할인 적용 화면에는 차량번호 글 칸이 없고 단추가 menu · 1~9 · C · 0 · ← 뿐이었다(담당자 기록 2026-12-09). 0~9 가 한 벌씩 든
+# 가장 작은 묶음을 찾아 그 숫자 단추에 표시(key-N)만 붙인다 — 누르기는 Playwright(_click). C · ← 에는 표시하지 않는다(누르지 않는다).
+# 쪽 번호 같은 다른 숫자 단추가 있어도 한 벌만 든 묶음이 있으면 그것. 화면의 'N자리' 안내 · 번호 칸에 보이는 자리 수(숫자는 돌려주지 않는다)도.
+KEYPAD_JS = """() => {
+  %s %s
+  const squash = s => String(s || '').replace(/\\s+/g, '');
+  document.querySelectorAll('[data-coss-apply^="key-"]').forEach(e => e.removeAttribute('data-coss-apply'));
+  const pointer = e => { try { return getComputedStyle(e).cursor === 'pointer'; } catch (x) { return false; } };
+  const clickable = e => e.matches('button, a, [onclick], [tabindex], [role=button], .btn, input[type=button], input[type=submit]') || pointer(e);
+  const label = e => squash(e.tagName === 'INPUT' ? e.value : (e.innerText || e.textContent));
+  let keys = Array.from(document.querySelectorAll('body *')).filter(e => vis(e) && !inMenu(e) && /^\\d$/.test(label(e)) && clickable(e));
+  keys = keys.filter(e => !keys.some(o => o !== e && e.contains(o)));
+  let pad = null, why = keys.length ? '0~9 숫자 단추가 한 벌씩 모인 곳이 없음' : '숫자 단추가 없음';
+  for (const seed of keys) {
+    for (let p = seed.parentElement, i = 0; p && i < 8; p = p.parentElement, i++) {
+      const inside = keys.filter(k => p.contains(k)).map(label);
+      if (new Set(inside).size < 10) continue;
+      if (inside.length === 10) { if (!pad || pad.contains(p)) pad = p; }
+      else if (!pad) why = '같은 숫자 단추가 여럿';
+      break;
+    }
+  }
+  if (!pad) return {ok: false, why, keys: keys.length};
+  keys.filter(k => pad.contains(k)).forEach(k => k.setAttribute('data-coss-apply', 'key-' + label(k)));
+  const hint = squash(document.body.innerText).match(/(\\d{1,2})자리/);
+  const typed = Array.from(document.querySelectorAll('body *')).filter(e => vis(e) && !inMenu(e) && !pad.contains(e) && !e.contains(pad)
+      && (e.tagName === 'INPUT' || !e.children.length)).map(label).filter(t => /^[\\d*•●○_]{1,12}$/.test(t)).join('').replace(/\\D/g, '');
+  return {ok: true, need: hint ? Number(hint[1]) : 0, typed: typed.length};
+}""" % (_VIS, _MAIN)
+KEY_DIGITS = 4                         # 안내가 없으면 차량번호 뒤 4자리(번호판 끝 네 숫자)
 
 # 사이트가 띄운 글(알림 상자 · 토스트 · 창 안 글) — [종료] 뒤 됐는지 볼 때
 FEEDBACK_JS = """() => {
@@ -314,15 +352,18 @@ def apply_discount(page, car: str, log: Callable[[str], None], wait: Callable[[f
     log("주차 할인 적용 화면: 글 칸 " + (" · ".join(shape.get("inputs") or []) or "없음")
         + " / 고르기 " + (" · ".join(shape.get("selects") or []) or "없음")
         + " / 단추 " + (" · ".join(shape.get("buttons") or []) or "없음"))
-    if not shape.get("ok"):
+    pad: dict = {}
+    if not shape.get("ok") and not shape.get("inputs"):
+        # 글 칸이 없으면 키패드 화면인지 본다(실제 할인 적용 화면 — 담당자 기록 2026-12-09: 단추 menu · 1~9 · C · 0 · ←)
+        pad = _evaluate(frame, KEYPAD_JS) or {}
+        if pad.get("ok"):
+            log("주차 할인 적용 화면은 숫자 키패드입니다" + (f" — 안내 '{pad['need']}자리'" if pad.get("need") else ""))
+        else:
+            shape = dict(shape, why=(shape.get("why") or "글 칸이 없음") + " · 키패드도 아님(" + (pad.get("why") or "읽지 못함") + ")")
+    if not shape.get("ok") and not pad.get("ok"):
         report.note, report.capture = (shape.get("why") or "화면을 읽지 못함"), True
         return report
-    frame.fill(CAR_SELECTOR, number)
-    if _evaluate(frame, CAR_VALUE_JS) != number:
-        report.note, report.capture = "차량번호를 넣었지만 칸에 남지 않았습니다", True
-        return report
-    report.filled = True
-    report.steps.append(f"'{shape.get('label') or '차량번호'}' 칸에 차량번호를 넣음")
+    keypad = bool(pad.get("ok"))
 
     def on_dialog(dialog) -> None:              # 사이트 알림 · 확인 — 담당자가 앱의 [할인 적용] 을 눌렀으니 [확인]
         try:
@@ -346,10 +387,40 @@ def apply_discount(page, car: str, log: Callable[[str], None], wait: Callable[[f
             + f" · [종료] {seen.get('finishes', 0)} · 그 차 보임 {'예' if seen.get('carShown') else '아니요'}")
         return report
 
+    if keypad:
+        # 키패드에는 숫자만 있다 — 차량번호 뒤 N자리(화면 안내가 없으면 번호판 끝 네 숫자)를 차례로 누른다. C · ← 는 누르지 않는다
+        need = pad.get("need") if 4 <= (pad.get("need") or 0) <= 7 else KEY_DIGITS
+        digits = re.sub(r"\D", "", number)
+        if len(digits) < need:
+            report.note = f"이 화면은 숫자 키패드입니다 — 차량번호(전체 번호나 뒤 {need}자리)를 넣어 주세요"
+            return report
+        tail = digits[-need:]
+    else:
+        frame.fill(CAR_SELECTOR, number)
+        if _evaluate(frame, CAR_VALUE_JS) != number:
+            report.note, report.capture = "차량번호를 넣었지만 칸에 남지 않았습니다", True
+            return report
+        report.filled = True
+        report.steps.append(f"'{shape.get('label') or '차량번호'}' 칸에 차량번호를 넣음")
+
     page.on("dialog", on_dialog)
     try:
-        frame.press(CAR_SELECTOR, "Enter")
-        report.steps.append("Enter")
+        if keypad:
+            for done, key in enumerate(tail):
+                if done and not (_evaluate(frame, KEYPAD_JS) or {}).get("ok"):   # 누를 때마다 다시 표시 — 사이트가 단추를 다시 그렸을 수 있다
+                    return stop(f"키패드를 다시 찾지 못했습니다({done}자리 누른 뒤)")
+                why = _click(frame, f"key-{key}")
+                if why:
+                    return stop(f"키패드의 숫자를 누르지 못했습니다({done + 1}째 자리): " + why)
+                wait(step / 2)
+            report.filled = True
+            report.steps.append(f"키패드로 차량번호 뒤 {need}자리를 누름")
+            after = _evaluate(frame, KEYPAD_JS) or {}
+            if after.get("ok") and after.get("typed"):
+                report.steps.append(f"번호 칸에 {after['typed']}자리가 보임")
+        else:
+            frame.press(CAR_SELECTOR, "Enter")
+            report.steps.append("Enter")
         # ① 그 차가 화면에 보일 때까지 — Enter 로 안 넘어가면 [조회] · [검색] 이 하나일 때 한 번
         searched = car_clicked = False
         seen: dict = {}
@@ -367,6 +438,8 @@ def apply_discount(page, car: str, log: Callable[[str], None], wait: Callable[[f
                 searched = True
                 report.steps.append("[조회] 누름")
         else:
+            if keypad:
+                return stop(f"그 차량을 찾지 못했습니다 — 키패드로 뒤 {need}자리를 눌렀지만 그 번호의 차가 보이지 않습니다(입차 기록이 없거나 번호가 다름)")
             return stop("그 차량을 찾지 못했습니다 — 입차 기록이 없거나 번호가 다릅니다(전체 번호로 넣어 보세요)")
         # ② 그 차의 줄이 누를 수 있는 것으로 하나면 누른다(목록에서 차를 골라야 하는 화면). 여럿이면 어느 차인지 모른다
         own = [t for t in seen.get("tickets") or [] if t.get("section") != "pick"]
@@ -465,8 +538,10 @@ def apply_discount(page, car: str, log: Callable[[str], None], wait: Callable[[f
             report.note, report.capture = "사이트 알림: " + bad[-1] + " — 할인 내역에서 확인해 주세요", True
             return report
         report.confirmed = any(DONE_WORDS.search(m) for m in after)
-        # 완료 글이 없으면 화면이 처음으로 돌아갔는지(차량번호 칸이 비거나 그 차가 안 보임)로 본다 — 둘 다 아니면 적용됐는지 모른다
-        reset = not (_evaluate(frame, CAR_VALUE_JS) or "") or not scan().get("carShown")
+        # 완료 글이 없으면 화면이 처음으로 돌아갔는지(차량번호 칸이 비거나 그 차가 안 보임)로 본다 — 둘 다 아니면 적용됐는지 모른다.
+        # 키패드 화면에는 차량번호 칸이 없으니 그 차가 안 보이는지로만
+        emptied = not keypad and not (_evaluate(frame, CAR_VALUE_JS) or "")
+        reset = emptied or not scan().get("carShown")
         if report.confirmed or reset:
             report.applied = True
             if not report.confirmed:

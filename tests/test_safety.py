@@ -18,7 +18,8 @@ ERP = (SRC / "erp.py").read_text(encoding="utf-8")
 
 # JS 안에서 글자로 찾아 누르거나 비교하는 대상
 ALLOWED_TEXT = {"청구서출력", "목록", "확인", "비목", "예금주", "입금처"}
-ALLOWED_IDS = {"#btnDetail"}
+# '#SEARCH_PURCH_REQ_NO' 는 있는지 읽기만 한다 — 구매진행관리 목록(#btnDetail 이 같음)을 결의서 목록으로 고르지 않게(2026-11-16 검수)
+ALLOWED_IDS = {"#btnDetail", "#SEARCH_PURCH_REQ_NO"}
 ALLOWED_PY_CLICKS = {'popup.click("input.btnSAVEAS")'}
 
 
@@ -115,13 +116,16 @@ def test_parking_apply_presses_only_the_described_steps():
     assert sorted(set(re.findall(r"_press\(frame, \"(\w+)\"\)", text))) == ["next", "search"]
     assert re.findall(r"\.select_option\(([A-Z_]+),", text) == ["HISTORY_SIZE"]
     marks = re.findall(r"_click\(frame, f?\"([a-z]+)-", text)
-    assert sorted(set(marks)) == ["car", "finish", "search", "ticket"]
+    assert sorted(set(marks)) == ["car", "finish", "key", "search", "ticket"]
+    # 키패드(실제 할인 적용 화면 — 2026-12-09 기록)에서 누르는 것은 숫자 단추 0~9 뿐 — C · ← 에는 표시를 붙이지 않는다
+    assert "'key-' + label(k)" in parking_screens.KEYPAD_JS and "/^\\d$/.test(label(e))" in parking_screens.KEYPAD_JS
+    assert '_click(frame, f"key-{key}")' in text and re.search(r"for done, key in enumerate\(tail\)", text)
     assert re.findall(r"\.select_option\(f\"\[data-coss-apply=(\w+)-", text) == ["select"]
     for name in (".type(", "keyboard.", "set_checked(", "set_input_files(", "dispatchEvent", "submit(", ".value =", "load_login",
                  "ERP_URL", "knu-icf"):
         assert name not in text, name
     for js in (parking_screens.MARK_CAR_JS, parking_screens.TABLE_JS, parking_screens.SCAN_APPLY_JS, parking_screens.FEEDBACK_JS,
-               parking_screens.HISTORY_CONTROLS_JS, parking_screens.HISTORY_NEXT_JS):
+               parking_screens.HISTORY_CONTROLS_JS, parking_screens.HISTORY_NEXT_JS, parking_screens.KEYPAD_JS):
         assert "click(" not in js and ".value =" not in js
     # 할인 내역에서 누를 후보는 [검색](글자 12자 이하) 하나와 '›' 하나 — 엑셀 · 차량번호 단추 · 줄은 아니다
     assert "엑셀" not in parking_screens.HISTORY_CONTROLS_JS and "/검색|조회/" in parking_screens.HISTORY_CONTROLS_JS
@@ -245,39 +249,17 @@ def _click_lines(text: str) -> list[str]:
     return [line for line in text.splitlines() if "CLICK_ID_JS" in line and "evaluate(" in line]
 
 
-def test_payee_popup_presses_only_search_pick_and_confirm():
-    """입금처 팝업(claims/payee.py)은 돋보기 · 구분 라디오 · [검색] · 고른 행 · [확인] 만 누른다.
-
-    계좌등록 · 거래처등록 같은 기준 정보 단추를 누르는 코드가 들어오면 깨진다. [확인] 은 match 가 하나로 확정한 뒤에만(2026-10-13 담당자 결정).
-    """
+def test_payee_helpers_press_only_the_buttons_their_callers_name():
+    """claims/payee.py 는 소득자 · 국적 · 첨부 팝업이 같이 쓰는 도구만 남았다 — 일반 종류의 입금처 검색 · 세금계산서 조회 팝업은 2026-10-28 걷어냈다.
+    누르는 것은 부르는 쪽이 준 id(open_popup 의 button_id) · 구분 라디오 · 고른 행뿐. 계좌등록 · 거래처등록 같은 기준 정보 단추는 없다."""
     text = (SRC / "claims" / "payee.py").read_text(encoding="utf-8")
     assert text.count(".click(") == 4                                   # 단추 id · 구분 라디오 · 행의 선택 칸 · 행
-    assert set(re.findall(r"evaluate\(CLICK_ID_JS,\s*([A-Za-z_]+)\)", text)) == {"button_id", "SEARCH_BUTTON_ID", "CONFIRM_BUTTON_ID"}
-    assert re.findall(r"open_popup\(page, frame, ([A-Z_]+),", text) == ["OPEN_BUTTON_ID"]
-    assert 'OPEN_BUTTON_ID = "btnRcvCd"' in text and 'SEARCH_BUTTON_ID = "btn_search"' in text and 'CONFIRM_BUTTON_ID = "btn_s_confirm1"' in text
+    assert set(re.findall(r"evaluate\(CLICK_ID_JS,\s*([A-Za-z_]+)\)", text)) == {"button_id"}
+    assert "def pick(" not in text and "CONFIRM_BUTTON_ID" not in text
     for line in _click_lines(text):
         for word in ("btnReg", "btnUpd", "rbaseRegg", "rbaseUpt", "계좌등록", "거래처등록"):
             assert word not in line, line
-    # [확인] 은 match() 가 index 를 돌려준 뒤에만 — pick() 안에서 index is None 이면 먼저 돌아간다
-    body = text.split("def pick(", 1)[1]
-    assert body.index("if index is None:") < body.index("CONFIRM_BUTTON_ID")
-
-
-def test_taxbill_popup_presses_only_select_inquiry_pick_and_confirm():
-    """세금계산서 조회 팝업(claims/taxbill.py)은 [선택] · [조회] · 고른 행 · [확인] 만 누른다 — [등록] · XML 등록은 아니다."""
-    text = (SRC / "claims" / "taxbill.py").read_text(encoding="utf-8")
-    # 누르는 JS 는 payee 의 것을 빌려 쓴다. 이 파일의 .click( 은 '계산서수신메일' 체크 하나뿐(CHECK_BOX_JS) 이고 EMAIL_CHECK_ID 로만 부른다
-    assert text.count(".click(") == 1 and ".click(" in text.split("CHECK_BOX_JS = ", 1)[1].split('"""', 2)[1]
-    assert set(re.findall(r"evaluate\(CHECK_BOX_JS,\s*([A-Za-z_]+)\)", text)) == {"EMAIL_CHECK_ID"}
-    assert 'EMAIL_CHECK_ID = "self_enter"' in text
-    assert set(re.findall(r"evaluate\(CLICK_ID_JS,\s*([A-Za-z_]+)\)", text)) == {"INQUIRY_BUTTON_ID", "CONFIRM_BUTTON_ID"}
-    assert re.findall(r"open_popup\(page, frame, ([A-Z_]+),", text) == ["SELECT_LINK_ID"]
-    assert 'SELECT_LINK_ID = "onlyEvdiDivList"' in text and 'INQUIRY_BUTTON_ID = "btn_inquiry"' in text and 'CONFIRM_BUTTON_ID = "btn_out"' in text
-    for line in _click_lines(text):
-        for word in ("btn_insert", "btn_reg_xml", "btnSupOrgCd", "btn_detail"):
-            assert word not in line, line
-    body = text.split("def pick(", 1)[1]
-    assert body.index("if index is None:") < body.index("CONFIRM_BUTTON_ID")
+    assert not (SRC / "claims" / "taxbill.py").exists()
 
 
 def test_scholarship_presses_only_tab_save_person_and_attach_buttons():
@@ -290,10 +272,9 @@ def test_scholarship_presses_only_tab_save_person_and_attach_buttons():
     claims = SRC / "claims"
     sch = (claims / "scholarship.py").read_text(encoding="utf-8")
     assert ".click(" not in sch
-    # 탭은 서브탭 둘뿐 — 인건비(소득성 경비) #20, 개인 지급(2026-10-19)은 일반청구 #10. 청구구분 라디오(REQ_DIV_CD)는 읽기만 한다
-    assert set(re.findall(r"evaluate\(CLICK_ID_JS,\s*([A-Za-z_.]+)\)", sch)) == {"spec.tab_id", "OWNER_CHECK_ID"}
-    assert 'TAB_ID = "20"' in sch and 'GENERAL_TAB_ID = "10"' in sch
-    assert set(re.findall(r"tab_id=([A-Z_]+)", sch)) <= {"TAB_ID", "GENERAL_TAB_ID"}
+    # 탭은 인건비(소득성 경비) #20 하나 — 개인 지급(일반청구 탭 #10)은 2026-10-28 걷어냈다. 청구구분 라디오(REQ_DIV_CD)는 누르지 않는다
+    assert set(re.findall(r"evaluate\(CLICK_ID_JS,\s*([A-Za-z_.]+)\)", sch)) == {"TAB_ID", "OWNER_CHECK_ID"}
+    assert 'TAB_ID = "20"' in sch and "GENERAL_TAB_ID" not in sch
     assert "REQ_DIV_CD" not in "".join(_click_lines(sch))
     assert 'OWNER_CHECK_ID = "btn_ownrInq"' in sch and all("일괄" not in line for line in _click_lines(sch))
     press = sch.split("def _press_owner_check(", 1)[1]
@@ -328,11 +309,17 @@ def test_scholarship_presses_only_tab_save_person_and_attach_buttons():
 def test_card_presses_only_inquiry_payment_category_evidence_and_saves():
     """카드청구(claims/card_erp.py) — 담당자 허락(2026-10-20 "네 눌러도 됩니다"): 미청구 카드내역 [조회] · 결제 건 라디오 · 청구구분 라디오 ·
     증빙 [신규등록] · 회의록등록 창의 [저장] 과 외부참석자 [행 추가] · 작성 화면 [저장] · 첨부. [신청] 은 사람.
-    (85) [등록] · 참여인력/내부참석자 [행 추가] · 돋보기 · [카드매출전표] · 결의서내역 [카드청구](#P11) 는 미실측 · 허락 전이라 누르지 않는다."""
+    다과비는 회의록등록 창의 식비청구 '아니오' 라디오(담당자 2026-11-11 — 그 하나만, 이미 켜져 있으면 누르지 않음).
+    참여인력/내부참석자 [행 추가] 는 attendees.py 가 · (85) [등록] · 돋보기 · [카드매출전표] 는 누르지 않는다."""
+    from claim_downloader.claims import card_erp
     text = (SRC / "claims" / "card_erp.py").read_text(encoding="utf-8")
-    assert text.count(".click(") == 2                       # 청구구분 라디오(REQ_DIV_CLICK_JS) · 결제 건 줄의 라디오(PICK_R_JS)
+    assert text.count(".click(") == 3                       # 청구구분 라디오(REQ_DIV_CLICK_JS) · 결제 건 줄의 라디오(PICK_R_JS) · 식비청구 '아니오'
     assert ".click(" in text.split("REQ_DIV_CLICK_JS = ", 1)[1].split('"""', 2)[1]
     assert ".click(" in text.split("PICK_R_JS = ", 1)[1].split('"""', 2)[1]
+    meal = card_erp.MEAL_NO_JS
+    assert meal.count(".click(") == 1 and "if (!no[0].checked) no[0].click()" in meal and "name=MEAL_REQ_YN]" in meal
+    assert "/아니/" in meal and "no.length !== 1" in meal
+    assert re.findall(r"evaluate\(MEAL_NO_JS\)", text) == ["evaluate(MEAL_NO_JS)"]
     assert re.findall(r"evaluate\(REQ_DIV_CLICK_JS,\s*([A-Za-z_.]+)\)", text) == ["item.req_div"]
     assert set(re.findall(r"_click\((?:frame|popup), ([A-Z_]+)\)", text)) == {"LIST_BUTTON_ID", "MINUTES_SAVE_ID", "EXTERNAL_ADD_ID"}
     assert re.findall(r"open_popup\(page, frame, ([A-Z_]+),", text) == ["MINUTES_BUTTON_ID"]
@@ -349,6 +336,91 @@ def test_card_presses_only_inquiry_payment_category_evidence_and_saves():
         for word in ('"btn_addEvid"', '"P11"', "btn_gridCard", '"btnRowAdd"', "btnRowAdd1", "btnEmpInfo", "oz_report", "CALL_PRE_SFRC",
                      "btn_del", "FORBIDDEN_IDS"):
             assert word not in line, line
+
+
+def test_conference_presses_only_the_measured_steps_and_never_checks_insolvent_or_deletes():
+    """(97) 학회참가 증빙(claims/conference.py, 실측 2026-12-15 · 12-16 · 담당자 2026-12-14 의 등록 방법) — 누르는 것은 증빙 [등록] · 행사명 돋보기 ·
+    학술행사조회 [검색] · 고른 줄의 체크(attendees._check) · [확인] · [등록](등록 칸을 펼침) · 등록 칸의 [저장](칸을 다 채웠을 때만 — 담당자 2026-12-16
+    "학회참가는 내가 했던대로 만들거나 검색해서 선택하면 됩니다") · 참여자 [행 추가] · 사람 찾기 창 [확인] · '국외' · 학술행사참가 [저장] 뿐.
+    부실학회여부확인완료 체크는 담당자도 하지 않았고 앱도 하지 않는다(학회를 확인했다는 표시). [수정] · [삭제] · [초기화] · 개최국 돋보기 · 행 삭제 ·
+    첨부는 없다. 값을 넣는 칸은 개최기간 · 검색 칸 · 등록 칸 넷 · 참여기간뿐."""
+    from claim_downloader.claims import conference
+    text = (SRC / "claims" / "conference.py").read_text(encoding="utf-8")
+    assert ".click(" not in text                                              # 체크는 attendees._check(그쪽 안전 테스트) — 여기서는 id 로만
+    assert conference.ALLOWED_IDS == {"btn_addEvid", "btnConfSearch", "btn_search", "btn_reg", "btn_cfrm", "btnRowAdd", "btnItem", "DAF_CD2", "btn_save"}
+    assert "assert element_id in ALLOWED_IDS" in text and re.findall(r"evaluate\(CLICK_ID_JS, ([A-Za-z_]+)\)", text) == ["element_id"]
+    clicks = re.findall(r"_click\((\w+), ([A-Z_]+)\)", text)
+    assert set(clicks) == {("popup", "SEARCH_ID"), ("popup", "REGISTER_ID"), ("popup", "CONFIRM_ID"), ("popup", "PART_CONFIRM_ID"),
+                           ("popup", "REGISTER_SAVE_ID"), ("entry", "FOREIGN_ID"), ("entry", "SAVE_ID")}, clicks
+    assert conference.REGISTER_SAVE_ID == "btn_save" and ("entry", "REGISTER_SAVE_ID") not in clicks and ("popup", "SAVE_ID") not in clicks
+    # 등록 칸의 [저장] 은 칸을 다 채웠을 때만 — 빈 칸이 있으면 사람이 넣고 누른다
+    choose = text.split("def _choose(", 1)[1].split("\ndef ", 1)[0]
+    guard = "if opened.get(\"ok\") and not missing and len(filled) == len(values):"
+    assert guard in choose and choose.index(guard) < choose.index("_click(popup, REGISTER_SAVE_ID)")
+    assert choose.index("filled = [k for k, v in values.items() if _set(popup, \"text\", k, v)]") < choose.index("_click(popup, REGISTER_SAVE_ID)")
+    assert re.findall(r"open_popup\((\w+), (\w+), ([A-Z_]+),", text) == [("entry", "entry", "CONF_SEARCH_ID"), ("entry", "entry", "PART_ADD_ID"),
+                                                                        ("page", "frame", "EVIDENCE_ID")]
+    assert re.findall(r"evaluate\(CLICK_TEXT_JS, ([A-Z_]+)\)", text) == ["CONFIRM_TEXT"] and conference.CONFIRM_TEXT == "확인"
+    for line in [ln for ln in text.splitlines() if "evaluate(" in ln or "_click(" in ln or "_set(" in ln]:
+        for word in conference.FORBIDDEN_IDS + ("btn_mod", "btn_del", "INSF_SCTY"):
+            assert word not in line, line
+    sets = set(re.findall(r'_set\((?:popup|entry), "(?:text|select)", "([A-Z_]+)"', text))
+    assert sets == {"SEARCH_NM", "START_DATE", "END_DATE", "CONF_ENT_ST_DT", "CONF_ENT_ED_DT", "CONF_ENT_ST_HOUR", "CONF_ENT_ST_MIN",
+                    "CONF_ENT_ED_HOUR", "CONF_ENT_ED_MIN"}, sets
+    values, _missing, _review = conference.register_values(conference.card.Conference(name="가", org="나", place="다",
+                                                                                      start=__import__("datetime").date(2026, 1, 1)))
+    assert set(values) <= set(conference.REGISTER_FIELDS) and "_set(popup, \"text\", k, v)" in text
+    body = text.split("def _choose(", 1)[1].split("\ndef ", 1)[0]
+    assert body.index("index, note = match_events(") < body.index("_pick_and_confirm(")       # 줄은 하나로 정한 뒤에만
+    pick = text.split("def _pick_and_confirm(", 1)[1].split("\ndef ", 1)[0]
+    assert pick.index("attendees._check(") < pick.index("_click(popup, CONFIRM_ID)")
+    assert "playwright" not in text.lower()
+
+
+def test_attendees_press_only_row_add_search_row_check_and_confirm():
+    """회의록등록 창의 참석자(claims/attendees.py, 실측 2026-11-11 · 담당자 허락 2026-10-20 의 카드청구 창들) — 누르는 것은 참여인력 · 내부참석자 [행 추가]
+    (그 창을 여는 것) · 두 사람 찾기 창의 [검색] · 하나로 정한 줄의 체크 · 인적정보조회의 ⬇ · [확인](참여인력선택 #btnItem · 인적정보조회 글자 '확인') 뿐.
+    값을 넣는 칸은 두 창의 검색 칸뿐이고, '선택없음' · '외부인 등록' · 행 삭제 · 줄마다의 돋보기 · 회의록등록 [저장] 은 없다."""
+    from claim_downloader.claims import attendees
+    text = (SRC / "claims" / "attendees.py").read_text(encoding="utf-8")
+    assert ".click()" in attendees.CHECK_ROW_JS and "if (!box.checked)" in attendees.CHECK_ROW_JS
+    # 다른 하나는 인적정보조회 줄의 체크 칸을 마우스로(2026-11-11 실제 — 스크립트 체크가 '고른 사람' 표에 안 쌓였다): BOX_JS 가 돌려주는 그 줄의 체크 칸뿐, 켜져 있지 않을 때만
+    assert "box = where.evaluate_handle(BOX_JS, [index, r]).as_element()" in text and "if not box.is_checked():\n                    box.click(timeout=5000)" in text
+    assert "input[type=checkbox]" in attendees.BOX_JS and "row.getAttribute('r') !== r" in attendees.BOX_JS
+    # 셋째는 인적정보조회의 ⬇(2026-11-11 담당자 그림 — 체크만으로는 '고른 사람' 표가 비었다): ARROW_JS 가 표시한 단추만, '올림' 으로 보이는 것은 빼고
+    # 줄을 체크한 뒤 표가 비었을 때만(_to_basket 은 [확인] 을 누르지 않는다)
+    # 넷째는 인적정보조회 창 하나에서 여러 사람을 담을 때 결과 목록에 남은 앞 사람의 체크를 끄는 것(2026-12-16) — 결과 줄의 체크 칸, 켜져 있을 때만
+    assert text.count(".click(") == 4 and "popup.locator(ARROW_SELECTOR % item[\"n\"]).first.click(timeout=5000)" in text
+    left = text.split("def _uncheck_left(", 1)[1].split("\ndef ", 1)[0]
+    assert "if box is not None and box.is_checked():\n            box.click(timeout=5000)" in left and "BOX_JS" in left
+    assert not any(w in left for w in ("CLICK_", "CONFIRM", "ARROW", "_search("))
+    arrow = text.split("def _to_basket(", 1)[1].split("\ndef ", 1)[0]
+    assert 'i["kind"] == "down"' in arrow and 'not i["kind"]' in arrow and "CONFIRM" not in arrow and "evaluate(CLICK" not in arrow
+    assert "data-coss-arrow" in attendees.ARROW_SELECTOR and "score < 0 ? 'up'" in attendees.ARROW_JS and "funup" in attendees.ARROW_JS and ".click(" not in attendees.ARROW_JS
+    many = text.split("def _many(", 1)[1].split("\ndef ", 1)[0]
+    assert many.index("if index is None:") < many.index("_check(popup") < many.index("_to_basket(") < many.index("CONFIRM_TEXT")
+    # [확인] 은 '고른 사람' 표가 앱이 담은 사람과 같을 때만 — 다른 사람이 끼면 [확인] 없이 창을 닫는다(⬆ 는 누르지 않는다)
+    assert "if picked:" in many and many.index("picked.clear()") < many.index("CONFIRM_TEXT") and "btnRowDel" not in many
+    assert set(re.findall(r"evaluate\(CLICK_ID_JS,\s*([A-Za-z_]+)\)", text)) == {"SEARCH_ID", "PART_CONFIRM_ID"}
+    assert re.findall(r"evaluate\(CLICK_TEXT_JS,\s*([A-Za-z_]+)\)", text) == ["CONFIRM_TEXT"] and attendees.CONFIRM_TEXT == "확인"
+    assert re.findall(r"open_popup\(minutes, minutes, ([A-Za-z_]+),", text) == ["button", "INTERNAL_ADD_ID", "PART_ADD_ID", "PART_ADD_ID"]
+    # 참여인력선택 목록 읽기(2026-11-12 — 참여인력인지 ERP 목록으로 가린다)는 창을 열어 읽고 닫기만: 체크 · [확인] · 검색 없음
+    peek = text.split("def part_rows(", 1)[1].split("\ndef ", 1)[0]
+    assert "_close(popup)" in peek and not any(w in peek for w in ("_check(", "CLICK_", "_search(", ".click(", "SET_TEXT_JS"))
+    assert "assert button in ALLOWED_IDS" in text and "assert PART_ADD_ID in ALLOWED_IDS" in text and "assert INTERNAL_ADD_ID in ALLOWED_IDS" in text
+    assert attendees.ALLOWED_IDS == {"btnRowAdd", "btnRowAdd1", "btn_search", "btnItem"}
+    assert re.findall(r"evaluate\(SET_TEXT_JS,\s*\[([a-z_]+),", text) == ["field_id"]
+    assert {attendees.PART_FIELD_ID, attendees.MULTI_FIELD_ID} == {"EMP_NM", "SEARCH_NM"}
+    body = text.split("def _one(", 1)[1]
+    assert body.index("if index is None:") < body.index("_check(popup")            # 줄은 하나로 정한 뒤에만 체크
+    fill = text.split("def fill_up(", 1)[1]                                         # 임의로 채우기 — choose_any 가 고른 줄만, [확인] 은 체크한 뒤
+    assert fill.index("choose_any(") < fill.index("_check(popup") < fill.index("PART_CONFIRM_ID")
+    assert "if not checked:" in fill and fill.index("if not checked:") < fill.index("PART_CONFIRM_ID")
+    for word in ("btnRowDel", "btnEmpInfo", "#save", "MINUTES_SAVE", "set_input_files", ".fill(", ".type("):
+        assert word not in text, word
+    for line in text.splitlines():
+        if "evaluate(" in line:
+            assert "선택없음" not in line and "외부인" not in line, line
 
 
 def test_reattach_presses_only_row_radio_file_delete_and_reuses_attach_and_save():
@@ -384,12 +456,14 @@ def test_structure_card_only_reads_and_does_not_reload_open_sites():
     (이미 열린 창은 다시 불러오지 않아 로그인 · 띄운 화면이 그대로), 화면을 누르거나 값을 넣지 않는다. 화면 코드는 브라우저를 직접 만지지 않는다."""
     import inspect
     from claim_downloader import session
-    for name in ("show_erp", "open_sites", "_site_finder", "capture_structure"):
+    for name in ("show_erp", "show_navermap", "open_sites", "_site_finder", "capture_structure"):
         code = inspect.getsource(getattr(session.ErpSession, name))
         for word in ("evaluate", ".click", "fill(", "press(", "type(", "set_input_files", "reload"):
             assert word not in code, (name, word)
     show = inspect.getsource(session.ErpSession.show_erp)
     assert show.index("bring_to_front") < show.index("goto")        # 열린 ERP 창이 있으면 앞으로만 — 그 뒤에야 새로 연다
+    show = inspect.getsource(session.ErpSession.show_navermap)
+    assert show.index("bring_to_front") < show.index("goto")        # 네이버 지도도 같다(2026-10-27)
     page = (SRC / "ui" / "pages" / "structure.py").read_text(encoding="utf-8")
     assert "evaluate" not in page and "playwright" not in page.lower()
 
@@ -425,3 +499,42 @@ def test_purchase_presses_only_menu_search_pick_detail_list_and_item_rows():
                       "btnMyGrid2", "btnImgIns", "btnImgDel", "btnFileAdd", "btnFileDel", "btnPrint", "gridDonw", "btnDownload", "btnSaveAdd",
                       "btnUpdate", "btnImpCopy", "btn_detail", "btnContItem", "btnCAC"):
         assert f"'{forbidden}'" not in text and f'"{forbidden}"' not in text and f"#{forbidden}" not in text.replace("`#btnDetail`", ""), forbidden
+
+
+def test_explore_presses_only_evidence_search_register_and_row_add_and_never_saves():
+    """증빙 창 자동 탐색(claims/explore.py, 담당자 2026-12-14 "자동 탐색해주세요") — 카드청구의 [조회] · 결제 건 라디오 · 비목 · 청구구분(card_erp 의
+    허락된 도구) 뒤, 증빙 단추([등록] · [신규등록] · [불러오기])와 뜬 창 안의 [검색] · [등록] · [행 추가] 만 누른다. 저장 · 삭제 · 신청 · 확인 · 선택 ·
+    닫기 같은 글자는 고르지 않고, 값을 넣거나 파일을 올리거나 [저장] 하는 코드가 없다. 창은 닫기만 한다(ERP 의 [닫기] 가 아님)."""
+    from claim_downloader.claims import explore
+    text = (SRC / "claims" / "explore.py").read_text(encoding="utf-8")
+    assert text.count(".click()") == 2                       # 증빙 단추 하나 · 창 안의 단추 하나(같은 스크립트의 두 갈래)
+    assert explore.CLICK_EVIDENCE_JS.count("el.click()") == 1 and "['btn_addEvid', 'btn_addEvid2', 'btn_addEvid3'].includes(id)" in explore.CLICK_EVIDENCE_JS
+    assert explore.CLICK_TARGET_JS.count(".click()") == 1
+    never = re.search(r"const NEVER = /\((.+?)\)/;", explore.CLICK_TARGET_JS).group(1).split("|")
+    for word in ("저장", "삭제", "취소", "신청", "승인", "제출", "확인", "선택", "닫기", "첨부", "수정", "로그아웃"):
+        assert word in never, word
+    assert "if (t.length > 12 || NEVER.test(t)) return '';" in explore.CLICK_TARGET_JS
+    assert set(re.findall(r"_evaluate\(\w+, (\w+(?:\.\w+)?)", text)) <= {
+        "TARGETS_JS", "CLICK_TARGET_JS", "OPTIONS_JS", "card_erp.REQ_DIV_JS", "card_erp.REQ_DIV_CLICK_JS", "CLICK_EVIDENCE_JS",
+        "EVIDENCE_LIST_JS", "SIGNATURE_JS", "js"}
+    for name in (".fill(", ".type(", ".press(", "set_input_files(", "keyboard.", "save_draft", "dblclick", "import playwright", "from playwright",
+                 "SET_TEXT_JS"):
+        assert name not in text, name
+    assert re.findall(r"_set\((\w+), \"(\w+)\", \"(\w+)\"", text) == [("frame", "select", "PAY_EXP_CD")]      # 비목 고르기뿐
+    body = text.split("def explore_window(", 1)[1].split("\n    def ", 1)[0]
+    assert 'if kind != "register" and depth < MAX_DEPTH:' in body          # [등록] 으로 뜬 창(등록 칸) 안은 누르지 않는다
+
+
+def test_skip_only_closes_windows_and_never_presses_anything():
+    """노란 띠의 [이 건 넘기기](claims/skip.py, 담당자 2026-12-16) — 넘길 때 앱은 그 건에서 연 창을 닫을 뿐(창 닫기) ERP 단추를 누르거나 값을 넣지 않는다.
+    작성 화면에 그 건의 첨부 · 증빙이 있으면 넘기지 않는다(다음 건의 [저장] 에 섞이지 않게)."""
+    skip_text = (SRC / "claims" / "skip.py").read_text(encoding="utf-8")
+    assert "evaluate(" not in skip_text and "click" not in skip_text.lower() and "playwright" not in skip_text.lower()
+    for name in ("card_erp.py", "scholarship.py"):
+        text = (SRC / "claims" / name).read_text(encoding="utf-8")
+        body = text.split("def _after_skip(", 1)[1].split("\ndef ", 1)[0]
+        for word in ("evaluate(", "_click(", ".click(", "_set(", "save_draft", "fill(", "CLICK_"):
+            assert word not in body, (name, word)
+        assert "close_stale(popup" in body and "return False," in body       # 깨끗하지 않으면 멈춘다
+    card_text = (SRC / "claims" / "card_erp.py").read_text(encoding="utf-8")
+    assert 'return attach.file_count(frame) == 0 and not _link(frame, "REQ_DIV_LNK")' in card_text

@@ -11,6 +11,7 @@ Qt 시그널로 돌아온다 — 다른 스레드에서 보낸 시그널은 Qt �
 from __future__ import annotations
 
 import queue
+from pathlib import Path
 import threading
 import time
 import traceback
@@ -18,6 +19,7 @@ import traceback
 from PySide6.QtCore import QObject, Signal
 
 from .. import erp, navigate, settings
+from ..claims import skip
 from ..session import BrowserClosed, ErpSession, ListNotFound, file_logger
 
 
@@ -39,10 +41,6 @@ class SessionWorker(QObject):
     failed = Signal(str, str)           # 명령을 넣은 화면("download" · "claim"), 오류 — 화면마다 제 명령의 오류만 받는다
     browser_state = Signal(bool)        # 명령을 마칠 때마다 브라우저가 살아 있는지
     structure_saved = Signal(str)       # 진단: 화면 구조를 저장한 파일 경로 (못 했으면 "")
-    claim_filled = Signal(object)       # 일반청구: claims.form.FillReport
-    claim_saved = Signal(object)        # 일반청구: claims.form.SaveReport (임시저장)
-    payee_searched = Signal(object)     # 일반청구: claims.payee.PayeeReport (입금처 팝업 검색)
-    taxbill_searched = Signal(object)   # 일반청구: claims.taxbill.TaxbillReport (세금계산서 조회 팝업)
     claim_form_state = Signal(bool)     # 일반청구 작성 화면이 브라우저에 떠 있는지
     scholarship_person = Signal(int, str, str)   # 장학금: 명단 번호, 상태, 설명
     scholarship_ask = Signal(str)       # 장학금: 앱이 확신 못 하는 단계 — 사람이 [계속]/[멈추기]
@@ -50,8 +48,6 @@ class SessionWorker(QObject):
     sheet_checked = Signal(object)      # 신청 전 대조: claims.sheet_check.SheetCheck
     card_item = Signal(int, str, str)   # 카드: 결제 건 번호, 상태, 설명
     card_done = Signal(object)          # 카드: claims.card_erp.CardReport
-    taxbill_item = Signal(int, str, str)   # 세금계산서 이어 넣기: 화면 줄 번호, 상태, 설명
-    taxbill_run_done = Signal(object)      # 세금계산서 이어 넣기: claims.taxbill_run.TaxbillRunReport
     reattach_row = Signal(int, str, str)   # 첨부만 다시 올리기: 줄(명단 번호), 상태, 설명
     reattach_done = Signal(object)         # 첨부만 다시 올리기: claims.reattach.ReattachReport
     list_ready = Signal()               # 받기: 브라우저를 연 뒤 결의서내역 목록이 보인다 — 화면이 [목록 읽기] 를 저절로
@@ -61,16 +57,20 @@ class SessionWorker(QObject):
     parking_applied = Signal(object)    # 주차등록: parking_screens.ApplyReport — 창 없이 할인을 적용했는지
     parking_history = Signal(object)    # 주차등록: parking_screens.HistoryReport — 할인 내역 표(읽기만)
     rebudget_planned = Signal(object)   # 대응자금 파일 정리: rebudget.Plan — 옮기기 전 표
-    sites_changed = Signal(object)      # 화면 구조 저장: 앱 브라우저에 열린 사이트 {browser, erp, erp_login, parking}(session.open_sites)
+    sites_changed = Signal(object)      # 화면 구조 저장: 앱 브라우저에 열린 사이트 {browser, erp, erp_login, parking, navermap}(session.open_sites)
     site_opened = Signal(str, str)      # 화면 구조 저장: 사이트를 열었거나 앞으로 가져왔다 — (사이트, 한 줄 안내)
+    routes_found = Signal(object)       # 출장증빙: 네이버 지도 최단거리 — [(키, RouteResult)] (session.find_routes)
     rebudget_applied = Signal(object)   # 대응자금 파일 정리: 옮긴 결과(rebudget.Move 목록)
+    explored = Signal(object)           # 화면 구조 저장: 증빙 창 자동 탐색 결과(claims.explore.Report)
 
     def __init__(self) -> None:
         super().__init__()
         self._queue: queue.Queue = queue.Queue()
+        self.watching = False                  # 로그인 뒤 목록을 지켜보는 중(_watch_for_list) — 화면이 저절로 넣는 명령을 미룬다
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume_ok = False
+        self._resume_skip = False               # 노란 띠의 [이 건 넘기기] — _ask_person 이 SkipItem 을 일으킨다(claims/skip.py)
         self._waiting_relogin = False
         self._capture_now = threading.Event()   # 띠에서 기다리는 중에 누른 [화면 구조 저장]
         self._capture_owner = "download"
@@ -78,7 +78,7 @@ class SessionWorker(QObject):
         self._session: ErpSession | None = None
         self._capture_site = ""                 # [화면 구조 저장] 으로 읽을 사이트('erp' · 'parking', 빈 값은 모두)
         # 브라우저에 열린 사이트(화면 구조 저장 업무가 읽는다). 이 스레드가 통째로 바꿔 끼우기만 하므로 화면 스레드가 읽어도 된다
-        self.sites: dict = {"browser": False, "erp": False, "erp_login": False, "parking": False}
+        self.sites: dict = {"browser": False, "erp": False, "erp_login": False, "parking": False, "navermap": False}
         self._thread = threading.Thread(target=self._loop, name="erp-browser", daemon=True)
         self._thread.start()
 
@@ -94,25 +94,11 @@ class SessionWorker(QObject):
         로그인을 기다렸다가 고른 과제의 청구서 탭까지 간다(navigate.py)."""
         self._put("open", (scan, watch), owner)
 
-    def fill_claim(self, data: dict, dry_run: bool = True, project_no: str = "", folder: str = "", test_mode: bool = False) -> None:
-        """project_no 는 그 폴더에 고른 과제(일반청구 화면), test_mode 면 적요 앞에 [시험] 을 붙이고 ERP 중복 확인을 건너뛴다."""
-        self._stop.clear()
-        self._put("fill_claim", (data, dry_run, project_no, folder, test_mode), "claim")
-
     def check_sheet(self, job) -> None:
         self._put("check_sheet", (job,), "claim")
 
     def check_claim_form(self, owner: str = "claim") -> None:
         self._put("check_claim_form", (), owner)
-
-    def save_claim_draft(self) -> None:
-        self._put("save_claim_draft", (), "claim")
-
-    def search_payee(self, data: dict) -> None:
-        self._put("search_payee", (data,), "claim")
-
-    def search_taxbill(self, data: dict) -> None:
-        self._put("search_taxbill", (data,), "claim")
 
     def fill_scholarship(self, job, dry_run: bool = True) -> None:
         self._stop.clear()
@@ -121,11 +107,6 @@ class SessionWorker(QObject):
     def fill_card(self, job, sheet_index: int, dry_run: bool = True, project_no: str = "", test_mode: bool = False) -> None:
         self._stop.clear()
         self._put("fill_card", (job, sheet_index, dry_run, project_no, test_mode), "claim")
-
-    def fill_taxbill_claims(self, items: list, dry_run: bool = True, test_mode: bool = False) -> None:
-        """청구 종류 '세금계산서' 폴더들을 하나씩 일반청구 탭에 넣고 [저장] — 조회에 안 뜨면 건너뛰고 다음 폴더(session.fill_taxbill_claims)."""
-        self._stop.clear()
-        self._put("fill_taxbill_claims", (list(items), dry_run, test_mode), "claim")
 
     def reattach_files(self, plan, dry_run: bool = True) -> None:
         """이미 있는 청구서(임시저장 · 보완요청)의 줄마다 첨부문서를 지우고 폴더 파일로 다시 붙여 [저장](session.reattach_files)."""
@@ -184,6 +165,19 @@ class SessionWorker(QObject):
         """화면 구조 저장 업무 — 고른 사이트를 연다. 이미 열려 있으면 그 창을 앞으로만(다시 불러오지 않는다 — 로그인 · 띄운 화면 그대로)."""
         self._put("open_site", (site,), "structure")
 
+    def explore_evidence(self, code: str, project_no: str = "") -> None:
+        """화면 구조 저장 — 미실측 증빙 창(카드청구 청구구분 code)을 앱이 열어 보고 창마다 화면 구조를 남긴다. 저장하지 않는다(claims/explore.py)."""
+        self._stop.clear()
+        self._put("explore", (str(code), project_no), "structure")
+
+    def find_routes(self, legs: list, folder: str, keys: list, owner: str = "travel") -> None:
+        """출장증빙 — 구간마다 네이버 지도 최단거리를 앱 브라우저의 네이버 지도 탭에서(담당자 2026-11-10 "백그라운드에서 자동으로"). keys 는 화면이 줄을 찾는 열쇠."""
+        self._put("find_routes", (legs, folder, keys), owner)
+
+    def capture_route(self, folder: str, label: str, key, owner: str = "travel", shot: str = "") -> None:
+        """출장증빙 — 사람이 보이는 브라우저에 띄운 네이버 지도 길찾기 화면을 찍는다. label 은 기록용(출장자 이름 없음), shot 은 그림 파일 이름표."""
+        self._put("capture_route", (folder, label, key, shot), owner)
+
     @property
     def waiting(self) -> bool:
         """노란 띠 · 재로그인 띠에서 사람을 기다리는 중 — 그때 누른 [화면 구조 저장] 은 바로 읽힌다."""
@@ -209,6 +203,21 @@ class SessionWorker(QObject):
 
     def answer_relogin(self, ok: bool) -> None:
         self._resume_ok = ok
+        self._resume.set()
+
+    def request_skip(self, index: int) -> None:
+        """증빙 다운로드의 [이 건 넘기기](담당자 2026-12-21) — 받던 건(download 에 넘긴 차례 index)을 그만 받고 다음 건부터.
+        이 스레드가 기다리는 자리마다 본다(session.wants_skip · erp.process_one · purchase.run). 번호로 넘기므로 누르는 사이 다음 건으로
+        넘어갔으면 다음 건은 그대로 받는다."""
+        session = self._session
+        if session is not None:
+            session.skip_request = int(index)
+
+    def answer_skip(self) -> None:
+        """노란 띠의 [이 건 넘기기](담당자 2026-12-16 "그냥 다음 건 먼저 입력할 수 있게 넘기는 기능") — 기다리던 물음이 SkipItem 을 일으켜
+        건마다 도는 고리(card_erp._run · scholarship.run)가 그 건을 넘기고 다음 건으로 간다."""
+        self._resume_skip = True
+        self._resume_ok = True
         self._resume.set()
 
     def shutdown(self, timeout: float = 8.0) -> None:
@@ -250,6 +259,10 @@ class SessionWorker(QObject):
                     except Exception:  # noqa: BLE001
                         due = ""
                     self._emit_sites(session)       # 띠에서 기다리는 동안 연 팝업 · 사이트도 화면 구조 저장 업무에 보이게
+                    try:
+                        session.screen_watch_tick()  # 미실측 창을 넘긴 동안 — 그 창들의 화면 구조를 저절로(screen_watch.py)
+                    except Exception:  # noqa: BLE001 — 실측을 못 해도 기다리기는 이어 간다
+                        pass
                     if due == "idle":
                         # 띠를 띄운 채 오래 비웠다 — 하던 일을 멈추고(멈추기와 같다) 쉬는 고리에서 로그아웃한다(담당자 요청 2026-10-21).
                         # ERP 창을 닫은 것('closed')으로는 멈추지 않는다 — 하던 일이 끝나면 쉬는 고리가 로그아웃한다
@@ -353,6 +366,13 @@ class SessionWorker(QObject):
         로그인은 사람이 한다(9절) — 앱은 로그인 화면에서 아무것도 누르지 않는다. 다른 명령이 오거나(사람이 단추를 누름 ·
         일반청구가 브라우저를 씀) 브라우저가 닫히거나 WATCH_SECONDS 가 지나면 그만 본다. 이 스레드가 지켜보는 동안 다른 명령은
         길어야 한 번 쉬는 만큼(1.5초) 기다린다. 앱이 못 가면(과제가 안 보임 등) 기록에 까닭을 남기고, 사람이 띄우는 목록을 계속 기다린다."""
+        self.watching = True           # 화면들이 저절로 넣는 명령(관리대장 자동 가져오기)은 이 동안 미룬다 — 명령이 오면 지켜보기가 끝난다
+        try:
+            self._watch_loop(session, ready, project_no)
+        finally:
+            self.watching = False
+
+    def _watch_loop(self, session: ErpSession, ready: bool, project_no: str) -> None:
         deadline = time.monotonic() + WATCH_SECONDS
         seen = 0
         tried = not project_no
@@ -395,34 +415,19 @@ class SessionWorker(QObject):
                     % (len(projects), len(now), ", ".join(p.no for p in now) or "없음"))
         self.projects_read.emit()
 
-    def _do_fill_claim(self, session: ErpSession, data: dict, dry_run: bool, project_no: str = "", folder: str = "",
-                       test_mode: bool = False) -> None:
-        self.busy.emit(True, "일반청구 화면을 확인하는 중…" if dry_run
-                       else "ERP 결의서내역을 확인하고 일반청구 화면에 채우는 중… (팝업이 뜨면 고르고 [확인] 을 누르세요)")
-        self.claim_filled.emit(session.fill_claim(data, dry_run, project_no=project_no, folder=folder, test_mode=test_mode,
-                                                  ask=self._ask_person))
-
-    def _do_save_claim_draft(self, session: ErpSession) -> None:
-        self.busy.emit(True, "ERP 에 임시저장하는 중…")
-        self.claim_saved.emit(session.save_claim_draft())
-
-    def _do_search_taxbill(self, session: ErpSession, data: dict) -> None:
-        self.busy.emit(True, "세금계산서 조회 팝업에서 조회하는 중…")
-        self.taxbill_searched.emit(session.search_taxbill(data))
-
-    def _do_search_payee(self, session: ErpSession, data: dict) -> None:
-        self.busy.emit(True, "입금처 팝업에서 거래처를 검색하는 중…")
-        self.payee_searched.emit(session.search_payee(data))
-
     def _ask_person(self, message: str) -> bool:
-        """앱이 확신하지 못하는 단계(장학금 · 넣기 전 ERP 중복 확인). 재로그인 띠와 같은 방식으로 이 스레드가 [계속]/[멈추기] 를 기다린다."""
+        """앱이 확신하지 못하는 단계(명단 · 카드 청구 · 넣기 전 ERP 중복 확인). 재로그인 띠와 같은 방식으로 이 스레드가 [계속]/[멈추기] 를 기다린다."""
         if self._stop.is_set():
             return False
         self._resume.clear()
+        self._resume_skip = False
         self._waiting_relogin = True
         self.scholarship_ask.emit(message)
         self._wait_resume()
         self._waiting_relogin = False
+        skipped, self._resume_skip = self._resume_skip, False
+        if skipped and skip.SKIP_CHOICE in message and not self._stop.is_set():
+            raise skip.SkipItem()          # 그 물음을 낸 건마다의 고리가 받는다 — 띠는 SKIP_CHOICE 가 든 물음에서만 그 단추를 보인다
         return self._resume_ok and not self._stop.is_set()
 
     def _do_fill_scholarship(self, session: ErpSession, job, dry_run: bool) -> None:
@@ -430,13 +435,6 @@ class SessionWorker(QObject):
         self.busy.emit(True, f"{name} 계획을 만드는 중…" if dry_run else f"{name} 청구를 넣는 중… (멈추면 안내를 따라 주세요)")
         report = session.fill_scholarship(job, dry_run=dry_run, ask=self._ask_person, on_person=self.scholarship_person.emit)
         self.scholarship_done.emit(report)
-
-    def _do_fill_taxbill_claims(self, session: ErpSession, items: list, dry_run: bool, test_mode: bool) -> None:
-        self.busy.emit(True, "세금계산서 청구 계획을 만드는 중…" if dry_run
-                       else "세금계산서 청구를 폴더마다 넣는 중… (팝업 · 증빙 창이 필요하면 노란 띠로 묻습니다)")
-        report = session.fill_taxbill_claims(items, dry_run=dry_run, test_mode=test_mode, ask=self._ask_person,
-                                             on_item=self.taxbill_item.emit)
-        self.taxbill_run_done.emit(report)
 
     def _do_reattach(self, session: ErpSession, plan, dry_run: bool) -> None:
         self.busy.emit(True, "첨부만 다시 올리기 계획을 만드는 중…" if dry_run
@@ -461,6 +459,19 @@ class SessionWorker(QObject):
         self.busy.emit(True, "화면 구조를 읽는 중…")
         self.structure_saved.emit(str(session.capture_structure(site)))
 
+    def _do_explore(self, session: ErpSession, code: str, project_no: str = "") -> None:
+        self.busy.emit(True, "증빙 창을 열어 보며 화면 구조를 남기는 중… (아무것도 저장하지 않습니다)")
+        self.explored.emit(session.explore_evidence(code, project_no))
+
+    def _do_find_routes(self, session: ErpSession, legs: list, folder: str, keys: list) -> None:
+        self.busy.emit(True, "네이버 지도에서 최단거리를 찾는 중…")
+        results = session.find_routes(legs, Path(folder))
+        self.routes_found.emit(list(zip(keys, results)))
+
+    def _do_capture_route(self, session: ErpSession, folder: str, label: str, key, shot: str = "") -> None:
+        self.busy.emit(True, "네이버 지도 화면을 찍는 중…")
+        self.routes_found.emit([(key, session.capture_route(Path(folder), label, shot))])
+
     def _do_open_site(self, session: ErpSession, site: str) -> None:
         if site == "parking":
             self.busy.emit(True, "주차등록 사이트를 여는 중…")
@@ -470,6 +481,10 @@ class SessionWorker(QObject):
                                    if report.opened else "주차등록 사이트를 열지 못했습니다")
             self.site_opened.emit(site, note)
             return
+        if site == "navermap":
+            self.busy.emit(True, "네이버 지도를 여는 중…")
+            self.site_opened.emit(site, session.show_navermap())
+            return
         self.busy.emit(True, "ERP 를 여는 중…")
         self.site_opened.emit(site, session.show_erp())
 
@@ -477,7 +492,7 @@ class SessionWorker(QObject):
         try:
             now = session.open_sites()
         except Exception:  # noqa: BLE001 — 닫히는 중
-            now = {"browser": False, "erp": False, "erp_login": False, "parking": False}
+            now = {"browser": False, "erp": False, "erp_login": False, "parking": False, "navermap": False}
         if now != getattr(self, "sites", None):
             self.sites = now
             self.sites_changed.emit(now)

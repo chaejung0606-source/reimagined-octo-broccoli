@@ -25,12 +25,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ... import ai, archive, project_folders, settings
+from ... import ai, archive, naming, project_folders, settings
 from .. import ai_status
 from ..widgets import Card, ElideLabel, Field, PageHeader, Pill, muted_label
 
-EXAMPLE_DATE = "(261008) 2026년 사업단 정수기 임차료(9월)_코웨이(주)_(51,900).pdf"
-EXAMPLE_CODE = "09_" + EXAMPLE_DATE
+# 파일 이름 꼴 — 고르는 칸의 글자와 미리 보기. 미리 보기는 받기와 같은 naming.build_name 으로 만든다(글자가 어긋나지 않게)
+NAME_CHOICES = (
+    (naming.NAME_DATE_CODE, "(날짜) 번호_적요 — 기본"),
+    (naming.NAME_CODE_DATE, "번호_(날짜) 적요"),
+    (naming.NAME_DATE, "(날짜) 적요 — 번호 없음"),
+)
+EXAMPLE_ROW = {"cont": "09_2026년 사업단 정수기 임차료(9월)", "amt": 51900, "expDt": "2026-10-08"}
+
+
+def name_example(name_format: str) -> str:
+    return naming.build_name(EXAMPLE_ROW, {"owners": ["코웨이(주)"]}, name_format)[1]
 
 # 긴 입력줄이 화면 끝까지 늘어나면 읽기 어렵다
 FORM_MAX_WIDTH = 920
@@ -99,10 +108,13 @@ class SettingsPage(QWidget):
 
         # 파일 이름
         name_card = Card("파일 이름")
-        self.name_old = QCheckBox("이름 앞에 비목 번호를 붙이기 (끄면 날짜로 시작)")
-        self.name_old.setChecked(not cfg.name_date_first)
-        self.name_old.toggled.connect(self._save_name)
-        name_card.add(self.name_old)
+        self.name_format = QComboBox()
+        for value, text in NAME_CHOICES:
+            self.name_format.addItem(text, value)
+        index = self.name_format.findData(cfg.name_format)
+        self.name_format.setCurrentIndex(index if index >= 0 else 0)
+        self.name_format.currentIndexChanged.connect(self._save_name)
+        name_card.add(Field("이름 꼴", self.name_format))
         self.name_example = QLineEdit()
         self.name_example.setReadOnly(True)
         self.name_example.setFocusPolicy(Qt.NoFocus)
@@ -155,16 +167,8 @@ class SettingsPage(QWidget):
         buy_card.add(self.purchase_space)
         column.addWidget(buy_card)
 
-        # 일반청구 — 세금계산서 조회 팝업에는 산학협력단 전체 계산서가 다 떠서, 내 계산서수신메일로 걸러야 내 건만 보인다
-        # (담당자 설명 2026-10-13). 사람마다 다른 값이라 코드에 두지 않고 여기서 받는다.
-        claim_card = Card("일반청구", "세금계산서 · 카드 회의비 건을 ERP 에 채울 때 씁니다")
-        self.taxbill_email = QLineEdit(getattr(cfg, "taxbill_email", "") or "")
-        self.taxbill_email.setPlaceholderText("예: 홍길동@kangwon.ac.kr")
-        self.taxbill_email.editingFinished.connect(
-            lambda: self._save(taxbill_email=self.taxbill_email.text().strip()))
-        claim_card.add(Field(
-            "계산서수신메일", self.taxbill_email,
-            "세금계산서 조회 팝업의 '계산서수신메일' 에 넣을 내 메일. 비우면 메일 없이 거래처 사업자번호로만 조회합니다."))
+        # 일반청구 — 카드 회의비 건을 ERP 에 넣을 때 쓰는 명단. 세금계산서 종류의 '계산서수신메일' 칸은 그 종류와 함께 걷어냈다(2026-10-28)
+        claim_card = Card("일반청구", "카드 회의비 건을 ERP 에 넣을 때 씁니다")
         # 카드청구 회의비 — 회의록 참석자 중 학교 안 사람을 참여인력 · 내부참석자로 가르는 명단(담당자 2026-10-20). 실명이 든 파일이라 위치만 둔다
         self.participants = QLineEdit(getattr(cfg, "participants_file", "") or "")
         self.participants.setPlaceholderText("ERP '참여연구원 현황표' 엑셀 또는 PDF (Prn_PrjPartInfo)")
@@ -181,7 +185,23 @@ class SettingsPage(QWidget):
         self.participants_field.add_button(pick_part)
         self.participants_field.add_button(clear_part)
         claim_card.add(self.participants_field)
+        # 앱이 참여인력을 가릴 때 쓰는 명단(과제마다 기억한 ERP 참여인력 목록 + 이 명단 파일)을 엑셀로 꺼내 검토(담당자 2026-12-18
+        # "참여인력 명단 제가 다시 검토할 수 있게 파일을 주세요" — 실명 · 사번이 든 명단이라 저장소가 아니라 이 PC 에서 만든다)
+        review_row = QHBoxLayout()
+        self.review_part_button = QPushButton("참여인력 명단 엑셀로 받기")
+        self.review_part_button.setToolTip("카드 회의비 참석자를 나눌 때 앱이 쓰는 참여인력 명단 — 과제마다 ERP 참여인력선택 창에서 읽어 둔 목록과 "
+                                           "위 참여연구원 명단 파일을 엑셀 한 장으로 저장하고 엽니다")
+        self.review_part_button.clicked.connect(self._export_participants)
+        review_row.addWidget(self.review_part_button)
+        review_row.addStretch(1)
+        claim_card.add_layout(review_row)
         column.addWidget(claim_card)
+
+        # 출장증빙 — 출장자 이름마다 차량 연료(담당자 2026-11-10 "설정에서 연료 종류 설정할 수 있도록 기능추가")
+        from ..travel_fuel_card import TravelFuelCard
+        self.fuel_card = TravelFuelCard()
+        self.fuel_card.changed.connect(self.changed.emit)
+        column.addWidget(self.fuel_card)
 
         # 주차등록 로그인 정보 — 담당자 요청 2026-10-21: "주차등록 로그인 정보는 설정에서 입력하고 저장하는걸로"
         from ..parking_login import ParkingLoginCard
@@ -269,15 +289,14 @@ class SettingsPage(QWidget):
 
     # ── AI 플랫폼 ────────────────────────────────────────────────────
     def _build_ai_card(self, cfg: settings.Settings) -> Card:
-        """회의록 생성 · 일반청구에 쓸 AI 를 여기서 정한다(담당자 요청 2026-10-14). 로그인 상태도 여기서 본다.
+        """회의록 생성에 쓸 AI 를 여기서 정한다(담당자 요청 2026-10-14). 로그인 상태도 여기서 본다. 일반청구의 AI 읽기는 2026-10-28 걷어냈다.
 
         로그인은 그 플랫폼의 로그인 창에서 사람이 한다 — 앱은 창을 열어 주기만 하고 비밀번호는 어디에도 두지 않는다.
         """
-        self.ai_card = Card("AI 플랫폼", "회의록 생성 · 일반청구가 자료를 읽힐 AI", art="login")
+        self.ai_card = Card("AI 플랫폼", "회의록 생성이 자료를 읽힐 AI", art="login")
         self.ai_boxes: dict[str, QComboBox] = {}
         helps = {
             "minutes": "회의 자료를 읽고 회의록을 씁니다.",
-            "claim": "일반 지출 폴더의 [내용 읽기] 에 씁니다. 장학금은 명단 엑셀을 바로 읽어 AI 를 쓰지 않습니다.",
         }
         row = QHBoxLayout()
         row.setSpacing(16)
@@ -375,6 +394,10 @@ class SettingsPage(QWidget):
         if box is not None:
             box.setFocus()
 
+    def focus_sheet(self) -> None:
+        """회의록 생성의 외부참석자 줄 [설정 열기] 로 왔을 때 — 구글 시트 연동 칸을 보이게."""
+        self._scroll.ensureWidgetVisible(self.sheet_card, 0, 24)
+
     def _rebuild_shortcuts(self) -> None:
         from ... import shortcuts
         self.shortcut_button.setEnabled(False)
@@ -399,8 +422,8 @@ class SettingsPage(QWidget):
         if value != settings.load().out_root:
             self._save(out_root=value)
 
-    def _save_name(self, old: bool) -> None:
-        self._save(name_date_first=not old)
+    def _save_name(self, _index: int = 0) -> None:
+        self._save(name_format=self.name_format.currentData() or naming.NAME_DATE_CODE)
 
     def _browse_out_root(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "저장 폴더", self.out_root.text())
@@ -481,6 +504,37 @@ class SettingsPage(QWidget):
             f"남은 공간이 {purchase.size_text(free)} 뿐이라 여기에는 받지 않습니다 — 공간이 넉넉한 곳(네이버 MYBOX 등)을 고르세요"
             if free < purchase.reserve_for(home) else "")
 
+    def _export_participants(self) -> None:
+        """참여인력 명단을 엑셀로 — 바탕화면(없으면 사용자 폴더)에 '참여인력 명단_yymmdd.xlsx' 를 권하고 저장한 뒤 연다. 덮어쓰지 않게 이름을 고르게 한다."""
+        from ...claims import participants as part_mod
+        from ...navigate import load_projects
+        from ..folder_picker import desktops
+        path_setting = self.participants.text().strip()
+        names = {p.no: p.name for p in load_projects()[0]}
+        if not part_mod.review_rows(path_setting, names):
+            QMessageBox.information(self, "참여인력 명단", "앱에 남은 참여인력 명단이 아직 없습니다.\n\n카드 회의비를 ERP 에 한 번 넣으면 그 과제의 ERP 참여인력 목록을 "
+                                    "앱이 기억합니다. 참여연구원 명단 파일을 위에 넣어 두어도 그 파일의 사람이 함께 나옵니다.")
+            return
+        places = [d for d in desktops() if os.path.isdir(d)] or [os.path.expanduser("~")]
+        start = os.path.join(places[0], part_mod.review_name())
+        n = 2
+        while os.path.exists(start):
+            start = os.path.join(places[0], part_mod.review_name().replace(".xlsx", f"_{n}.xlsx"))
+            n += 1
+        path, _ = QFileDialog.getSaveFileName(self, "참여인력 명단 엑셀로 받기", start, "엑셀 (*.xlsx)")
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            count = part_mod.export_review(path, path_setting, names)
+        except Exception as error:  # noqa: BLE001 — 열려 있는 파일 · 권한 등
+            QMessageBox.warning(self, "참여인력 명단", f"엑셀을 만들지 못했습니다 — {error}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        QMessageBox.information(self, "참여인력 명단", f"{count}줄을 저장했습니다:\n{path}\n\n'어디서' 칸에 ERP 참여인력 목록(과제마다 · 읽은 때)인지 "
+                                "참여연구원 명단 파일인지 적혀 있습니다. ERP 목록은 카드 회의비를 넣을 때마다 새로 읽어 바뀝니다.")
+
     def _browse_participants(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "참여연구원 명단", self.participants.text(), "엑셀 · PDF (*.xlsx *.xlsm *.pdf)")
@@ -491,7 +545,7 @@ class SettingsPage(QWidget):
     def _refresh(self) -> None:
         cfg = settings.load()
         self._show_purchase_space(cfg)
-        self.name_example.setText(EXAMPLE_DATE if cfg.name_date_first else EXAMPLE_CODE)
+        self.name_example.setText(name_example(cfg.name_format))
         self.excel_field.set_error(
             "이 파일이 없습니다. 경로를 확인하세요." if cfg.excel_path and not os.path.exists(cfg.excel_path) else "")
         part = getattr(cfg, "participants_file", "") or ""

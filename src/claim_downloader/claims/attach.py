@@ -12,6 +12,9 @@ OS 파일 대화상자 없이 넣는 길이 Playwright 의 set_input_files 다 �
 from __future__ import annotations
 
 import os
+import re
+import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -41,6 +44,68 @@ CLICK_TEXT_JS = """(text) => {
 }"""
 
 ROW_COUNT_JS = "() => document.querySelectorAll('input[name=filechkKey]').length"
+# 파일등록 창의 거절 알림 — '첨부파일 저장 중 오류가 발생하였습니다.'(2026-12-14 실제). '파일명의 특수문자는 제거됩니다.' 는 거절이 아니다
+UPLOAD_REFUSED = re.compile(r"오류|실패|error", re.I)
+
+# 파일 이름 길이 — ERP 가 받아 준 것이 확인된 가장 긴 이름(2026-12-14 첨부만 다시 올리기 결의번호 316: CP949 115바이트 · UTF-8 147바이트 —
+# '2026-447 [지원금 신청]근로장학금_2026학년도 2학기 TA근로 (2026년 11월분)(자료구조기초및활용)_(이름_학번).pdf')까지만 그대로 올린다.
+# 그 이름의 줄은 앱의 [저장] 이 'Database 를 처리하던중 정의되지 않은 오류가 발생하였습니다.' 로 거절됐지만 담당자가 손으로 [저장] 을 다시 누르자
+# 같은 첨부 그대로 저장됐다(13:54 → 14:05) — Database 오류는 이름 길이 탓이 아니라 ERP 쪽 일시 오류였다(같은 이름이 한 번은 거절되고 한 번은 저장됨,
+# reattach 가 [저장] 을 다시 누른다). 그보다 긴 이름은 받아 주는지 모르니(정확한 한도는 모른다) 가운데 낱말을 덜어 낸 **사본**으로 올린다 — 폴더의 파일은 그대로다.
+NAME_LIMITS = (("cp949", 115), ("utf-8", 147))
+# 덜어 낼 낱말 — 대괄호 · 괄호 묶음은 통째로, 그 밖은 띄어쓰기 · 밑줄 사이 낱말 하나씩
+_TOKEN = re.compile(r"[(\[][^)\]]*[)\]]?|[^\s_(\[]+|[\s_]+")
+
+
+def _size(name: str, codec: str) -> int:
+    total = 0
+    for ch in name:
+        try:
+            total += len(ch.encode(codec))
+        except UnicodeEncodeError:     # CP949 에 없는 글자 — 넉넉히 셈
+            total += 3
+    return total
+
+
+def name_fits(name: str, limits=NAME_LIMITS) -> bool:
+    """ERP 가 받아 준 길이 안의 파일 이름인지."""
+    return all(_size(name, codec) <= limit for codec, limit in limits)
+
+
+def erp_name(name: str, used: set[str] | frozenset = frozenset(), limits=NAME_LIMITS) -> str:
+    """ERP 에 올릴 파일 이름 — 받아 준 길이 안이면 그대로. 넘으면 맨 앞 낱말(문서번호 '2026-447' 같은 것)과 뒤쪽(교과목 · 이름 · 학번 —
+    누구 것인지 알아보는 곳)을 두고 그 사이 낱말을 앞에서부터 덜어 낸다. 줄인 이름이 used(같은 줄에 먼저 올린 이름)와 겹치면 뒤에 _2 …
+    줄일 필요가 없는 이름은 겹쳐도 그대로 둔다(전처럼)."""
+    if name_fits(name, limits):
+        return name
+    stem, ext = os.path.splitext(name)
+    out = name
+    for n in range(1, 50):
+        tail = "" if n == 1 else "_%d" % n
+        out = _shorten(stem, ext, tail, limits)
+        if out.lower() not in used:
+            return out
+    return out
+
+
+def _shorten(stem: str, ext: str, tail: str, limits=NAME_LIMITS) -> str:
+    head_match = re.match(r"\S{1,15}(?=\s)", stem)
+    head = head_match.group(0) if head_match else ""
+    tokens = _TOKEN.findall(stem[len(head):])
+    joint = "_" if head else ""
+    while tokens:
+        body = "".join(tokens).strip(" _")
+        out = (head + joint + body if head and body else head or body) + tail + ext
+        if name_fits(out, limits):
+            return out
+        tokens.pop(0)
+        while tokens and not tokens[0].strip(" _"):
+            tokens.pop(0)
+    # 낱말로 안 되면 맨 앞 낱말 · 확장자만 두고 뒤에서부터 글자를 자른다
+    rest = head or stem
+    while rest and not name_fits(rest + tail + ext, limits):
+        rest = rest[:-1]
+    return (rest or "첨부") + tail + ext
 
 
 @dataclass
@@ -50,12 +115,21 @@ class AttachReport:
     uploaded: int = 0
     note: str = ""
     messages: list[str] = field(default_factory=list)
+    renamed: list[tuple[str, str]] = field(default_factory=list)     # (폴더의 파일 이름, ERP 에 올린 줄인 이름)
 
     def lines(self) -> list[str]:
         names = " · ".join(os.path.basename(f) for f in self.files) or "—"
-        if self.ok:
-            return [f"✓ 첨부 {self.uploaded}개 올림: {names}"]
-        return [f"✗ 첨부: {self.note or '올리지 못함'} ({names}) — '첨부' 로 직접 올려 주세요"]
+        out = [f"✓ 첨부 {self.uploaded}개 올림: {names}"] if self.ok else \
+            [f"✗ 첨부: {self.note or '올리지 못함'} ({names}) — '첨부' 로 직접 올려 주세요"]
+        out.extend(f"  · 이름이 길어 줄여 올림: {old} → {new}" for old, new in self.renamed)
+        return out
+
+    def review(self) -> str:
+        """'신청 전 확인할 것' 한 줄 — 줄여 올린 파일이 있을 때만."""
+        if not self.renamed:
+            return ""
+        return (f"파일 이름이 ERP 가 받는 길이보다 길어 {len(self.renamed)}개를 줄인 이름으로 올렸습니다(파일 내용 · 폴더의 파일은 그대로) — "
+                + " · ".join(new for _old, new in self.renamed))
 
 
 def attachable(paths: list[str]) -> list[str]:
@@ -104,9 +178,49 @@ def open_popup(page, frame, log: Callable[[str], None]):
         return None, (str(error).splitlines()[0][:120] if str(error) else "팝업이 열리지 않았습니다")
 
 
+SCRATCH_PREFIX = "coss_attach_"
+SCRATCH_KEEP = 6 * 3600     # 멈춘 첨부의 사본은 이만큼 지나면 치운다(초)
+
+
+def _sweep_scratch(now: float | None = None) -> None:
+    """앞에서 멈춘 첨부가 남긴 줄인 이름의 사본 폴더 — 오래된 것만 치운다(사람이 그 창에서 [업로드] 할 틈은 둔다)."""
+    now = time.time() if now is None else now
+    root = tempfile.gettempdir()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            if name.startswith(SCRATCH_PREFIX) and os.path.isdir(path) and now - os.path.getmtime(path) > SCRATCH_KEEP:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _closed(popup) -> bool:
+    try:
+        return bool(popup.is_closed())
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def close_popup(page, log: Callable[[str], None]) -> None:
+    """앞 시도에서 열린 채 남은 파일등록 창을 닫는다 — 창을 닫을 뿐 ERP 단추는 누르지 않는다. 다시 할 때(첨부만 다시 올리기) 올리지 않은 파일이
+    남은 창이면 open_popup 이 그 창을 쓰지 않고 멈추므로 먼저 치운다."""
+    try:
+        popup = find_popup(page.context, POPUP_PROBE_JS)
+    except Exception:  # noqa: BLE001 — 브라우저가 없거나 닫힘
+        return
+    if popup is not None:
+        close_stale(popup, log, "파일등록 창")
+
+
 def upload(page, frame, paths: list[str], log: Callable[[str], None],
            wait: Callable[[float], None] = time.sleep, messages: list[str] | None = None) -> AttachReport:
-    """파일들을 파일등록 팝업으로 올린다. 한 개씩 넣고 행이 생기는 것을 확인한 뒤 [업로드]."""
+    """파일들을 파일등록 팝업으로 올린다. 한 개씩 넣고 행이 생기는 것을 확인한 뒤 [업로드].
+    ERP 가 [업로드] 를 거절하면(창의 알림 '첨부파일 저장 중 오류가 발생하였습니다.') 창이 닫히기를 90초 기다리지 않고 그 알림을 까닭으로 돌려준다."""
     messages = messages if messages is not None else []
     files = attachable(list(paths))
     report = AttachReport(ok=False, files=files, messages=messages)
@@ -130,14 +244,24 @@ def upload(page, frame, paths: list[str], log: Callable[[str], None],
             pass
 
     popup.on("dialog", on_dialog)
+    _sweep_scratch()
+    scratch = ""      # 줄인 이름의 사본을 둘 임시 폴더 — 창이 닫힌 뒤 지운다(브라우저는 [업로드] 때 파일을 읽는다)
+    used: set[str] = set()
     try:
         if not wait_until(lambda: popup.evaluate(POPUP_PROBE_JS) is True, wait, tries=40):
             report.note = "팝업이 파일등록 화면이 아닙니다"
             return report
         for index, path in enumerate(files):
             rows_before = int(popup.evaluate(ROW_COUNT_JS))
+            name = erp_name(os.path.basename(path), used)
+            used.add(name.lower())
+            source = path
             try:
-                popup.set_input_files(FILE_INPUT_SELECTOR, path)
+                if name != os.path.basename(path):
+                    scratch = scratch or tempfile.mkdtemp(prefix=SCRATCH_PREFIX)
+                    source = os.path.join(scratch, name)
+                    shutil.copyfile(path, source)
+                popup.set_input_files(FILE_INPUT_SELECTOR, source)
             except Exception as error:  # noqa: BLE001
                 report.note = "파일을 넣지 못했습니다(%s): %s" % (os.path.basename(path), str(error).splitlines()[0][:80] if str(error) else "")
                 return report
@@ -145,13 +269,27 @@ def upload(page, frame, paths: list[str], log: Callable[[str], None],
             if not wait_until(lambda: int(popup.evaluate(ROW_COUNT_JS)) > rows_before, wait, tries=60):
                 report.note = "파일을 넣었는데 목록에 줄이 생기지 않음(%s)" % os.path.basename(path)
                 return report
-            log("  첨부 %d/%d: %s" % (index + 1, len(files), os.path.basename(path)))
+            if source != path:
+                report.renamed.append((os.path.basename(path), name))
+                log("  첨부 %d/%d: %s (이름이 길어 줄여 올림 — 원래 %d자)" % (index + 1, len(files), name, len(os.path.basename(path))))
+            else:
+                log("  첨부 %d/%d: %s" % (index + 1, len(files), name))
         clicked = popup.evaluate(CLICK_ID_JS, UPLOAD_BUTTON_ID)
         if not clicked.get("ok"):
             report.note = "[업로드] 를 누르지 못했습니다: " + str(clicked.get("why", ""))
             return report
-        if not wait_closed(popup, wait, seconds=90):
+        # 2026-12-14 실제: ERP 가 '첨부파일 저장 중 오류가 발생하였습니다.' 로 거절하면 창은 그대로 열려 있다 — 전에는 그래도 90초를 기다려
+        # 줄마다 1분 반을 헛기다렸다. 거절 알림이 오면 조금만 더 보고(알림 뒤 닫히는 화면일 수도 있다) 그 알림을 까닭으로 돌려준다
+        mark = len(messages)
+
+        def refused() -> str:
+            return next((m for m in messages[mark:] if UPLOAD_REFUSED.search(m)), "")
+
+        if not wait_until(lambda: _closed(popup) or bool(refused()), wait, tries=180, step=0.5):
             report.note = "[업로드] 를 눌렀지만 팝업이 닫히지 않음"
+            return report
+        if not _closed(popup) and not wait_closed(popup, wait, seconds=3):
+            report.note = "[업로드] 를 ERP 가 거절했습니다: " + refused()
             return report
         wait(0.5)
         after = file_count(frame)
@@ -167,3 +305,6 @@ def upload(page, frame, paths: list[str], log: Callable[[str], None],
             popup.remove_listener("dialog", on_dialog)
         except Exception:  # noqa: BLE001
             pass
+        # 중간에 멈췄으면 열린 창에서 사람이 [업로드] 를 누를 수 있다 — 그때 사본이 있어야 하므로 남겨 두고 다음 첨부 때 치운다(_sweep_scratch)
+        if scratch and (report.ok or _closed(popup)):
+            shutil.rmtree(scratch, ignore_errors=True)

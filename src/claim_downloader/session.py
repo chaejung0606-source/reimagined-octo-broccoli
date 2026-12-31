@@ -12,21 +12,17 @@ Playwright 동기 API 는 시작한 스레드에서만 써야 한다. 그래서 
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import re
 import time
 from pathlib import Path
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .claims import attach as claim_attach
 from .claims import form as claim_form
-from .claims import kinds as claim_kinds
-from .claims import payee as claim_payee
 from .claims import reattach as claim_reattach
-from .claims import record as claim_record
 from .claims import scholarship as claim_scholarship
-from .claims import taxbill as claim_taxbill
-from .claims import taxbill_run
+from .claims.skip import SKIP_CHOICE, SkipItem
 from . import archive, diagnose, erp, logout as logout_mod, naming, navigate, progress, project_folders, purchase, settings as settings_mod, skiplist
 from .reconcile import reconcile
 from .targets import Selection, select_targets
@@ -48,8 +44,39 @@ class BrowserClosed(RuntimeError):
     pass
 
 
+def _closed(page) -> bool:
+    try:
+        return page.is_closed()
+    except Exception:  # noqa: BLE001 — 브라우저가 끝났으면 닫힌 것
+        return True
+
+
+def _goto(page, url: str) -> None:
+    """page.goto — 'net::ERR_ABORTED; maybe frame was detached?' 은 불러오는 사이 그 화면이 스스로 다른 주소로 옮겨 간 것이라(ERP 첫 화면이
+    로그인 화면으로 넘김) 그 사이트에 와 있으면 연 것으로 본다. 아니면 한 번 더(2026-11-16 담당자 기록 — [ERP 열기] 가 오류 창으로 끝났다)."""
+    try:
+        page.goto(url, wait_until="domcontentloaded")
+        return
+    except Exception as error:  # noqa: BLE001
+        text = str(error)
+        if "ERR_ABORTED" not in text and "detached" not in text:
+            raise
+    try:
+        page.wait_for_timeout(1000)
+    except Exception:  # noqa: BLE001 — 창이 닫혔으면 아래 goto 가 알린다
+        pass
+    if not _closed(page) and _host(page.url) == _host(url):
+        return
+    page.goto(url, wait_until="domcontentloaded")
+
+
 def _host(url: str) -> str:
     return str(url or "").split("://", 1)[-1].split("/", 1)[0].lower()
+
+
+# 네이버 지도 길찾기 — 출장증빙(28절)의 자차 이동경로를 앱이 찾아오기 전에 그 화면을 실측한다(담당자 2026-10-27, 화면 구조 저장 셋째 사이트).
+NAVER_MAP_URL = "https://map.naver.com/p/directions"
+NAVER_MAP_HOSTS = ("map.naver.com", "m.map.naver.com")
 
 
 def _is_erp(page) -> bool:
@@ -93,11 +120,25 @@ class RunSummary:
     stopped: bool = False
     missing: list[dict] = field(default_factory=list)   # 엑셀 대조 누락
     unwanted: list[dict] = field(default_factory=list)  # 청구서출력이 없어 받지 않는 결의서 목록에 넣은 건(skiplist) — 실패가 아니다
+    skipped: list[dict] = field(default_factory=list)   # 받는 중 [이 건 넘기기] 로 넘긴 건 — 실패가 아니고 다음 받기에서 다시 받는다
     purchase: object = None                             # 구매요청(계약) 서류 결과(purchase.PurchaseSummary) — 그 줄이 있었을 때만
 
 
-# on_item(번호, 상태, 설명) — 상태: 'running' | 'done' | 'retry' | 'failed' | 'unwanted'(받지 않는 결의서 목록에 넣음)
+# on_item(번호, 상태, 설명) — 상태: 'running' | 'done' | 'retry' | 'failed' | 'unwanted'(받지 않는 결의서 목록에 넣음) | 'skipped'(넘김)
 ItemCallback = Callable[[int, str, str], None]
+
+# 상세화면이 멈춰 다시 로그인을 물을 때 띠에 [이 건 넘기기] 를 보인다(ui/pages/download.py — 물음에 SKIP_CHOICE 가 들 때만)
+DOWNLOAD_SKIP_NOTE = f" 이 건은 나중에 받으려면 {SKIP_CHOICE} — 로그인한 뒤 누르면 다음 건부터 받고, 넘긴 건은 다음 받기에서 다시 받습니다."
+SKIPPED_LOG = "      ↷ 넘김 — [이 건 넘기기] 를 눌렀습니다. 다음 받기에서 다시 받습니다"
+
+
+def _takes(fn, name: str) -> bool:
+    """fn 이 그 이름의 키워드를 받는지 — 받기 화면 조작(process)을 갈아 끼운 시험용 가짜는 should_skip 을 모를 수 있다."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is p.VAR_KEYWORD for p in params)
 
 
 def _has_own_dialog_handler(page) -> bool:
@@ -125,6 +166,7 @@ class ErpSession:
         self.archive_report: archive.ScanReport | None = None
         self._pw = None
         self._hidden = None                   # 주차 사이트 일(할인 적용 · 링크 · 내역)을 하는 보이지 않는 브라우저 — (browser, page)
+        self._map_hidden = None               # 옛 판의 보이지 않는 지도 브라우저 — 이제는 앱 브라우저의 네이버 지도 탭을 쓴다(_map_page)
         self.browser = None
         self.page = None
         # 사람이 브라우저를 쓰는 중인지(앱이 쉬거나 노란 띠 · 재로그인 띠에서 기다릴 때) — 앱의 브라우저 스레드가 바꾼다(ui/worker.py).
@@ -139,6 +181,12 @@ class ErpSession:
         self._left_dialogs: list = []
         # 대응자금 과제의 예산 탭 비목 차례(과제번호 → [[비목코드, 비목명], …]) — 브라우저를 여는 동안 한 번만 읽는다
         self._budgets: dict[str, list] = {}
+        # 미실측 창을 사람에게 넘기는 동안 그 창들의 화면 구조를 저절로 남긴다(screen_watch.py) — (Watch, 넘길 때의 ERP 작업 창)
+        self._watch = None
+        self._watch_main = None
+        # 받는 중 [이 건 넘기기](담당자 2026-12-21) — 넘길 건의 번호(download 의 targets 차례). 화면 스레드가 넣고(ui/worker.request_skip)
+        # 이 스레드가 기다리는 자리마다 본다(wants_skip). 번호로 두어, 누르는 사이 다음 건으로 넘어가도 다음 건을 넘기지 않는다.
+        self.skip_request: int | None = None
 
     # ── 준비 ─────────────────────────────────────────────────────────────
     def prepare(self) -> archive.ScanReport:
@@ -229,7 +277,7 @@ class ErpSession:
         self.page = self._context.new_page()
         # 새 창(회의록등록 · 입금처 같은 팝업)도 같은 묶음(context)이라 여기 하나로 모든 창의 확인 창을 받는다
         self.page.context.on("dialog", self._on_dialog)
-        self.page.goto(start_url or settings_mod.ERP_URL, wait_until="domcontentloaded")
+        _goto(self.page, start_url or settings_mod.ERP_URL)
         if start_url:
             return
         cfg = self._load_settings()
@@ -439,6 +487,7 @@ class ErpSession:
 
     def close(self) -> None:
         self._close_hidden()
+        self._close_map()
         try:
             if self.browser is not None:
                 self.browser.close()
@@ -454,14 +503,22 @@ class ErpSession:
 
     # ── 진단 ─────────────────────────────────────────────────────────────
     # 화면 구조 저장 업무(담당자 2026-10-21)가 고르는 사이트 — 이름 · 그 사이트의 창인지
-    SITES = {"erp": "ERP", "parking": "주차등록 사이트"}
+    SITES = {"erp": "ERP", "parking": "주차등록 사이트", "navermap": "네이버 지도"}
 
     def _site_finder(self):
-        """창 주소 → 'erp' · 'parking' · ''. 주차 사이트 주소는 설정에서 한 번만 읽는다."""
+        """창 주소 → 'erp' · 'parking' · 'navermap' · ''. 주차 사이트 주소는 설정에서 한 번만 읽는다."""
         from . import parking
         parking_url = getattr(self._load_settings(), "parking_url", "") or parking.DEFAULT_URL
         erp_host = _host(settings_mod.ERP_URL)
-        return lambda url: "erp" if _host(url) == erp_host else ("parking" if parking.is_site(url, parking_url) else "")
+
+        def site_of(url: str) -> str:
+            host = _host(url)
+            if host == erp_host:
+                return "erp"
+            if parking.is_site(url, parking_url):
+                return "parking"
+            return "navermap" if host in NAVER_MAP_HOSTS else ""
+        return site_of
 
     def open_sites(self) -> dict:
         """지금 앱 브라우저에 열린 사이트 — 화면 구조 저장 업무가 '이미 열려 있음 · 로그인됨' 을 보인다. 브라우저 스레드에서만 부른다.
@@ -470,7 +527,8 @@ class ErpSession:
         site_of = self._site_finder()
         sites = {site_of(p.url) for p in pages}
         erp_open = "erp" in sites
-        return {"browser": bool(pages), "erp": erp_open, "erp_login": erp_open and self.erp_logged_in, "parking": "parking" in sites}
+        return {"browser": bool(pages), "erp": erp_open, "erp_login": erp_open and self.erp_logged_in, "parking": "parking" in sites,
+                "navermap": "navermap" in sites}
 
     def show_erp(self) -> str:
         """화면 구조 저장 업무의 [ERP 열기] — 열린 ERP 창이 있으면 앞으로 가져오기만 한다(다시 불러오지 않아 로그인 · 띄운 화면이 그대로).
@@ -481,12 +539,29 @@ class ErpSession:
             return "이미 열린 ERP 창을 앞으로 가져왔습니다 — 다시 로그인하지 않아도 됩니다"
         if self.browser_open:
             page = self._live_page().context.new_page()
-            page.goto(settings_mod.ERP_URL, wait_until="domcontentloaded")
+            _goto(page, settings_mod.ERP_URL)
             self.page = page
         else:
             self.open_browser(start_url=settings_mod.ERP_URL)
         self.log("화면 구조 저장: ERP 를 열었습니다 — 로그인하고 실측할 화면을 띄운 뒤 저장하세요")
         return "ERP 를 열었습니다 — 로그인하고 실측할 화면을 띄운 뒤 [화면 구조 저장] 을 누르세요"
+
+    def show_navermap(self) -> str:
+        """화면 구조 저장 업무의 [네이버 지도 열기] — 열린 지도 창이 있으면 앞으로 가져오기만, 없으면 길찾기 화면을 새 탭(브라우저가 닫혀 있으면 첫 창)으로.
+        로그인은 필요 없다. 출발지 · 도착지 · 경로 고르기는 사람이 한다 — 앱은 열기만 하고 누르거나 값을 넣지 않는다."""
+        page = next((p for p in self._pages() if _host(p.url) in NAVER_MAP_HOSTS), None) if self.browser_open else None
+        if page is not None:
+            page.bring_to_front()
+            return "이미 열린 네이버 지도 창을 앞으로 가져왔습니다"
+        if self.browser_open:
+            page = self._live_page().context.new_page()
+            _goto(page, NAVER_MAP_URL)
+            page.bring_to_front()
+        else:
+            self.open_browser(start_url=NAVER_MAP_URL)
+        self.log("화면 구조 저장: 네이버 지도 길찾기를 열었습니다")
+        return ("네이버 지도 길찾기를 열었습니다 — 자동차 길찾기로 출발지 · 도착지를 넣고 경로 목록이 뜬 화면에서 "
+                "[화면 구조 저장] 을 누르세요")
 
     def capture_structure(self, site: str = "") -> Path:
         """지금 열린 화면의 창·프레임·입력 요소를 _화면구조.txt 로. 읽기만 한다(diagnose.py).
@@ -506,6 +581,138 @@ class ErpSession:
         count = sum(len(fr.get("elements", [])) for win in windows for fr in win["frames"])
         self.log("화면 구조 저장%s: 창 %d · 요소 %d개 → %s (모음 %d번째)" % (f"({label})" if label else "", len(windows), count, path, number))
         return path
+
+    # ── 미실측 창 저절로 남기기 (screen_watch.py) ─────────────────────────
+    def watch_screens(self, label: str) -> None:
+        """label 이 있으면 지금부터 ERP 팝업 창의 화면 구조를 저절로 남긴다(브라우저 스레드가 쉬는 틈 · 노란 띠에서 1초마다 screen_watch_tick),
+        빈 글이면 그만 — 그때 카드청구 작성 화면 프레임(붙은 증빙 모양)을 한 번 남긴다. 읽기만 한다(diagnose.py)."""
+        from . import screen_watch
+        if label:
+            self._watch, self._watch_main = screen_watch.Watch(label), self.page
+            self.log(f"화면 구조를 저절로 남깁니다 — {label} (창을 열고 넣는 동안 바뀔 때마다, 읽기만)")
+            return
+        watch, self._watch = self._watch, None
+        if watch is None:
+            return
+        try:
+            from .claims import card_erp
+
+            def card_frame(fr) -> bool:
+                try:
+                    return fr.evaluate(card_erp.PROBE_JS) is True
+                except Exception:  # noqa: BLE001
+                    return False
+            if self.browser_open and self._watch_main is not None and not self._watch_main.is_closed():
+                windows = diagnose.capture(self._watch_main.context, frame_kind=erp.frame_kind, pages=[self._watch_main], keep_frame=card_frame)
+                if any(win["frames"] for win in windows):
+                    self._save_watched(watch, windows, "작성 화면(넘긴 뒤)")
+        except Exception as error:  # noqa: BLE001 — 실측을 못 해도 넣기는 이어 간다
+            self.log("화면 구조를 저절로 남기지 못함: " + (str(error).splitlines()[0][:120] if str(error) else type(error).__name__))
+        self.log(f"화면 구조를 저절로 남기기 끝 — {watch.label}: {watch.count}개 남김"
+                 + (" · [로그 보내기] 를 누르면 함께 보냅니다" if watch.count else ""))
+
+    def _save_watched(self, watch, windows: list, what: str) -> None:
+        from . import screen_watch
+        report = diagnose.format_report(windows, target=f"{watch.label} · {what} — 앱이 저절로 남김")
+        if not screen_watch.save(report):
+            if not watch.note_full:
+                watch.note_full = True
+                self.log("화면 구조를 더 남기지 않습니다 — 보내지 않은 것이 많습니다. [로그 보내기] 를 눌러 주세요")
+            return
+        diagnose.append_to_book(settings_mod.structure_book_path(), report)
+        watch.done(watch.last)
+        elements = sum(len(fr.get("elements", [])) for win in windows for fr in win["frames"])
+        self.log("화면 구조 저절로 남김(%s · %s): 창 %d · 요소 %d개 (%d번째)" % (watch.label, what, len(windows), elements, watch.count))
+
+    def screen_watch_tick(self) -> None:
+        """1초마다(노란 띠에서 기다리는 동안) — ERP 팝업 창들의 모양이 새로 바뀌고 1초 그대로면 그 창들의 화면 구조를 남긴다.
+        확인 창이 떠 있는 동안은 화면 스크립트가 멈추므로 짧은 시간 제한으로 보고 못 읽으면 이번에는 건너뛴다."""
+        from . import screen_watch
+        watch = self._watch
+        if watch is None or watch.count >= screen_watch.MAX_CAPTURES or not self.browser_open:
+            return
+        site_of = self._site_finder()
+        main = self._watch_main
+        pages = [p for p in self._pages() if p is not main and site_of(p.url) == "erp"]
+        if not pages:
+            watch.last = None
+            return
+        signature = []
+        for page in pages:
+            for fr in page.frames:
+                try:
+                    handle = fr.wait_for_function(screen_watch.SIGNATURE_JS, timeout=1500)
+                    signature.append((page.url.split("?")[0], handle.json_value()))
+                except Exception:  # noqa: BLE001 — 확인 창 · 불러오는 중 — 다음 틈에
+                    return
+        signature = tuple(signature)
+        if not watch.ready(signature):
+            return
+        windows = diagnose.capture(pages[0].context, frame_kind=erp.frame_kind, pages=pages)
+        self._save_watched(watch, windows, f"팝업 {len(pages)}개")
+
+    # ── 증빙 창 자동 탐색 (claims/explore.py) ──────────────────────────────
+    def explore_evidence(self, code: str, project_no: str = ""):
+        """미실측 증빙 창(카드청구 청구구분 code)을 앱이 열어 보고 창마다 화면 구조를 남긴다 — 아무것도 저장하지 않는다.
+        담당자 2026-12-14 "학회 등록 창의 화면 구조 브라우저 열어줄테니깐 자동 탐색해주세요". 남긴 것은 [로그 보내기] 가 싣는다(screen_watch)."""
+        from .claims import card, card_erp, explore
+        if not self.browser_open:
+            raise BrowserClosed("브라우저가 닫혀 있습니다. 화면 구조 저장 ② 에서 ERP 를 열고 로그인하세요.")
+        report = explore.Report(code=str(code), name=card.REQ_DIV_NAMES.get(str(code), ""))
+        context = self.page.context
+        if navigate.logged_out(context):
+            report.stopped = "ERP 에 로그인돼 있지 않습니다 — 앱 브라우저에서 로그인한 뒤 다시 누르세요"
+            self.log("증빙 창 자동 탐색: " + report.stopped)
+            return report
+        project = self._project(project_no)
+        self.log(f"증빙 창 자동 탐색 시작 — 청구구분 ({code}) {report.name} · 과제 {project} (아무것도 저장하지 않습니다)")
+        _page, frame = card_erp.find_card_form(context)
+        usable = False
+        if frame is not None:
+            state = navigate._sheet_state(frame)
+            saved = bool(state.get("REQ_CNT")) or state.get("APPR_DIV_CD") == "40"
+            shown = navigate._evaluate(frame, claim_form.FRAME_VISIBLE_JS) is not False
+            usable = navigate.frame_project(frame) in ("", project) and not saved and shown
+        if not usable:
+            if navigate.list_frame(context, project) is None:
+                self.go_to_claims(project)
+            opened, note, _fresh = navigate.open_card_sheet(context, self.log, self._wait, project, replace_empty=True)
+            if not opened:
+                report.stopped = ("새 카드청구 화면을 띄우지 못했습니다 — " + note
+                                  + ". 위쪽 '청구서(카드)' 탭을 눌러 저장 전 카드청구 화면을 앞에 띄운 뒤 다시 누르세요")
+                self.log("증빙 창 자동 탐색: " + report.stopped)
+                return report
+
+        def snap(what: str, pages: list, keep_frame=None) -> bool:
+            return self._explore_snap(what, pages, keep_frame)
+
+        result = explore.run(context, str(code), lambda: card_erp.wait_for_card_form(context, self._wait, tries=8), self.log,
+                             self._wait, snap, self.should_stop)
+        self.log("증빙 창 자동 탐색 끝 — " + " / ".join(result.lines()[:1] + ([result.stopped] if result.stopped else []))
+                 + (" · [로그 보내기] 를 누르면 함께 보냅니다" if result.captures else ""))
+        return result
+
+    def _explore_snap(self, what: str, pages: list, keep_frame=None) -> bool:
+        """탐색 중 한 장면 — 그 창들(keep_frame 이면 그 프레임만)의 화면 구조를 _화면구조_자동.txt 와 모음에. 읽기만 한다(diagnose)."""
+        from . import screen_watch
+        pages = [p for p in pages if p is not None and not p.is_closed()]
+        if not pages:
+            return False
+        try:
+            windows = diagnose.capture(pages[0].context, frame_kind=erp.frame_kind, pages=pages, keep_frame=keep_frame)
+        except Exception as error:  # noqa: BLE001 — 닫히는 창 — 다음 장면으로
+            self.log("화면 구조를 읽지 못함(%s): %s" % (what, str(error).splitlines()[0][:120] if str(error) else type(error).__name__))
+            return False
+        if not any(win["frames"] for win in windows):
+            return False
+        report = diagnose.format_report(windows, target=f"증빙 창 자동 탐색 · {what} — 앱이 저절로 남김")
+        if not screen_watch.save(report):
+            self.log("화면 구조를 더 남기지 않습니다 — 보내지 않은 것이 많습니다. [로그 보내기] 를 눌러 주세요")
+            return False
+        diagnose.append_to_book(settings_mod.structure_book_path(), report)
+        elements = sum(len(fr.get("elements", [])) for win in windows for fr in win["frames"])
+        self.log("화면 구조 남김(%s): 창 %d · 요소 %d개" % (what, len(windows), elements))
+        return True
 
     # ── 로그인 뒤 청구서 화면까지 (navigate.py) ────────────────────────────
     def read_projects(self) -> list:
@@ -709,6 +916,120 @@ class ErpSession:
             self.log(line)
         return result
 
+    # ── 출장증빙 — 네이버 지도 최단거리(앱 브라우저의 네이버 지도 탭) ──────────────────
+    # 담당자 2026-11-10: "네이버지도 경로검색은 백그라운드에서 자동으로 돌아가기". 처음에는 보이지 않는 브라우저에서 했는데, 같은 날 담당자 PC 에서
+    # 네이버가 그 검색에 보안문자(ncaptcha)를 요구하고 결과를 비워 보냈다(사람이 앱 브라우저에서 띄운 길찾기는 됐다). 보안문자를 풀거나 피하지 않고,
+    # 앱 브라우저(보이는 창)의 네이버 지도 탭에서 한다 — 보안문자가 뜨면 사람이 그 창에서 풀고 앱은 기다린다(travel/navermap.py).
+    # 로그인이 없는 공개 지도라 넣는 값은 없다 — 검색 · 길찾기 주소로 열고 '거리우선' 하나만 누른다.
+    def _close_map(self) -> None:
+        hidden, self._map_hidden = self._map_hidden, None       # 옛 판이 띄운 보이지 않는 지도 브라우저가 남았으면
+        if hidden is not None:
+            try:
+                hidden[0].close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _map_page(self):
+        """앱 브라우저의 네이버 지도 탭 — 있으면 그것, 없으면 새 탭(브라우저가 닫혀 있으면 열고)."""
+        from .travel import navermap
+        page = next((p for p in self._pages() if _host(p.url) in NAVER_MAP_HOSTS), None) if self.browser_open else None
+        if page is None:
+            if self.browser_open:
+                page = self._live_page().context.new_page()
+                _goto(page, navermap.DIRECTIONS_URL)
+            else:
+                self.open_browser(start_url=NAVER_MAP_URL)
+                page = next((p for p in self._pages() if _host(p.url) in NAVER_MAP_HOSTS), None) or self._live_page()
+        try:
+            page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+        return page
+
+    def find_routes(self, legs: list, folder: Path) -> list:
+        """legs = [(출발지, 목적지, 이름표[, 그림 이름표])] — 구간마다 네이버 지도 거리우선 경로를 앱 브라우저의 네이버 지도 탭에서 찾아 folder 에 그림을 남긴다.
+        이름표는 기록에 남는 것이라 출장자 이름이 없고('출장자 1 가는 길'), 그림 이름표(없으면 이름표)는 그림 파일 이름 — 출장자 이름이 들어도 된다(28절).
+        못 하면 그 구간의 RouteResult.note(목적지를 못 찾으면 need_place). 사람에게 묻지 않는다 — 화면이 묻는다."""
+        from .travel import navermap
+        out = []
+        known = self._known_places()
+        before = dict(known)
+        waiting = False
+        for origin, goal, label, *rest in legs:
+            shot = rest[0] if rest and rest[0] else label
+            if waiting:
+                # 네이버 지도 창은 하나 — 앞 구간을 사람이 확인하고 찍은 뒤에 다음 구간을 띄운다
+                out.append(navermap.RouteResult(origin=origin, goal=goal, label=label, deferred=True))
+                continue
+            try:
+                page = self._map_page()
+                # 찍지 않고 길찾기를 띄워 둔 채 사람의 확인을 기다린다(담당자 2026-11-10 "사용자가 목적지를 확인하거나 틀리면 재설정해가지고
+                # 그 상태를 어플에서 캡쳐") — [이 경로로 찍기] 가 capture_route 로 찍는다
+                result = navermap.find_route(page, origin, goal, navermap.shot_path(Path(folder), shot), self.log,
+                                             wait=lambda s, page=page: page.wait_for_timeout(int(s * 1000)), label=label, known=known,
+                                             confirm=True)
+                waiting = result.pending
+            except Exception as error:  # noqa: BLE001 — 네이버에 닿지 못함 · 창을 닫음 등
+                result = navermap.RouteResult(origin=origin, goal=goal, label=label,
+                                              note="네이버 지도에 닿지 못했습니다: " + (str(error).splitlines()[0][:120] if str(error) else type(error).__name__))
+            for line in result.lines():
+                self.log(line)
+            out.append(result)
+        if known != before:
+            self._save_places(known)
+        return out
+
+    @staticmethod
+    def _known_places() -> dict:
+        """전에 네이버 지도에서 찾은 곳(settings.travel_places) — 깨졌으면 빈 것."""
+        import json
+        try:
+            data = json.loads(settings_mod.load().travel_places or "{}")
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        from .travel import navermap
+        # 열쇠(검색어)와 이름이 다른 기억은 버린다 — 2026-11-10 앞 판이 주변 가게('포랑 춘천점' · '호담')를 잘못 집어 기억했을 수 있다
+        return {k: v for k, v in data.items() if isinstance(v, dict) and {"name", "x", "y"} <= set(v)
+                and (v.get("found") or navermap.norm(v["name"]) == k or navermap.same_place(k, v["name"]))}
+
+    def _save_places(self, known: dict) -> None:
+        import json
+        settings_mod.update(travel_places=json.dumps(known, ensure_ascii=False))
+
+    def capture_route(self, folder: Path, label: str, shot: str = ""):
+        """사람이 보이는 브라우저에 띄운 네이버 지도 길찾기 화면을 찍는다 — 자동 찾기가 안 될 때. 열린 지도 창이 없으면 note 만.
+        label 은 기록에 남는 이름표(출장자 이름 없음), shot 은 그림 파일 이름표(없으면 label) — find_routes 와 같다."""
+        from .travel import navermap
+        page = next((p for p in self._pages() if _host(p.url) in NAVER_MAP_HOSTS), None) if self.browser_open else None
+        if page is None:
+            return navermap.RouteResult(label=label, note="네이버 지도 창이 없습니다 — [브라우저에서 직접] 으로 열고 거리우선 경로를 띄우세요")
+        try:
+            result = navermap.capture(page, navermap.shot_path(Path(folder), shot or label), label,
+                                      wait=lambda s: page.wait_for_timeout(int(s * 1000)))
+        except Exception as error:  # noqa: BLE001 — 찍는 사이 사람이 지도 창을 닫으면(TargetClosedError, 2026-11-25 담당자 기록) 오류 창 대신 까닭 한 줄
+            first = str(error).splitlines()[0][:120] if str(error) else type(error).__name__
+            closed = "closed" in first.lower() or _closed(page)
+            self.log("네이버 지도 화면을 찍지 못했습니다: " + first)
+            return navermap.RouteResult(label=label, note=("네이버 지도 창이 닫혀 찍지 못했습니다 — [네이버 지도 창 열기] 로 다시 띄운 뒤 찍으세요" if closed
+                                                           else "네이버 지도 화면을 찍지 못했습니다 — " + first))
+        if 0 < len(result.places) < 2:
+            self.log("네이버 지도 길찾기 주소에서 곳을 하나만 읽음: " + page.url.split("?")[0][:300])
+        if result.places:
+            # 사람이 띄운 길찾기의 출발지 · 목적지를 기억한다 — 다음에는 앱이 검색 없이 그 곳으로 길을 찾는다
+            known = self._known_places()
+            for place in result.places:
+                navermap.remember(known, place.name, place)
+            self._save_places(known)
+            self.log("네이버 지도 길찾기 주소에서 곳 %d개를 기억했습니다" % len(result.places))
+        else:
+            # 길찾기 주소의 꼴이 짐작과 다르면 — 다음에 고치게 주소의 길(물음표 앞)만 남긴다(곳 이름 · 좌표뿐, 사람 정보 없음)
+            self.log("네이버 지도 길찾기 주소에서 곳을 못 읽음: " + page.url.split("?")[0][:200])
+        for line in result.lines():
+            self.log(line)
+        return result
+
     def save_parking_screen(self, why: str, car: str = "") -> str:
         """창 없이 하던 일이 멈춘 화면의 모양을 _화면구조.txt · _화면구조_모음.txt 에 — 실측 전 화면이라 그 파일로 고친다.
         차량번호는 가린다(parking_screens.mask_cars). 남긴 파일 이름(못 남겼으면 '')."""
@@ -723,6 +1044,9 @@ class ErpSession:
             number = re.sub(r"\s+", "", car or "")
             if number:
                 report = report.replace(number, "(차량번호)")
+                tail = re.sub(r"\D", "", number)[-4:]
+                if len(tail) == 4:                  # 키패드 화면의 번호 칸에는 뒤 4자리만 보인다
+                    report = re.sub(r"(?<!\d)%s(?!\d)" % tail, "(번호)", report)
             report = parking_screens.mask_cars(report)
             path = settings_mod.structure_path()
             path.write_text(report, encoding="utf-8")
@@ -774,7 +1098,8 @@ class ErpSession:
         cfg = self._load_settings()
         return re.sub(r"\D", "", project_no or getattr(cfg, "project_no", "") or settings_mod.DEFAULT_PROJECT_NO)
 
-    def _duplicate_check(self, summary: str, project: str, ask, test_mode: bool, fallback=None) -> str:
+    def _duplicate_check(self, summary: str, project: str, ask, test_mode: bool, fallback=None, own_req_cnt: str = "",
+                         reattach: bool = True) -> str:
         """넣기 전 — 그 과제의 ERP 결의서내역에 대표적요가 같은 청구서가 있으면 묻는다. 멈추면 그 까닭, 이어 가면 ''.
 
         담당자 요청(2026-10-19): 앱에 넣은 이력보다 실제 ERP 내역에 같은 것이 있는지가 먼저다 — ERP 에서 지운 청구서를 앱 이력 때문에
@@ -800,9 +1125,14 @@ class ErpSession:
         self.log("ERP 결의서내역에 대표적요가 같은 청구서가 있습니다: " + found)
         # 보완요청 · 임시저장 청구서가 있으면 첨부만 다시 올리는 길을 띠에서 바로 — 담당자 2026-10-23 "보완요청 와서 첨부문서 수정해야 한다고 … 그냥 장학금
         # 청구하는 것처럼 파일만 다시 올려달라고"(이 띠에서 [ERP 에서 지운 뒤 다시] 를 읽고 막혔다). 글에 REATTACH_CHOICE 가 들면 화면이 그 단추를 보인다.
-        editable = any(any(w in str(r.get("state") or "") for w in claim_reattach.STATE_WORDS) for r in rows)
+        editable = reattach and any(any(w in str(r.get("state") or "") for w in claim_reattach.STATE_WORDS) for r in rows)
         hint = (f"첨부문서만 바꾸려는 것이면(보완요청 · 임시저장) {claim_reattach.REATTACH_CHOICE} — 값은 넣지 않고 청구내역 줄마다 첨부를 모두 지운 뒤 "
                 "폴더의 지금 파일을 올려 [저장] 합니다.\n") if editable else ""
+        if own_req_cnt and any(str(r.get("seq") or "") == own_req_cnt for r in rows):
+            # 앱이 넣다가 멈춘 이 청구서다(자동 로그아웃 · 앱 다시 켜기 · 같은 탭 자리에 다른 청구서를 띄움) — [계속] 하면 남은 건이 새 청구서로
+            # 갈라진다. 그 청구서를 띄우면 남은 건만 이어 넣는다(2026-11-16 검수 — 카드청구)
+            hint = (f"결의번호 {own_req_cnt} 는 앱이 넣다가 멈춘 이 청구서입니다 — 결의서내역에서 그 줄을 골라 [상세조회/변경] 으로 띄운 뒤 "
+                    "다시 누르면 남은 건만 이어 넣습니다(이때는 [멈추기]).\n") + hint
         if not ask(f"ERP 결의서내역에 대표적요 '{summary}' 청구서가 이미 있습니다 — {found}.\n" + hint
                    + "새 청구서로 또 넣으면 같은 지출이 두 번 청구됩니다. 다시 넣는 것이면 ERP 에서 그 청구서를 지운 뒤 다시 누르고, 이미 올린 폴더로 "
                    "시험하는 것이면 아래 [시험] 을 켜고 다시 누르세요.\n그래도 새 청구서에 넣으려면 [계속], 아니면 [멈추기]."):
@@ -841,331 +1171,17 @@ class ErpSession:
         _page, frame = claim_form.find_form(self.page.context)
         return frame is not None
 
-    def fill_claim(self, data: dict, dry_run: bool = True, project_no: str = "", folder: str = "", test_mode: bool = False,
-                   ask=None) -> claim_form.FillReport:
-        """일반청구 작성 화면에 값을 채운다(claims/form.py). 저장·신청은 사람이.
-        실제로 넣을 때는 먼저 그 과제의 ERP 결의서내역에서 적요가 같은 청구서를 찾고(_duplicate_check), 결의서 목록의 [일반청구] 로
-        새 청구서를 띄워 넣는다(_fresh_sheet). 시험이면 적요 앞에 [시험] 을 붙이고 중복 확인을 건너뛴다."""
-        if not self.browser_open:
-            raise BrowserClosed("브라우저가 닫혀 있습니다. 브라우저를 다시 여세요.")
-        if test_mode and not str(data.get("summary", "")).startswith(claim_scholarship.TEST_PREFIX.strip()):
-            data = dict(data, summary=claim_scholarship.TEST_PREFIX + str(data.get("summary", "")))
-        page, frame = claim_form.wait_for_form(self.page.context, log=self.log)
-        if not dry_run:
-            typed = self._typed_sheet(frame)
-            if typed:
-                report = claim_form.FillReport(dry_run=dry_run)
-                report.blocked = (f"작성 화면에 저장하지 않은 입력({' · '.join(typed)})이 있습니다 — 그 청구서를 [저장] 하거나 비운 뒤 다시 누르세요. "
-                                  "앱은 그 화면을 바꾸지 않습니다.")
-                self.log(report.blocked)
-                return report
-            project = self._project(project_no)
-
-            def history() -> str:
-                from .claims import record
-                before = record.previous(folder) if folder else None
-                return (f"이 폴더는 {before.get('when')} 에 적요 '{before.get('summary')}' 로 넣은 적이 있습니다."
-                        if before else "")
-
-            stop = self._duplicate_check(str(data.get("summary", "")), project, ask or (lambda _m: False), test_mode, history)
-            if stop:
-                report = claim_form.FillReport(dry_run=dry_run)
-                report.blocked = stop
-                return report
-            page, frame = self._fresh_sheet(page, frame, project)
-        if frame is None:
-            report = claim_form.FillReport(dry_run=dry_run)
-            report.blocked = ("일반청구 작성 화면을 찾지 못했습니다. 앱이 연 브라우저에서 결의서내역 → [일반청구] 를 눌러 "
-                              "새 청구서 화면을 띄운 뒤 다시 누르세요.")
-            self.log(report.blocked)
-            return report
-        wait = lambda seconds: page.wait_for_timeout(int(seconds * 1000))  # noqa: E731
-        report = claim_form.fill(frame, data, self.log, dry_run=dry_run, wait=wait)
-        if dry_run or report.blocked:
-            return report
-        # 칸을 다 넣었으면 팝업을 차례로 — 고르기·[확인] 은 사람(1차). 세금계산서 팝업을 사람이 닫을 때까지(최대 3분)
-        # 기다렸다가 입금처 팝업을 연다. 두 팝업을 한꺼번에 띄우면 어느 쪽부터 할지 헷갈리고, 같은 창 이름이면 서로 덮는다.
-        auto_pick, email = self._popup_options()
-        if claim_taxbill.wanted(data) and (claim_taxbill.query_for(data) or email):
-            report.taxbill = claim_taxbill.search(page, frame, data, self.log, wait=wait, auto_pick=auto_pick, email=email)
-            if report.taxbill.ok and not report.taxbill.picked:
-                popup = claim_payee.find_popup(page.context, claim_taxbill.POPUP_PROBE_JS)
-                was, self.hands_on = self.hands_on, True     # 사람이 팝업에서 고르는 동안 — ERP 확인 창이 브라우저에 보여야 한다
-                try:
-                    closed = popup is None or claim_payee.wait_closed(popup, wait)
-                finally:
-                    self.hands_on = was
-                if not closed:
-                    self.log("세금계산서 팝업이 아직 열려 있어 입금처 검색은 건너뜁니다 — 고른 뒤 [입금처 찾기] 를 누르세요")
-                    return report
-        if claim_payee.query_for(data):
-            report.payee = claim_payee.search(page, frame, data, self.log, wait=wait, auto_pick=auto_pick)
-        return report
-
-    def search_taxbill(self, data: dict) -> claim_taxbill.TaxbillReport:
-        """세금계산서 조회 팝업만 다시 — [선택] 을 눌러 열고 사업자번호로 조회한다(claims/taxbill.py). 고르기·[확인] 은 사람."""
-        if not self.browser_open:
-            raise BrowserClosed("브라우저가 닫혀 있습니다. 브라우저를 다시 여세요.")
-        page, frame = claim_form.wait_for_form(self.page.context, log=self.log)
-        if frame is None:
-            report = claim_taxbill.TaxbillReport(ok=False, note="일반청구 작성 화면을 찾지 못했습니다")
-            self.log(report.note)
-            return report
-        auto_pick, email = self._popup_options()
-        return claim_taxbill.search(page, frame, data, self.log, wait=lambda seconds: page.wait_for_timeout(int(seconds * 1000)),
-                                    auto_pick=auto_pick, email=email)
-
-    def search_payee(self, data: dict) -> claim_payee.PayeeReport:
-        """입금처 팝업만 다시 — 돋보기를 눌러 열고 거래처를 검색한다(claims/payee.py). 고르기·[확인] 은 사람."""
-        if not self.browser_open:
-            raise BrowserClosed("브라우저가 닫혀 있습니다. 브라우저를 다시 여세요.")
-        page, frame = claim_form.wait_for_form(self.page.context, log=self.log)
-        if frame is None:
-            report = claim_payee.PayeeReport(ok=False, note="일반청구 작성 화면을 찾지 못했습니다")
-            self.log(report.note)
-            return report
-        return claim_payee.search(page, frame, data, self.log, wait=lambda seconds: page.wait_for_timeout(int(seconds * 1000)),
-                                  auto_pick=self._popup_options()[0])
-
-    # ── 세금계산서 청구 이어 넣기 ───────────────────────────────────────
-    def fill_taxbill_claims(self, items: list[taxbill_run.TaxbillItem], dry_run: bool = True, test_mode: bool = False,
-                            ask=None, on_item=None) -> taxbill_run.TaxbillRunReport:
-        """청구 종류 '세금계산서' 폴더들을 하나씩 — 새 청구서 → 비목 · 증빙(세금계산서) → 조회 팝업(승인번호 → 사업자번호 + 수신메일) →
-        뜨면 골라 [확인] → 나머지 칸 → (사람) 청구종류 · 증빙 창 → 입금처 → 첨부 → [저장] → 다음 폴더. 조회 결과가 없으면 그 폴더는
-        '세금계산서 없음' 으로 건너뛰고 다음 폴더로(담당자 2026-10-22). [신청] 은 누르지 않는다.
-
-        ask(글) 은 노란 띠 — True 면 [계속], False 면 [멈추기](남은 폴더는 두고 끝). on_item(row, status, note) 은 폴더마다 화면에."""
-        ask = ask or (lambda _m: False)
-        on_item = on_item or (lambda _r, _s, _n: None)
-        if dry_run:
-            return taxbill_run.plan(items)
-        if not self.browser_open:
-            raise BrowserClosed("브라우저가 닫혀 있습니다. 브라우저를 다시 여세요.")
-        report = taxbill_run.TaxbillRunReport(dry_run=False)
-        self.log("세금계산서 청구 시작: %d개 폴더%s" % (len(items), " (시험)" if test_mode else ""))
-        for item in items:
-            if self.should_stop():
-                report.stopped = True
-                break
-            on_item(item.row, "erp", "")
-            result = self._fill_taxbill_item(item, test_mode, ask)
-            report.results.append(result)
-            on_item(item.row, result.status, result.note)
-            self.log("%s: %s%s" % (item.name, result.label, (" — " + result.note) if result.note else ""))
-            if result.status in ("stopped", "failed") and result.note.startswith(("브라우저", "작성 화면")):
-                report.blocked = result.note
-                report.stopped = True
-                break
-            if result.status == "stopped":
-                report.stopped = True
-                break
-        done = {r.row for r in report.results}
-        for item in items:
-            if item.row not in done:
-                on_item(item.row, "waiting", "")
-        return report
-
-    def _fill_taxbill_item(self, item: taxbill_run.TaxbillItem, test_mode: bool, ask) -> taxbill_run.ItemResult:
-        result = taxbill_run.ItemResult(item.row, item.name, "failed")
-        data = dict(item.data, evidence=claim_taxbill.EVIDENCE_TAXBILL)
-        if test_mode and not str(data.get("summary", "")).startswith(claim_scholarship.TEST_PREFIX.strip()):
-            data["summary"] = claim_scholarship.TEST_PREFIX + str(data.get("summary", ""))
-        wait = self._wait
-        page, frame = claim_form.wait_for_form(self.page.context, log=self.log)
-        typed = self._typed_sheet(frame)
-        if typed:
-            result.note = (f"작성 화면에 저장하지 않은 입력({' · '.join(typed)})이 있습니다 — 그 청구서를 [저장] 하거나 비운 뒤 다시 누르세요. "
-                           "앱은 그 화면을 바꾸지 않습니다.")
-            result.status = "stopped"
-            return result
-        project = self._project(item.project_no)
-        stop = self._duplicate_check(str(data.get("summary", "")), project, ask, test_mode,
-                                     lambda: (f"이 폴더는 {claim_record.previous(item.folder).get('when')} 에 넣은 적이 있습니다."
-                                              if claim_record.previous(item.folder) else ""))
-        if stop:
-            result.status, result.note = "stopped", stop
-            return result
-        page, frame = self._fresh_sheet(page, frame, project)
-        if frame is None:
-            result.status = "stopped"
-            result.note = "작성 화면을 찾지 못했습니다. 앱이 연 브라우저에서 결의서내역 → [일반청구] 를 눌러 새 청구서 화면을 띄운 뒤 다시 누르세요."
-            return result
-        # ① 비목 · 세목 · 증빙구분(세금계산서) — [선택] 이 보이게 된다
-        head = claim_form.fill(frame, data, self.log, dry_run=False, wait=wait, keys=("expCategory", "expDetail", "evidence"))
-        if head.blocked:
-            result.status, result.note = "stopped", head.blocked
-            return result
-        result.detail += [f"{'✓' if st.ok else '✗'} {st.label}: {st.value}" + (f" — {st.note}" if st.note else "") for st in head.steps]
-        # ② 세금계산서 조회 — 승인번호 → 사업자번호(+ 수신메일). 없으면 이 폴더는 건너뛴다
-        auto_pick, email = self._popup_options()
-        tb = claim_taxbill.search(page, frame, data, self.log, wait=wait, auto_pick=auto_pick, email=email)
-        result.detail += tb.lines()
-        if not tb.ok:
-            result.note = "세금계산서 팝업: " + (tb.note or "열지 못함")
-            return result
-        if tb.missing:
-            self._close_popup(page, claim_taxbill.POPUP_PROBE_JS)
-            result.status = "missing"
-            result.note = f"'{tb.query}' 로 조회했지만 결과가 없음 — 본부가 아직 등록하지 않았을 수 있습니다. 등록된 뒤 다시 넣으세요"
-            return result
-        if not tb.picked:
-            ok, why = self._ask_until(lambda: self._taxbill_attached(page, frame), ask, taxbill_run.TAXBILL_ASK + (f" ({tb.pick_note})" if tb.pick_note else ""))
-            if not ok:
-                result.status, result.note = "stopped", "세금계산서를 고르지 않음 — " + why
-                return result
-            result.detail.append("✓ 세금계산서: 사람이 골라 [확인]")
-        # ③ 나머지 칸 — 지출일자는 계산서가 채웠고, 금액 · 적요 · 결제방법 · 계좌
-        rest = claim_form.fill(frame, data, self.log, dry_run=False, wait=wait,
-                               keys=tuple(k for k, *_ in claim_form.FIELDS if k not in ("expCategory", "expDetail", "evidence")))
-        result.detail += [f"{'✓' if st.ok else '✗'} {st.label}: {st.value}" + (f" — {st.note}" if st.note else "") for st in rest.steps]
-        if rest.blocked:
-            result.status, result.note = "stopped", rest.blocked
-            return result
-        for st in rest.steps:
-            if not st.ok:
-                result.review.append(f"{st.label} 을 넣지 못함({st.note}) — ERP 에서 확인")
-        # ④ 청구종류 · 증빙 창 — 사람(미실측). 증빙이 붙었는지(#REQ_DIV_LNK)만 본다
-        div = str(data.get("claimDiv") or "물품구매 · 용역구매 등")
-        if not ask(taxbill_run.EVIDENCE_ASK.format(div=div)):
-            result.status, result.note = "stopped", "청구종류 · 증빙 창에서 멈춤"
-            return result
-        if not self._evidence_link(frame):
-            result.review.append("청구종류의 증빙(#REQ_DIV_LNK)이 붙지 않음 — [신청] 전에 증빙 창을 확인")
-        # ⑤ 입금처 — 거래처 팝업. 확실하면 앱이, 아니면 사람
-        if claim_payee.query_for(data):
-            pr = claim_payee.search(page, frame, data, self.log, wait=wait, auto_pick=auto_pick)
-            result.detail += pr.lines()
-            picked = bool(pr.ok and pr.picked)
-        else:
-            picked = False
-        if not picked:
-            ok, why = self._ask_until(lambda: self._payee_filled(frame), ask, taxbill_run.PAYEE_ASK)
-            if not ok:
-                result.status, result.note = "stopped", "입금처를 고르지 않음 — " + why
-                return result
-        # ⑥ 첨부 — AI 가 고른 폴더 파일. 없거나 못 올리면 사람
-        files = item.attachments()
-        if files:
-            messages: list[str] = []
-            at = claim_attach.upload(page, frame, files, self.log, wait=wait, messages=messages)
-            result.detail += at.lines()
-            if not at.ok and not ask(taxbill_run.ATTACH_ASK + (f" ({at.note})" if at.note else "")):
-                result.status, result.note = "stopped", "첨부에서 멈춤"
-                return result
-        else:
-            result.review.append("첨부할 파일을 폴더에서 찾지 못해 올리지 않음 — [신청] 전에 첨부")
-        # ⑦ [저장](임시저장) — [신청] 은 사람
-        sr = self.save_claim_draft()
-        result.detail += sr.lines()
-        if not sr.ok:
-            result.status = "stopped"
-            result.note = "임시저장이 안 됨 — " + (sr.note or " · ".join(sr.messages) or "ERP 에서 [저장] 을 직접 누른 뒤 다음 폴더를 다시 넣으세요")
-            return result
-        result.status = "saved"
-        result.req_cnt = str((sr.after or {}).get("REQ_CNT") or "")
-        if not test_mode:
-            try:
-                claim_record.remember(item.folder, data, kind=claim_kinds.TAXBILL)
-            except Exception as error:  # noqa: BLE001 — 기록을 못 남겨도 저장은 됐다
-                self.log("채운 기록을 남기지 못했습니다: %s" % (str(error).splitlines()[0] if str(error) else type(error).__name__))
-        return result
-
-    def _ask_until(self, check, ask, message: str, tries: int = 3) -> tuple[bool, str]:
-        """노란 띠로 묻고 [계속] 뒤 check() 가 참이면 이어 간다. 세 번까지."""
-        for _ in range(tries):
-            if not ask(message):
-                return False, "멈춤"
-            if check():
-                return True, ""
-            message = "아직 되지 않았습니다. " + message
-        return False, "세 번 물어도 되지 않음"
-
-    def _taxbill_attached(self, page, frame) -> bool:
-        """작성 화면에 계산서가 붙었는지(#TAXBILL_SEQ_NO) — 사람이 팝업에서 고른 뒤."""
-        try:
-            state = claim_form.read_state(frame, ["TAXBILL_SEQ_NO"])
-            if (state.get("TAXBILL_SEQ_NO") or {}).get("value"):
-                return True
-        except Exception:  # noqa: BLE001
-            pass
-        popup = claim_payee.find_popup(page.context, claim_taxbill.POPUP_PROBE_JS)
-        return popup is None and self._taxbill_date_set(frame)
-
-    @staticmethod
-    def _taxbill_date_set(frame) -> bool:
-        try:
-            return bool((claim_form.read_state(frame, ["EXP_DT"]).get("EXP_DT") or {}).get("value"))
-        except Exception:  # noqa: BLE001
-            return False
-
-    @staticmethod
-    def _payee_filled(frame) -> bool:
-        try:
-            return bool((claim_form.read_state(frame, ["RCV_NM"]).get("RCV_NM") or {}).get("value"))
-        except Exception:  # noqa: BLE001
-            return False
-
-    @staticmethod
-    def _evidence_link(frame) -> bool:
-        from .claims import card_erp
-        return bool(card_erp._link(frame, "REQ_DIV_LNK"))
-
-    def _close_popup(self, page, probe_js: str) -> None:
-        """앱이 연 팝업 창을 닫는다(창 닫기 — ERP 단추가 아니다). 세금계산서가 없을 때 다음 폴더로 가기 전에."""
-        popup = claim_payee.find_popup(page.context, probe_js)
-        if popup is None:
-            return
-        try:
-            popup.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _popup_options(self) -> tuple[bool, str]:
-        """팝업 설정 — (결과가 확실하면 앱이 고르나, 세금계산서 조회에 넣을 계산서수신메일)."""
-        cfg = self._load_settings()
-        return bool(getattr(cfg, "claim_auto_pick", True)), str(getattr(cfg, "taxbill_email", "") or "").strip()
-
-    def save_claim_draft(self) -> claim_form.SaveReport:
-        """일반청구 [저장](임시저장)을 누른다. ERP 가 띄우는 알림·확인 창은 글을 모으고 넘긴다. 신청은 누르지 않는다."""
-        if not self.browser_open:
-            raise BrowserClosed("브라우저가 닫혀 있습니다. 브라우저를 다시 여세요.")
-        page, frame = claim_form.wait_for_form(self.page.context, log=self.log)
-        if frame is None:
-            report = claim_form.SaveReport(ok=False)
-            report.note = "일반청구 작성 화면을 찾지 못했습니다. 채운 화면이 그대로 열려 있는지 확인하세요."
-            self.log(report.note)
-            return report
-        saved_no = claim_form.saved_sheet(claim_form.read_state(frame, ["REQ_CNT", "APPR_DIV_CD"]))
-        if saved_no:
-            # 이미 저장된 청구서 — [임시저장] 을 두 번 누르거나 다른 청구서가 떠 있으면 줄이 하나 더 생긴다
-            report = claim_form.SaveReport(ok=False)
-            report.note = (f"이 화면은 이미 임시저장된 청구서입니다(결의번호 {saved_no}). 다시 누르면 줄이 하나 더 생겨 누르지 않았습니다. "
-                           "ERP 의 청구내역 표에서 저장된 것을 확인하세요.")
-            self.log(report.note)
-            return report
-        messages: list[str] = []
-
-        def on_dialog(dialog) -> None:
-            messages.append(dialog.message.strip())
-            self.log("ERP 알림: %s" % dialog.message.strip())
-            try:
-                dialog.accept()
-            except Exception:  # noqa: BLE001 — 이미 닫힌 창
-                pass
-
-        page.on("dialog", on_dialog)
-        try:
-            return claim_form.save_draft(frame, self.log, messages,
-                                         wait=lambda seconds: page.wait_for_timeout(int(seconds * 1000)))
-        finally:
-            page.remove_listener("dialog", on_dialog)
+    def _auto_pick(self) -> bool:
+        """팝업(소득자 · 국적)에서 결과가 하나로 확실하면 앱이 고르나 — 일반청구 화면의 [팝업 자동 선택]."""
+        return bool(getattr(self._load_settings(), "claim_auto_pick", True))
 
     # ── 첨부만 다시 올리기 ───────────────────────────────────────────────
     def reattach_files(self, plan, dry_run: bool = True, ask=None, on_row=None) -> claim_reattach.ReattachReport:
         """이미 있는 청구서(임시저장 · 보완요청)의 청구내역 줄마다 첨부문서를 지우고 폴더 파일로 다시 붙여 [저장](claims/reattach.py,
         담당자 2026-10-23). 결의서내역에서 대표적요가 같은 그 청구서를 찾아 [상세조회/변경] 으로 띄운다(navigate.open_saved_sheet). [신청] 은 사람.
 
-        ask(문구) 는 실측 전 단계(줄 다시 열기 · '삭제')가 기대대로 안 될 때 사람에게 — True 면 [계속], False 면 [멈추기]."""
+        ask(문구) 는 시작 전 한 번 — 어느 줄에도 붙지 않는 개별증빙이 있을 때(아직 아무것도 바꾸지 않았을 때). True 면 [계속], False 면 [멈추기].
+        넣는 중에는 묻지 않는다 — 한 줄이 안 되면 claims/reattach 가 그 줄을 다시 해 보고 그래도 안 되면 그 줄만 '실패' 로 두고 다음 줄로 간다(2026-12-14)."""
         ask = ask or (lambda _m: False)
         if dry_run:
             return claim_reattach.run(None, None, plan, self.log, ask=ask, dry_run=True)
@@ -1180,8 +1196,9 @@ class ErpSession:
                               "앱은 그 화면을 바꾸지 않습니다.")
             self.log(report.blocked)
             return report
+        seq = getattr(plan, "seq", "")
         page, frame, row, why = navigate.open_saved_sheet(self.page.context, project, plan.summary, self.log, self._wait,
-                                                          states=claim_reattach.STATE_WORDS)
+                                                          states=claim_reattach.STATE_WORDS, seq=seq)
         if frame is None and not getattr(plan, "project_no", "") and "청구서가 없습니다" in why:
             # 폴더에 과제가 없어 마지막에 고른 과제에서 찾았는데 없다 — 오늘이 과제기간에 든 다른 과제의 결의서내역도 차례로 본다
             # (담당자 실제 2026-10-23 17:18: 마지막 과제 202409710003(대응자금)에서 '없습니다' 로 멈췄는데 청구서 223 은 202408470003 에 있었다)
@@ -1190,7 +1207,7 @@ class ErpSession:
                     continue
                 self.log(f"과제 {project} 의 결의서내역에 없어 과제 {other} 도 봅니다 (폴더에 과제가 비어 있음 — ② 의 과제 칸에서 고르면 그 과제에서 바로 찾습니다)")
                 page, frame, row, why2 = navigate.open_saved_sheet(self.page.context, other, plan.summary, self.log, self._wait,
-                                                                   states=claim_reattach.STATE_WORDS)
+                                                                   states=claim_reattach.STATE_WORDS, seq=seq)
                 if frame is not None:
                     project = other
                     break
@@ -1301,22 +1318,25 @@ class ErpSession:
             return claim_scholarship.run(
                 page, frame, job, self.log, ask=ask or (lambda _m: False),
                 wait=lambda seconds: page.wait_for_timeout(int(seconds * 1000)), messages=messages,
-                should_stop=self.should_stop, on_person=on_person, dry_run=dry_run, auto_pick=self._popup_options()[0],
+                should_stop=self.should_stop, on_person=on_person, dry_run=dry_run, auto_pick=self._auto_pick(),
                 open_sheet=open_sheet)
         finally:
             page.remove_listener("dialog", on_dialog)
 
     # ── 카드 ─────────────────────────────────────────────────────────────
-    def card_members(self, job) -> list:
-        """참여연구원 명단 — 설정의 파일, 없으면 카드 폴더 · 그 위 폴더의 '참여연구원 …' 엑셀 · PDF. 없으면 [] (참석자는 모두 내부참석자로)."""
+    def card_members(self, job, project: str = "") -> list:
+        """참여인력 명단 — 지난번 넣을 때 읽어 둔 그 과제의 ERP 참여인력 목록(지금 것이라 먼저) + 설정의 참여연구원 명단 파일(없으면 카드 폴더 · 그 위 폴더).
+        둘 다 없으면 [] (학교 안 사람은 내부참석자로 보고, 넣을 때 ERP 참여인력 목록으로 다시 나눈다)."""
         import os
         from .claims import participants
         folder = getattr(job, "folder", "") or ""
         path = participants.find_file(str(getattr(self._load_settings(), "participants_file", "") or ""),
                                       folder, os.path.dirname(folder))
-        members = participants.read(path) if path else []
-        self.log("참여연구원 명단: %s" % (f"{os.path.basename(path)} — {len(members)}명" if path else "없음 (설정 → 일반청구에서 고르세요)"))
-        return members
+        from_file = participants.read(path) if path else []
+        from_erp, at = participants.remembered(self._project(project))
+        self.log("참여인력 명단: 파일 %s · ERP 참여인력 목록 %s" % (f"{os.path.basename(path)} {len(from_file)}명" if path else "없음",
+                                                       f"{len(from_erp)}명({at} 읽음)" if from_erp else "아직 없음"))
+        return participants.merged(from_erp, from_file)
 
     def fill_card(self, job, sheet_index: int, dry_run: bool = True, ask=None, on_item=None, project_no: str = "",
                   test_mode: bool = False):
@@ -1326,7 +1346,7 @@ class ErpSession:
         새 카드청구 화면을 띄운다(담당자 허락 2026-10-20, 설정 auto_new_sheet). 못 띄우면 사람에게 띄우게 묻는다."""
         from .claims import card_erp
         sheet = job.sheets[sheet_index]
-        members = self.card_members(job)
+        members = self.card_members(job, project_no)
         summary = card_erp.main_summary(sheet, test_mode)
         if dry_run:
             return card_erp.run(None, None, job, sheet, self.log, ask=lambda _m: False, dry_run=True, members=members, test_mode=test_mode)
@@ -1338,30 +1358,68 @@ class ErpSession:
         auto = bool(getattr(self._load_settings(), "auto_new_sheet", True))
         report = card_erp.CardReport(dry_run=False, summary=summary)
         page, frame = card_erp.wait_for_card_form(context, self._wait, tries=4)
+        note = ""                                    # 앱이 카드청구 화면을 못 띄운 까닭 — 노란 띠에 보인다
         continuing = False
         if frame is not None and navigate.frame_project(frame) in ("", project):
             own, why = card_erp.sheet_owner(frame, sheet, summary)
             continuing = own and why != "새 카드청구서"
+        if not continuing and sheet.req_cnt and not test_mode and any(i.status == "saved" for i in sheet.items):
+            # 앱이 넣다가 멈춘 이 청구서 — 결의서내역에서 앱이 띄워 남은 결제 건부터 이어 넣는다(담당자 2026-12-14 "그냥 이어서 안됐던 부분에서
+            # 이어서 시작할 수도 있음"). ERP 에서 지웠으면(결의서내역에 없음) 저장 기록을 지우고 처음부터 넣을지 묻는다
+            opened, gone = self._open_own_card_sheet(frame, sheet, summary, project)
+            if opened is not None:
+                page, frame = opened
+                continuing = True
+            elif gone:
+                done = sum(1 for i in sheet.items if i.status == "saved")
+                if not ask(f"앱 기록에는 결의번호 {sheet.req_cnt} 에 결제 {done}건을 임시저장했다고 남아 있지만 ERP 결의서내역에 그 청구서가 없습니다.\n"
+                           f"ERP 에서 지웠으면 [계속] — 저장 기록을 지우고 결제 {len(sheet.items)}건을 처음부터 새 카드청구서에 넣습니다. 아니면 [멈추기]."):
+                    report.blocked = f"결의번호 {sheet.req_cnt} 청구서가 결의서내역에 없어 멈춤 — 앱 기록과 ERP 가 다릅니다"
+                    self.log("카드청구 멈춤 — " + report.blocked)
+                    return report
+                count = card_erp.forget_sheet(job, sheet)
+                self.log(f"카드청구 저장 기록을 지웠습니다 — ERP 에 그 청구서가 없어 결제 {count}건까지 처음부터 넣습니다")
         if not continuing:
-            stop = self._duplicate_check(summary, project, ask, test_mode, lambda: card_erp.record_warning(job, sheet))
+            stop = self._duplicate_check(summary, project, ask, test_mode, lambda: card_erp.record_warning(job, sheet),
+                                         own_req_cnt=sheet.req_cnt, reattach=False)
             if stop:
                 report.blocked = stop
                 self.log("카드청구 멈춤 — " + stop)
                 return report
             if auto:
-                page, frame = self._fresh_card_sheet(page, frame, project)
+                page, frame, note = self._fresh_card_sheet(page, frame, project)
+                if frame is not None and "저장하지 않은 입력" in note and not self._warn_unsaved_line(frame, sheet, ask):
+                    report.blocked = "카드청구 화면에 [저장] 하지 않은 줄이 있어 멈춤 — 그 줄을 ERP 에서 [저장] 하거나 지운 뒤 다시 누르세요"
+                    self.log("카드청구 멈춤 — " + report.blocked)
+                    return report
+                if frame is not None and "저장하지 않은 입력" in note:
+                    # 사람이 그 줄을 [저장] 했으면 화면이 다시 열려 다른 청구서가 된다 — 이제 저장하지 않은 입력이 없으니 새 카드청구 화면을 앱이 띄운다
+                    found_page, found = card_erp.wait_for_card_form(context, self._wait, tries=4)
+                    if found is not None:
+                        page, frame = found_page, found
+                    try:
+                        mine = card_erp.sheet_owner(frame, sheet, summary)[0]
+                    except Exception:  # noqa: BLE001 — 화면이 다시 열리는 중이면 한 번 더 띄워 본다
+                        mine = False
+                    if not mine:
+                        page, frame, note = self._fresh_card_sheet(page, frame, project)
         if frame is None:
-            # 앱이 못 띄웠거나(설정에서 끔 · 저장하지 않은 입력) — 결의서 목록까지는 앱이 가고, [카드청구] 는 사람이
-            if navigate.list_frame(context, project) is None:
+            # 앱이 못 띄웠거나(설정에서 끔 · 저장하지 않은 입력 · 로그인 화면) — 결의서 목록까지는 앱이 가고, [카드청구] 는 사람이.
+            # 띠에 못 띄운 까닭을 적고, 사람이 띄우지 않고 [계속] 만 눌러도 앱이 한 번 더 띄워 본다(로그인한 뒤 · ERP 가 느렸을 때)
+            if navigate.list_frame(context, project) is None and not navigate.logged_out(context):
                 self.go_to_claims(project)
             for _ in range(3):
-                if not ask("카드청구 작성 화면이 없습니다. 앱이 연 브라우저의 결의서내역에서 [카드청구] 를 눌러 카드청구 화면을 띄운 뒤 [계속]."):
+                why = f"앱이 카드청구 화면을 띄우지 못했습니다 — {note}\n" if note else ""
+                if not ask(why + "카드청구 작성 화면이 없습니다. 앱이 연 브라우저의 결의서내역에서 [카드청구] 를 눌러 카드청구 화면을 띄운 뒤 [계속]."
+                           + (" 그냥 [계속] 을 누르면 앱이 한 번 더 띄워 봅니다." if auto else "")):
                     break
                 page, frame = card_erp.wait_for_card_form(context, self._wait, tries=8)
+                if frame is None and auto:
+                    page, frame, note = self._fresh_card_sheet(page, frame, project)
                 if frame is not None:
                     break
         if frame is None:
-            report.blocked = "카드청구 작성 화면을 찾지 못했습니다 — 결의서내역에서 [카드청구] 를 눌러 띄운 뒤 다시 누르세요."
+            report.blocked = "카드청구 작성 화면을 찾지 못했습니다" + (f"({note})" if note else "") + " — 결의서내역에서 [카드청구] 를 눌러 띄운 뒤 다시 누르세요."
             self.log(report.blocked)
             return report
         shown = navigate.frame_project(frame)
@@ -1387,9 +1445,20 @@ class ErpSession:
             report = card_erp.run(page, frame, job, sheet, self.log, ask=ask,
                                   wait=lambda seconds: page.wait_for_timeout(int(seconds * 1000)), messages=messages,
                                   should_stop=self.should_stop, on_item=on_item, dry_run=False, members=members,
-                                  test_mode=test_mode, find_frame=lambda: card_erp.find_card_form(context))
+                                  test_mode=test_mode, find_frame=lambda: card_erp.find_card_form(context),
+                                  watch=self.watch_screens)
         finally:
             page.remove_listener("dialog", on_dialog)
+            self.watch_screens("")
+        if report.part_list:
+            # 다음 미리 보기가 참여인력을 가리게 — 시험으로 넣었어도 목록은 진짜 ERP 목록이다
+            try:
+                from .claims import participants
+                kept = participants.remember_list(project, report.part_list)
+                if kept:
+                    self.log(f"ERP 참여인력 목록 {kept}명을 과제 {project} 의 것으로 기억 — 다음 미리 보기부터 참여인력을 가립니다")
+            except Exception as error:  # noqa: BLE001 — 못 남겨도 넣은 것은 그대로
+                self.log("ERP 참여인력 목록을 기억하지 못했습니다: %s" % (str(error).splitlines()[0] if str(error) else type(error).__name__))
         if not test_mode:
             try:
                 card_erp.record_sheet(job, sheet, report)
@@ -1397,18 +1466,83 @@ class ErpSession:
                 self.log("카드청구 기록을 남기지 못했습니다: %s" % (str(error).splitlines()[0] if str(error) else type(error).__name__))
         return report
 
+    def _warn_unsaved_line(self, frame, sheet, ask) -> bool:
+        """새 카드청구 화면에 [저장] 하지 않은 줄(증빙까지 붙은)이 남아 있으면 한 번 알린다 — 사람이 그 화면에서 하던 줄일 수 있다
+        (2026-12-15 실제: 담당자가 회의록등록까지 저장해 둔 줄이 남은 화면에 앱이 다른 청구서를 넣기 시작했다). 앱이 이 청구서를 넣다 멈춘
+        자리면(결제 건이 '멈춤') 앱이 하던 줄이라 묻지 않는다. [계속] 이면 그 화면에 넣는다 — 앱이 결제 건을 고르면 그 입력은 바뀐다."""
+        from .claims import card_erp
+        if any(item.status == "stopped" for item in sheet.items):
+            return True
+        link = card_erp._link(frame, "REQ_DIV_LNK")
+        if not link:
+            return True
+        self.log("카드청구 화면에 [저장] 하지 않은 줄이 있음 — 증빙이 붙어 있음")
+        return ask(f"카드청구 화면에 아직 [저장] 하지 않은 줄이 있습니다(붙은 증빙: '{link[:40]}'). 그 줄을 마저 넣으려면 ERP 에서 [저장] 한 뒤, "
+            "버리려면 그대로 [계속] — 앱이 이 화면에 이 청구서의 결제 건을 넣습니다(남은 줄 입력은 바뀝니다).")
+
+    def _open_own_card_sheet(self, frame, sheet, summary: str, project: str):
+        """멈춘 이 카드청구서를 결의서내역에서 골라 [상세조회/변경] 으로 띄운다 — ((창, 프레임) 또는 None, 결의서내역에 없음).
+        결의번호로 먼저, 없으면 대표적요로(숨은 결의번호가 목록의 결의번호와 다를 수 있다 — 26절). 저장하지 않은 입력이 있는 다른 화면은 바꾸지 않는다."""
+        from .claims import card_erp
+        if frame is not None:
+            state = navigate._sheet_state(frame)
+            if not (state.get("REQ_CNT") or state.get("APPR_DIV_CD") == "40") and navigate.typed_fields(state):
+                self.log("멈춘 카드청구서를 앱이 띄우지 않음 — 카드청구 화면에 저장하지 않은 입력이 있습니다")
+                return None, False
+        context = self.page.context
+        self.log(f"앱이 넣다가 멈춘 카드청구서(결의번호 {sheet.req_cnt})를 결의서내역에서 찾아 이어 넣습니다")
+        # 결의번호 · 대표적요를 한 번 읽은 목록에서 함께 찾는다 — 숨은 결의번호(앱이 기억한 것)는 목록의 결의번호와 다를 수 있고(478 · 32),
+        # 전에는 번호로 한 번 · 대표적요로 한 번 읽다가 둘째 읽기에서 그 줄이 빠져 '없음' 이 됐다(2026-12-14 실제)
+        page, got, _row, why = navigate.open_saved_sheet(context, project, summary, self.log, self._wait, states=("임시저장", "보완"),
+                                                         seq=sheet.req_cnt, find=card_erp.find_card_form, also_summary=True)
+        found = (page, got) if got is not None else None
+        if found is None:
+            gone = "청구서가 없습니다" in why            # 둘 이상 · 신청한 뒤 · 못 띄움 — 아래(결의서내역 확인)에서 사람에게 묻는다
+            self.log("멈춘 카드청구서를 앱이 띄우지 못함: " + why.splitlines()[0][:300])
+            return None, gone
+        hidden = navigate._sheet_state(found[1]).get("REQ_CNT", "")
+        if hidden and hidden != sheet.req_cnt:
+            # 숨은 결의번호가 다르면(보완요청 223 의 숨은 323 처럼) 이 청구서를 그 번호로 알아본다(sheet_owner) — 다음 기록에도 그 번호
+            self.log(f"띄운 카드청구서의 숨은 결의번호는 {hidden} — 이 청구서로 보고 이어 넣습니다(기록의 결의번호 {sheet.req_cnt})")
+            sheet.req_cnt = hidden
+        return found, False
+
     def _fresh_card_sheet(self, page, frame, project: str):
-        """이 과제의 새 카드청구 화면을 결의서 목록의 [카드청구] 로 띄워 앞에 둔다. 못 띄우면 받은 그대로(사람이 띄운 화면을 쓴다 · 없으면 사람에게 묻는다)."""
+        """이 과제의 새 카드청구 화면을 결의서 목록의 [카드청구] 로 띄워 앞에 둔다 — (창, 프레임, 못 띄운 까닭).
+        못 띄우면 결의서 목록을 화면 앞으로 가져와(다른 탭 뒤 · 과제현황) 한 번 더 해 본다. 그래도 못 띄우면 받은 그대로(사람이 띄운 화면을 쓴다 ·
+        없으면 사람에게 묻는다) — 까닭은 노란 띠에 보인다(담당자 2026-12-15: 띠만 떠서 "지금 왜 이렇게 된거죠").
+        저장하지 않은 입력이 있는 화면이나 로그인 화면이면 다시 해 보지 않는다."""
         from .claims import card_erp
         context = self.page.context
-        if navigate.list_frame(context, project) is None:
-            self.go_to_claims(project)
-        opened, note, _fresh = navigate.open_card_sheet(context, self.log, self._wait, project, replace_empty=True)
-        if not opened:
-            # 사람이 띄워 둔 화면이 있으면 그대로 — 다른 청구서이거나 다른 탭 뒤에 있으면 card_erp.run 이 사람에게 묻는다
-            self.log("새 카드청구 화면을 앱이 띄우지 못함: " + note)
-            return page, frame
-        return card_erp.wait_for_card_form(context, self._wait, tries=8)
+        note = ""
+        for attempt in range(2):
+            if navigate.logged_out(context):
+                note = "ERP 에 로그인돼 있지 않습니다(30분 동안 쓰지 않아 로그아웃됐을 수 있음) — 로그인한 뒤 [계속] 을 누르세요"
+                self.log("새 카드청구 화면을 앱이 띄우지 못함: " + note)
+                break
+            if attempt == 0:
+                if navigate.list_frame(context, project) is None:
+                    ok, message = self.go_to_claims(project)
+                    if not ok:
+                        note = message
+            else:
+                shown, why = navigate.show_list(context, project, self.log, self._wait)
+                if shown is None:
+                    note = why or note
+                    self.log("새 카드청구 화면을 앱이 띄우지 못함(한 번 더): 결의서 목록을 앞에 두지 못함 — " + note)
+                    break
+            opened, opened_note, _fresh = navigate.open_card_sheet(context, self.log, self._wait, project, replace_empty=True)
+            if opened:
+                got_page, got = card_erp.wait_for_card_form(context, self._wait, tries=8)
+                if got is not None:
+                    return got_page, got, ""
+                opened_note = "새 카드청구 화면을 띄웠지만 그 화면을 찾지 못했습니다"
+            note = opened_note or note
+            self.log("새 카드청구 화면을 앱이 띄우지 못함%s: %s" % ("" if attempt == 0 else "(한 번 더)", note))
+            if "저장하지 않은 입력" in note:
+                break                                # 사람이 넣다 만 화면 — 다시 해도 같다(앱은 바꾸지 않는다)
+        # 사람이 띄워 둔 화면이 있으면 그대로 — 다른 청구서이거나 다른 탭 뒤에 있으면 card_erp.run 이 사람에게 묻는다
+        return page, frame, note
 
     def check_scholarship_sheet(self, job):
         """신청 전 대조 — 작성 화면의 청구내역 표를 읽어 명단과 맞춘다(claims/sheet_check.py). 읽기만 한다."""
@@ -1474,19 +1608,26 @@ class ErpSession:
         if unwanted:
             # 청구서출력이 없어 받을 수 없는 결의서(담당자 2026-10-21 "받지 않아도 되는 결의서 목록") — 받을 것에서 뺀다.
             # 목록에 든 결의서구분은 통째로(담당자 2026-10-22 — 같은 구분의 새 결의서를 또 열어 보느라 시간이 들었다)
+            # 사람이 받기 표에서 고른 결의서(담당자 2026-12-21 "앞으로도 받지 않기")는 그 결의서 하나만 — 구분으로 빼지 않는다(skiplist.kinds)
             names = skiplist.kinds(unwanted)
             by_kind: dict[str, int] = {}
             keep = []
+            chosen = 0
             for r in sel.targets:
                 kind = skiplist.kind_of(names, r)
                 if kind:
                     by_kind[kind] = by_kind.get(kind, 0) + 1
-                elif not skiplist.matches(unwanted, r, listed):
+                    continue
+                item = skiplist.find(unwanted, r, listed)
+                if item is None:
                     keep.append(r)
+                elif skiplist.is_manual(item):
+                    chosen += 1
             sel.excluded = len(sel.targets) - len(keep)
             sel.targets = keep
             if sel.excluded:
-                self.log(f"받지 않는 결의서 {sel.excluded}건은 뺐습니다 (청구서출력이 없는 결의서 — 받기 화면 [도구] → [받지 않는 결의서] 에서 봅니다)"
+                self.log(f"받지 않는 결의서 {sel.excluded}건은 받지 않고 표에 '받지 않음' 으로 둡니다 (청구서출력이 없는 결의서"
+                         + (f" · 받지 않기로 고른 결의서 {chosen}건" if chosen else "") + " — 받기 화면 [도구] → [받지 않는 결의서] 에서 봅니다)"
                          + ("" if not by_kind else " — 결의서구분으로 뺀 것: " + " · ".join(f"'{k}' {n}건" for k, n in by_kind.items())))
         sel.projects = [listed] if listed else []
         for row in sel.targets:
@@ -1509,7 +1650,15 @@ class ErpSession:
                 self.log("⚠ " + why)
                 sel.blocked.append((listed, why))
                 sel.targets = []
+        if root is not None and not sel.blocked:
+            # 받지 않는 결의서(반납요구 · 간접비 징수 · 자금대체 · 청구서출력 없음 …)는 목록에서 빼지 않고 표에 '받지 않음' 으로 남긴다 —
+            # 받을 것 · 받은 것 · 받지 않는 것을 합치면 승인된 결의서가 다 보이게(담당자 2026-12-22 "전체예산도 일치"). 다운로드 현황과 같은 규칙
+            for r in rows:
+                mark, why = progress.claim_mark(r, self.done, unwanted, listed)
+                if mark == progress.MARK_SKIP:
+                    sel.unwanted.append(dict(r, project=listed, why=why))
         self.log("대상 %d건 (이미 보관된 %d건은 건너뜀)" % (len(sel.targets), sel.skipped)
+                 + (f" · 받지 않는 결의서 {len(sel.unwanted)}건은 '받지 않음' 으로 표에" if sel.unwanted else "")
                  + (f" → {root}" if root is not None and sel.targets else ""))
         try:
             # 다운로드 현황(구글 시트 탭) — 목록의 모든 줄을 받을 것인지 · 왜 아닌지로(progress.py, 담당자 2026-10-23)
@@ -1579,6 +1728,7 @@ class ErpSession:
                 total.blocked.append((no, str(error).splitlines()[0]))
                 continue
             total.targets += sel.targets
+            total.unwanted += sel.unwanted
             total.skipped += sel.skipped
             total.excluded += sel.excluded
             total.projects += sel.projects
@@ -1658,6 +1808,7 @@ class ErpSession:
                 if no in done_before:
                     # 지난 받기에서 끝까지 받은 건 — 다시 열지 않는다(담당자 2026-10-22). 다시 받으려면 [도구] 의 받은 기록 비우기
                     already += 1
+                    sel.purchase_done += 1
                     continue
                 mine += 1
                 folder, _why = purchase.case_dir(cfg.out_root, prj, no, row.get("title", ""), row.get("req_dt", ""))
@@ -1675,9 +1826,10 @@ class ErpSession:
                  + " — 받을 때 건마다 상세를 열어 첨부를 받고, 이미 있는 파일은 건너뜁니다")
         if complete:
             try:
+                blocked = dict(sel.blocked)
                 for n in wanted:
                     if dated(n):
-                        progress.record_purchases(n, listed[n], done_before)       # 다운로드 현황(구글 시트 탭)
+                        progress.record_purchases(n, listed[n], done_before, blocked.get(n, ""))   # 다운로드 현황(구글 시트 탭)
             except OSError as error:
                 self.log(f"다운로드 현황을 남기지 못했습니다: {error}")
         return sel
@@ -1688,6 +1840,7 @@ class ErpSession:
         if claims:
             sel = self.read_lists(projects) if len(projects) != 1 else self.read_list(projects[0])
             total.targets += sel.targets
+            total.unwanted += sel.unwanted
             total.skipped += sel.skipped
             total.excluded += sel.excluded
             total.projects += sel.projects
@@ -1704,15 +1857,27 @@ class ErpSession:
             else:
                 total.targets += psel.targets
                 total.blocked += psel.blocked
+                total.purchase_done += psel.purchase_done
                 for no in psel.projects:
                     if no not in total.projects:
                         total.projects.append(no)
         return total
 
     # ── 받기 ─────────────────────────────────────────────────────────────
+    def wants_skip(self, index: int) -> bool:
+        """그 건을 넘기라고 했는지 — [이 건 넘기기] 를 누를 때 받던 건의 번호와 같을 때만."""
+        request = self.skip_request
+        return request is not None and request == index
+
+    def _skip_item(self, i: int, row: dict, summary: "RunSummary", notify) -> None:
+        self.log(SKIPPED_LOG)
+        summary.skipped.append(row)
+        notify(i, "skipped", progress.SKIPPED_TEXT)
+
     def download(self, targets: list[dict], on_item: ItemCallback | None = None, project_no: str = "") -> RunSummary:
         cfg = self._load_settings()
         report = on_item or (lambda *_: None)
+        self.skip_request = None
 
         def notify(i: int, status: str, detail: str) -> None:
             report(i, status, detail)
@@ -1784,7 +1949,17 @@ class ErpSession:
                 notify(i, "failed", why_doc)
                 i += 1
                 continue
-            kind = skiplist.kind_of(skiplist.kinds(skiplist.load()), row)
+            unwanted = skiplist.load()
+            kind = skiplist.kind_of(skiplist.kinds(unwanted), row)
+            chosen = skiplist.find(unwanted, row, project)
+            if chosen is not None and skiplist.is_manual(chosen):
+                # 받는 중에 표에서 '앞으로 받지 않기' 로 고른 결의서 — 열지 않고 넘긴다(담당자 2026-12-21)
+                self.log("[%d/%d] No %s (결의 %s) — 받지 않기로 고른 결의서라 열지 않고 넘깁니다" % (
+                    i + 1, len(targets), row.get("no"), row.get("seq")))
+                summary.unwanted.append(row)
+                notify(i, "unwanted", skiplist.MANUAL_REASON)
+                i += 1
+                continue
             if kind:
                 # 이번 받기에서 같은 구분의 결의서가 청구서출력이 없다고 들어왔다 — 남은 건은 열어 보지 않고 넘긴다(담당자 2026-10-22)
                 self.log("[%d/%d] No %s (결의 %s · %s) — 받지 않는 결의서구분이라 열지 않고 넘깁니다" % (
@@ -1799,13 +1974,26 @@ class ErpSession:
                 notify(i, "done", "이미 받음")
                 i += 1
                 continue
+            if self.wants_skip(i):
+                # 멈춰 ERP 를 새로 연 뒤(다시 로그인 띠에서) [이 건 넘기기] — 같은 건을 다시 하지 않고 다음 건으로
+                self._skip_item(i, row, summary, notify)
+                current = None
+                i += 1
+                continue
             notify(i, "running", "")
             self.log("[%d/%d] No %s (결의 %s%s) · %s" % (
                 i + 1, len(targets), row.get("no"), row.get("seq"),
                 f" · {row.get('gubun')}" if row.get("gubun") else "", (row.get("cont") or "")[:30]))
+            extra = {"should_skip": (lambda k=i: self.wants_skip(k))} if _takes(self._process, "should_skip") else {}
             try:
-                _code, dest = self._process(self.page, row, str(root), cfg.name_date_first,
-                                            cfg.wait_sec, self.log)
+                _code, dest = self._process(self.page, row, str(root), cfg.name_format,
+                                            cfg.wait_sec, self.log, **extra)
+            except SkipItem:
+                # 받는 중 [이 건 넘기기] — 이 건이 연 창은 닫았다(erp.process_one). 그 과제의 목록을 다시 앞에 두고 다음 건으로
+                self._skip_item(i, row, summary, notify)
+                current = None
+                i += 1
+                continue
             except erp.NoPrintScreen as error:
                 # 청구서가 아닌 결의서(잔액조정 · 대체 …) — 다시 해도 같으니 건너뛰고, 그 과제의 결의서 목록을 다시 앞에 둔 뒤 다음 건으로
                 # (2026-10-21 실제: 이것을 멈춤으로 보고 ERP 를 새로 열어 다시 로그인을 물었다)
@@ -1817,7 +2005,7 @@ class ErpSession:
                 except OSError as error:
                     added, why_not = False, f"목록 파일을 쓰지 못해서({error.__class__.__name__})"
                 if added:
-                    self.log("      → 받지 않는 결의서 목록에 넣었습니다 — 다음 목록 읽기부터 뺍니다")
+                    self.log("      → 받지 않는 결의서 목록에 넣었습니다 — 다음부터 열어 보지 않고 표에 '받지 않음' 으로 둡니다")
                     summary.unwanted.append(row)
                     notify(i, "unwanted", "청구서출력이 없는 결의서 — 받지 않는 결의서 목록에 넣음")
                 else:
@@ -1836,6 +2024,12 @@ class ErpSession:
                     summary.stopped = True
                     self.log("브라우저가 닫혀 받기를 멈춥니다.")
                     break
+                if self.wants_skip(i):
+                    # 기다리다 끊긴 사이 [이 건 넘기기] 를 눌렀다 — 다시 하지 않는다
+                    self._skip_item(i, row, summary, notify)
+                    current = None
+                    i += 1
+                    continue
                 key = row.get("docNo") or str(i)
                 if cfg.freeze_reload and retried.get(key, 0) < MAX_RETRY and erp.is_freeze_error(msg):
                     retried[key] = retried.get(key, 0) + 1
@@ -1852,7 +2046,7 @@ class ErpSession:
                         continue
                     if not self.ask_relogin(
                             "상세화면이 멈춰 ERP 를 새로 열었습니다. 다시 로그인하고 "
-                            "'결의서내역' 목록을 띄운 뒤 계속하세요."):
+                            "'결의서내역' 목록을 띄운 뒤 계속하세요." + DOWNLOAD_SKIP_NOTE):
                         summary.failed.append(row)
                         notify(i, "failed", msg)
                         summary.stopped = True
@@ -1876,7 +2070,8 @@ class ErpSession:
             self.log("── 구매요청(계약) 서류 %d건 — 구매·자산 메뉴에서 받습니다" % len(purchase_idx))
             picked = [targets[i] for i in purchase_idx]
             psum = purchase.run(self.page.context, self.page, picked, cfg.out_root, self.log, self._wait,
-                                lambda k, status, detail: notify(purchase_idx[k], status, detail), self.should_stop)
+                                lambda k, status, detail: notify(purchase_idx[k], status, detail), self.should_stop,
+                                should_skip=lambda k: self.wants_skip(purchase_idx[k]))
             summary.purchase = psum
             try:
                 progress.record_purchase_results(psum.cases)                 # 다운로드 현황 — 구매요청 · 검사처리 칸
@@ -1885,13 +2080,15 @@ class ErpSession:
             summary.ok += psum.ok
             failed_req = {c.req_no for c in psum.failed}
             summary.failed += [t for t in picked if str(t.get("req_no") or "") in failed_req]
+            skipped_req = {c.req_no for c in psum.skipped}
+            summary.skipped += [t for t in picked if str(t.get("req_no") or "") in skipped_req]
             summary.stopped = summary.stopped or psum.stopped
         elif purchase_idx:
-            for i in purchase_idx:
-                summary.failed.append(targets[i])
-                notify(i, "failed", "멈춤 요청으로 받지 않음")
+            # 멈춤 — 손대지 않은 구매 건은 '실패' 가 아니라 남은 대상으로 둔다(전에는 모두 실패로 세어 '일부 실패' 가 떴다, 2026-11-16 검수)
+            self.log("── 멈춤 요청으로 구매요청(계약) 서류 %d건은 받지 않았습니다 — 다시 [받기] 를 누르면 받습니다" % len(purchase_idx))
         self.log("── 끝: 성공 %d건 / 실패 %d건" % (summary.ok, len(summary.failed))
-                 + (" / 받지 않음 %d건(청구서출력이 없는 결의서 — 받지 않는 결의서 목록)" % len(summary.unwanted) if summary.unwanted else ""))
+                 + (" / 받지 않음 %d건(받지 않는 결의서 목록)" % len(summary.unwanted) if summary.unwanted else "")
+                 + (" / 넘김 %d건(다음 받기에서 다시)" % len(summary.skipped) if summary.skipped else ""))
         for r in summary.failed:
             if r.get("kind") == purchase.KIND:
                 self.log("   실패: 구매요구 %s %s" % (r.get("req_no"), (r.get("cont") or "")[:30]))
@@ -1910,10 +2107,6 @@ def file_logger(echo: Callable[[str], None] = print) -> Callable[[str], None]:
         stamp = time.strftime("%H:%M:%S ")
         text = "\n".join(stamp + line for line in lines)
         echo(text)
-        try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(text + "\n")
-        except OSError:
-            pass
+        settings_mod.append_log(text + "\n", path)
 
     return log

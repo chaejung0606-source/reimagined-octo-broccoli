@@ -16,8 +16,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import naming
+from .claims.skip import SkipItem
 
-_GRID_PROBE = "()=>!!document.querySelector('.k_REQ_DOC_NO')||!!document.querySelector('#btnDetail')"
+# 결의서 목록 — 구매·자산의 구매진행관리 목록(rexpe_0155_01)에도 #btnDetail 이 있어 그 프레임을 결의서 목록으로 고르면 받기가 '행을 찾지 못함' 으로
+# 멈춘다(2026-11-16 검수, 청구서 + 구매요청(계약) 서류를 함께 받을 때) — 구매요구번호 검색 칸이 있는 프레임은 뺀다.
+_GRID_PROBE = ("()=>(!!document.querySelector('.k_REQ_DOC_NO')||!!document.querySelector('#btnDetail'))"
+               "&&!document.querySelector('#SEARCH_PURCH_REQ_NO')")
 _DETAIL_PROBE = ("()=>{const E=document.querySelectorAll('a,span,button,input');"
                  "for(const e of E){const s=(e.textContent||e.value||'').trim();"
                  "if(s==='청구서출력')return true;}return false;}")
@@ -216,6 +220,9 @@ _SCROLL_INFO_JS = """() => { const v=document.querySelector('.jgrid-viewport');
     return v ? {top:v.scrollTop, h:v.clientHeight, sh:v.scrollHeight} : null; }"""
 _SCROLL_NEXT_JS = """() => { const v=document.querySelector('.jgrid-viewport');
     if(v) v.scrollTop = Math.min(v.scrollHeight, v.scrollTop + v.clientHeight - 60); }"""
+# 보이는 높이의 몇 배만큼 내림 — 1 이면 _SCROLL_NEXT_JS 와 같다(천천히 다시 읽을 때 반만)
+_SCROLL_BY_JS = """(part) => { const v=document.querySelector('.jgrid-viewport');
+    if(v) v.scrollTop = Math.min(v.scrollHeight, v.scrollTop + Math.max(20, (v.clientHeight - 60) * part)); }"""
 
 
 def parse_rows(fr) -> list[dict]:
@@ -225,37 +232,55 @@ def parse_rows(fr) -> list[dict]:
         return []
 
 
-def collect_all(fr) -> list[dict]:
-    """가상 스크롤 목록을 끝까지 내리며 전 행 수집(문서번호/결의번호 기준 중복 제거)."""
+def collect_all(fr, passes: int = 3) -> list[dict]:
+    """가상 스크롤 목록을 끝까지 내리며 전 행 수집(문서번호/결의번호 기준 중복 제거).
+    No 칸(1, 2, 3 …)에 빈 번호가 있으면 줄을 건너뛰고 읽은 것 — 천천히 한 번 더 내리며 채운다(2026-12-14 실제: 같은 목록을 잇달아 읽었는데
+    375건 · 364건으로 달라 이어 넣을 청구서 줄이 빠졌다)."""
     seen, out = set(), []
 
     def grab():
         for r in parse_rows(fr):
-            key = r["docNo"] or (r["gubun"] + "#" + r["seq"])
+            # 문서번호가 없는 줄(임시저장)은 목록 줄 번호(r)까지 — 같은 결의서구분 · 결의번호의 두 줄을 하나로 보지 않게
+            key = r["docNo"] or (str(r.get("r") or "") + "|" + r["gubun"] + "#" + r["seq"])
             if r["seq"] and key not in seen:
                 seen.add(key)
                 out.append(r)
 
-    try:
-        fr.evaluate(_SCROLL_TOP_JS)
-    except Exception:          # noqa: BLE001
-        pass
-    grab()
-    last = -1
-    for _ in range(400):
+    def sweep(step: float, pause: int) -> None:
         try:
-            info = fr.evaluate(_SCROLL_INFO_JS)
-        except Exception:      # noqa: BLE001
-            info = None
-        if not info:
-            break
-        if info["top"] + info["h"] >= info["sh"] - 5 and info["top"] == last:
-            break
-        last = info["top"]
-        fr.evaluate(_SCROLL_NEXT_JS)
-        fr.page.wait_for_timeout(250)
+            fr.evaluate(_SCROLL_TOP_JS)
+        except Exception:          # noqa: BLE001
+            pass
         grab()
+        last = -1
+        for _ in range(800):
+            try:
+                info = fr.evaluate(_SCROLL_INFO_JS)
+            except Exception:      # noqa: BLE001
+                info = None
+            if not info:
+                break
+            if info["top"] + info["h"] >= info["sh"] - 5 and info["top"] == last:
+                break
+            last = info["top"]
+            fr.evaluate(_SCROLL_BY_JS, step)
+            fr.page.wait_for_timeout(pause)
+            grab()
+
+    for n in range(max(1, passes)):
+        sweep((1.0, 0.5, 0.35)[min(n, 2)], (250, 500, 800)[min(n, 2)])
+        if not missing_numbers(out):
+            break
     return out
+
+
+def missing_numbers(rows: list[dict]) -> list[int]:
+    """No 칸 번호 가운데 빠진 것 — 번호를 못 읽은 목록이면 빈 목록."""
+    nos = sorted({int(r["no"]) for r in rows if str(r.get("no") or "").isdigit()})
+    if len(nos) < 2:
+        return []
+    have = set(nos)
+    return [n for n in range(nos[0], nos[-1] + 1) if n not in have]
 
 
 # ── 상세화면: 이체자(입금처>예금주) + 비목명 ─────────────────────────────
@@ -296,13 +321,50 @@ def read_owners_and_bimok(dfr) -> dict:
 
 
 # ── OZ 보고서 팝업에서 PDF 저장 ───────────────────────────────────────────
-def save_oz_pdf(popup, dest_path: Path) -> bool:
+REPORT_WAIT = 360            # 초 — 보고서 생성(저장 단추가 뜰 때까지)
+DOWNLOAD_WAIT = 600          # 초 — [저장] 뒤 PDF 다운로드가 시작될 때까지
+
+
+def _visible(page, selector: str) -> bool:
+    try:
+        el = page.query_selector(selector)
+        return bool(el) and el.is_visible()
+    except Exception:          # noqa: BLE001 — 화면이 바뀌는 중
+        return False
+
+
+def _until(page, ready: Callable[[], bool], should_skip: Callable[[], bool] | None, seconds: float, what: str) -> None:
+    """ready() 가 참이 될 때까지 0.5초마다 본다 — 그 사이 [이 건 넘기기](should_skip)를 누르면 SkipItem.
+    전에는 wait_for_selector · expect_download 가 몇 분씩 이 스레드를 묶어 넘길 수 없었다(담당자 2026-12-21 "받는 중 이 건 넘기기").
+    시간이 다 되면 'Timeout' 이 든 오류 — 멈춤(freeze)으로 보고 전처럼 ERP 를 새로 열어 다시 해 본다(is_freeze_error)."""
+    deadline = time.time() + seconds
+    while True:
+        if ready():
+            return
+        if should_skip is not None and should_skip():
+            raise SkipItem()
+        if page.is_closed():
+            raise RuntimeError(f"보고서 창이 닫힘 — {what}")
+        if time.time() >= deadline:
+            raise TimeoutError(f"{what} (Timeout {int(seconds)}초)")
+        page.wait_for_timeout(500)
+
+
+def save_oz_pdf(popup, dest_path: Path, should_skip: Callable[[], bool] | None = None) -> bool:
     """OZ 가 다운로드 훅을 우회하므로 Playwright 의 다운로드 캡처로 받아
-    원하는 이름으로 직접 저장한다. 이것이 매크로에서 앱으로 옮긴 핵심 이유다."""
+    원하는 이름으로 직접 저장한다. 이것이 매크로에서 앱으로 옮긴 핵심 이유다.
+    보고서 생성 · 다운로드 시작을 기다리는 동안 [이 건 넘기기] 를 누르면 SkipItem — 파일은 쓰지 않는다(save_as 전)."""
     popup.wait_for_load_state("domcontentloaded")
-    popup.wait_for_selector("input.btnSAVEAS", timeout=360000)   # 보고서 생성 대기
+    _until(popup, lambda: _visible(popup, "input.btnSAVEAS"), should_skip, REPORT_WAIT, "보고서 저장 단추가 안 뜸")   # 보고서 생성 대기
     popup.wait_for_timeout(2500)                                  # 생성 완료 안정화
-    with popup.expect_download(timeout=600000) as dl_info:
+    got: list = []
+
+    def on_download(download) -> None:
+        got.append(download)
+
+    # expect_download 와 같은 'download' 소식을 받아 둔다 — 기다리는 동안 넘기기를 볼 수 있게(_until)
+    popup.on("download", on_download)
+    try:
         popup.click("input.btnSAVEAS")
         # 저장 형식 대화상자: select 에서 Adobe PDF(value=3) 선택 후 '확인'
         try:
@@ -318,7 +380,13 @@ def save_oz_pdf(popup, dest_path: Path) -> bool:
             )
         except Exception:      # noqa: BLE001 — 대화상자 없이 바로 받아지는 경우도 있다
             pass
-    dl = dl_info.value
+        _until(popup, lambda: bool(got), should_skip, DOWNLOAD_WAIT, "PDF 다운로드가 시작되지 않음")
+    finally:
+        try:
+            popup.remove_listener("download", on_download)
+        except Exception:      # noqa: BLE001 — 창이 닫힘
+            pass
+    dl = got[0]
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     dl.save_as(str(dest_path))
     if not (dest_path.exists() and dest_path.stat().st_size > 0):
@@ -359,8 +427,8 @@ _FIND_ROW_JS = r"""
 }"""
 
 
-def select_row(page, gfr, target: dict) -> bool:
-    """문서번호(없으면 결의번호/No)로 목록을 위에서부터 스크롤하며 찾아 체크한다."""
+def select_row(page, gfr, target: dict, should_skip: Callable[[], bool] | None = None) -> bool:
+    """문서번호(없으면 결의번호/No)로 목록을 위에서부터 스크롤하며 찾아 체크한다. 찾는 동안 [이 건 넘기기] 면 SkipItem."""
     arg = {"docNo": target.get("docNo") or "", "seq": target.get("seq") or "",
            "no": target.get("no") or ""}
     try:
@@ -370,6 +438,8 @@ def select_row(page, gfr, target: dict) -> bool:
     page.wait_for_timeout(200)
     last = -1
     for _ in range(400):
+        if should_skip is not None and should_skip():
+            raise SkipItem()
         try:
             if gfr.evaluate(_FIND_ROW_JS, arg) is True:
                 page.wait_for_timeout(200)
@@ -405,13 +475,34 @@ _CLICK_LIST_JS = """() => { const els=document.querySelectorAll('a,span');
   for(const e of els){ if((e.textContent||'').trim()==='목록'){ e.click(); return; } } }"""
 
 
-def process_one(page, row: dict, out_root: str, name_date_first: bool, wait_sec: float,
-                log: Callable[[str], None]) -> tuple[str, Path]:
-    """한 건: 행 선택 → 상세조회 → 청구서출력 → PDF 저장 → 목록 복귀. (비목 코드, 저장 경로)."""
+def _back_to_list(page, row: dict) -> None:
+    """[이 건 넘기기] 로 그만둘 때 — 이 건의 상세화면이 떠 있으면 받은 뒤와 같은 '목록' 으로 결의서 목록에 돌아간다.
+    다른 화면이면 누르지 않는다(session 이 그 과제의 목록을 다시 띄운다 — navigate.show_list)."""
+    try:
+        dfr = detail_frame(page)
+        if dfr is None or dfr.evaluate(_DETAIL_READY_JS, row.get("docNo") or "") is not True:
+            return
+        dfr.evaluate(_CLICK_LIST_JS)
+        for _ in range(25):
+            if grid_frame(page):
+                return
+            page.wait_for_timeout(400)
+    except Exception:          # noqa: BLE001 — 못 돌아가도 넘기기는 한다
+        pass
+
+
+def process_one(page, row: dict, out_root: str, name_format: str, wait_sec: float,
+                log: Callable[[str], None], should_skip: Callable[[], bool] | None = None) -> tuple[str, Path]:
+    """한 건: 행 선택 → 상세조회 → 청구서출력 → PDF 저장 → 목록 복귀. (비목 코드, 저장 경로).
+
+    should_skip — 받는 중 [이 건 넘기기](담당자 2026-12-21). 행 찾기 · 상세화면 기다림 · 보고서 생성 · 다운로드 시작을 기다리는 동안 참이 되면
+    이 건이 연 창을 닫고 목록으로 돌아가 SkipItem 을 일으킨다(파일은 쓰지 않는다). PDF 를 다 쓴 뒤에는 넘기지 않고 받은 것으로 둔다."""
     gfr = grid_frame(page)
     if not gfr:
         raise RuntimeError("목록 프레임을 찾지 못함")
-    if not select_row(page, gfr, row):
+    if should_skip is not None and should_skip():
+        raise SkipItem()
+    if not select_row(page, gfr, row, should_skip):
         raise RuntimeError("목록에서 해당 행을 찾지 못함(스크롤/선택 실패)")
     page.wait_for_timeout(500)
     before_frames = [(fr, fr.url) for fr in page.frames]
@@ -440,6 +531,10 @@ def process_one(page, row: dict, out_root: str, name_date_first: bool, wait_sec:
         while True:
             if time.time() >= deadline:
                 raise TimeoutError("상세화면(청구서출력)이 안 뜸")
+            if should_skip is not None and should_skip():
+                _close_new_pages(page, before_pages)
+                _back_to_list(page, row)
+                raise SkipItem()
             dfr = detail_frame(page)
             if dfr:
                 try:
@@ -471,20 +566,27 @@ def process_one(page, row: dict, out_root: str, name_date_first: bool, wait_sec:
 
     page.wait_for_timeout(800)
     info = read_owners_and_bimok(dfr)
-    code, fname = naming.build_name(row, info, name_date_first)
+    code, fname = naming.build_name(row, info, name_format)
     dest = naming.destination(out_root, code, fname, row.get("budget"))
     log("      → %s / %s" % (dest.parent.name, dest.name))
 
+    if should_skip is not None and should_skip():
+        _back_to_list(page, row)
+        raise SkipItem()
     with page.context.expect_page(timeout=60000) as pop_info:
         dfr.evaluate(_CLICK_PRINT_JS)
     popup = pop_info.value
     try:
-        ok = save_oz_pdf(popup, dest)
-    finally:
         try:
-            popup.close()
-        except Exception:      # noqa: BLE001
-            pass
+            ok = save_oz_pdf(popup, dest, should_skip)
+        finally:
+            try:
+                popup.close()
+            except Exception:      # noqa: BLE001
+                pass
+    except SkipItem:
+        _back_to_list(page, row)
+        raise
     if not ok:
         raise RuntimeError("PDF 저장 실패")
 

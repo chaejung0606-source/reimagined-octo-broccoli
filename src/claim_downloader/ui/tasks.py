@@ -30,8 +30,9 @@ TASKS: tuple[Task, ...] = (
          "receive", "download", "mint", "download:DownloadPage", ready=True),
     Task("meeting", "회의록 생성", "회의 자료 폴더에서 정산용 회의록(.hwpx)을 만듭니다.",
          "meeting", "book", "lavender", "minutes:MinutesPage", ready=True),
-    # 장학금 · 카드 · 출장비는 따로 두지 않고 일반청구 화면에서 폴더마다 '청구 종류' 로 고른다(담당자 제안 2026-10-14, claims/kinds.py)
-    Task("claim", "일반청구", "지출 폴더마다 청구 종류(일반 · 장학금 …)를 골라 ERP 일반청구 화면에 채우고 임시저장합니다. 신청은 직접.",
+    # 장학금 · 혁신인재지원금 · 카드는 따로 두지 않고 일반청구 화면에서 폴더마다 '청구 종류' 로 고른다(담당자 제안 2026-10-14, claims/kinds.py).
+    # 그 밖의 종류(일반 · 세금계산서 · 개인 지급 · 출장비)는 2026-10-28 걷어냈다
+    Task("claim", "일반청구", "지출 폴더마다 청구 종류(장학금 · 혁신인재지원금 · 카드)를 골라 ERP 작성 화면에 넣고 임시저장합니다. 신청은 직접.",
          "claim", "document-check", "peach", "claim:ClaimPage", ready=True),
     # 담당자 요청 2026-10-21 — 교내 주차 등록 사이트. 1단계는 앱 브라우저로 열고 자동 로그인 · 직접 입력, 앱 입력은 실측 뒤(parking.py)
     Task("parking", "주차등록", "교내 주차 등록 사이트를 앱 브라우저로 열고 자동으로 로그인합니다.",
@@ -39,6 +40,9 @@ TASKS: tuple[Task, ...] = (
     # 담당자 요청 2026-10-21 — 업무마다 있던 [화면 구조 저장] 을 한 업무로(ERP · 주차등록 사이트를 골라 실측, diagnose.py)
     Task("structure", "화면 구조 저장", "ERP · 주차등록 사이트에 띄운 화면의 칸 · 단추를 읽어 파일로 남깁니다(새 화면 자동화 전 실측).",
          "structure", "layout", "cyan", "structure:StructurePage", ready=True),
+    # 담당자 요청 2026-10-27 — 지원 항목별 증빙(체류 · 대중교통 · 하이패스 · 숙박) + 출장 정보 → '<이름> 출장증빙.pdf'(pages/travel.py, CLAUDE.md 28절)
+    Task("travel", "출장증빙자료 만들기", "폴더를 고르면 출장신청서로 출장자를 정리하고 출장자별 증빙을 확인해 출장자마다 출장증빙 PDF 를 만듭니다.",
+         "travel", "plane", "mint", "travel:TravelPage", ready=True),
 )
 
 # 상단 메뉴에서 여는 화면. 독·홈 카드·[+] 메뉴에는 두지 않는다.

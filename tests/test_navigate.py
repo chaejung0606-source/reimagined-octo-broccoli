@@ -691,7 +691,7 @@ def _folder_session(screen, out_root):
 
     logs, saved = [], []
 
-    def process(page, row, root, name_date_first, wait_sec, log):
+    def process(page, row, root, name_format, wait_sec, log):
         saved.append((row["docNo"], root))
         return "09", __import__("pathlib").Path(root) / "x.pdf"
 
@@ -762,11 +762,11 @@ def test_matching_fund_project_numbers_bimok_by_its_budget_tab(isolated_home, mo
     s, logs, _saved = _folder_session(screen, root)
     placed = []
 
-    def process(page, row, out, name_date_first, wait_sec, log):
+    def process(page, row, out, name_format, wait_sec, log):
         bimok = {"3": "연구시설/장비비", "4": "장학금"}.get(row["no"], "장학금")
         code, fname = naming.build_name(row, {"bimok": bimok, "owners": ["가나"]})
         dest = naming.destination(out, code, fname, row.get("budget"))
-        placed.append(f"{__import__('os').path.basename(out)}/{dest.parent.name}/{dest.name[:3]}")
+        placed.append(f"{__import__('os').path.basename(out)}/{dest.parent.name}/{dest.name[9:12]}")   # '(날짜) ' 다음의 번호
         return code, dest
 
     s._process = process
@@ -820,10 +820,10 @@ def test_session_renames_already_downloaded_matching_fund_files(isolated_home, m
     s, logs, _saved = _folder_session(screen, str(root))
     plan = s.plan_rebudget()
     assert screen.clicks.count("예산") == 1 and screen.sub == "claims"
-    assert len(plan.changes()) == 3 and all(m.source.exists() for m in plan.changes())     # 계획만 — 아직 옮기지 않음
+    assert len(plan.changes()) == 4 and all(m.source.exists() for m in plan.changes())     # 계획만 — 아직 옮기지 않음
     s.apply_rebudget(plan.changes())
     assert (fund / "01. 장학금" / "01_(261001) 9월 근로장학금_홍길동 등 3명_(900,000).pdf").exists()
-    assert any("옮김 3 · 못 옮김 0" in line for line in logs)
+    assert any("옮김 4 · 못 옮김 0" in line for line in logs)
 
 
 def test_read_list_leaves_out_documents_on_the_skip_list(isolated_home, monkeypatch, tmp_path):
@@ -840,6 +840,8 @@ def test_read_list_leaves_out_documents_on_the_skip_list(isolated_home, monkeypa
     sel = s.read_lists(["202408470003", "202408470002"])
     assert [(t["project"], t["seq"]) for t in sel.targets] == [("202408470003", "2"), ("202408470002", "1")]   # 다른 과제의 결의번호 1 은 그대로
     assert sel.excluded == 1 and any("받지 않는 결의서 1건" in line for line in logs)
+    # 받지 않는 결의서는 목록에서 빼지 않고 받기 표에 '받지 않음' 으로(담당자 2026-12-22)
+    assert [(u["project"], u["seq"]) for u in sel.unwanted] == [("202408470003", "1")] and "청구서출력" in sel.unwanted[0]["why"]
 
 
 def test_read_list_leaves_out_every_document_of_a_kind_on_the_skip_list(isolated_home, monkeypatch, tmp_path):
@@ -857,6 +859,35 @@ def test_read_list_leaves_out_every_document_of_a_kind_on_the_skip_list(isolated
     sel = s.read_lists(["202408470003", "202408470002"])
     assert [(t["project"], t["seq"]) for t in sel.targets] == [("202408470003", "2"), ("202408470002", "1")]
     assert sel.excluded == 2 and any("결의서구분으로 뺀 것: '예산잔액조정신청' 1건" in line for line in logs)
+    assert sorted((u["project"], u["seq"]) for u in sel.unwanted) == [("202408470002", "8"), ("202408470003", "5")]
+
+
+def test_read_list_keeps_returns_and_levies_as_not_received(isolated_home, monkeypatch, tmp_path):
+    """담당자 2026-12-22 "반납요구서, 간접비 징수 등 … 목록에서 삭제하지 말고 그냥 다운받지 않았다고 표시" — 받지는 않되
+    받기 표에 '받지 않음' 줄로 남긴다(까닭과 함께). 받는 것은 그대로, 승인 전 결의서 · 이미 받은 결의서는 그 줄에 없다."""
+    from claim_downloader.session import ErpSession
+    monkeypatch.setattr(ErpSession, "browser_open", property(lambda self: True))
+    root = _folders(tmp_path, "(202408470003)_2026년도 사업비", "(202408470002)_2025년도 사업비")
+    screen = Screen()
+    screen.lists = {"202408470003": [_approved("1", "09_사무용품"),
+                                     dict(_approved("2", "03_집행 잔액 반납"), gubun="반납요구"),
+                                     dict(_approved("3", "간접비 징수"), gubun="징수결의", expDt=""),
+                                     dict(_approved("4", "09_정수기"), state="신청"),
+                                     _approved("5", "09_전화요금")],
+                    "202408470002": [dict(_approved("6", "자금대체"), gubun="자금대체", docNo="202408470002-20250901-6")]}
+    s, logs, _saved = _folder_session(screen, root)
+    s.done = {"202408470003-20261001-5"}
+    sel = s.read_lists(["202408470003", "202408470002"])
+    assert [t["seq"] for t in sel.targets] == ["1"]
+    assert [(u["project"], u["seq"]) for u in sel.unwanted] == [("202408470003", "2"), ("202408470003", "3"), ("202408470002", "6")]
+    why = {u["seq"]: u["why"] for u in sel.unwanted}
+    assert "반납" in why["2"] and "지출예정일" in why["3"] and "자금대체" in why["6"]
+    assert any("받지 않는 결의서 2건은 '받지 않음' 으로 표에" in line for line in logs)
+    # 과제 폴더가 없어 받지 않는 과제는 그 과제의 줄을 표에 넣지 않는다(과제 단위로 받지 않은 까닭이 따로 뜬다)
+    screen.pages = [["202408470003", "202409710003"], ["202408470002"]]
+    screen.lists["202409710003"] = [dict(_approved("7", "반납"), gubun="반납요구", docNo="202409710003-20261001-7")]
+    sel = s.read_list("202409710003")
+    assert sel.unwanted == [] and sel.blocked and "폴더가 없어" in sel.blocked[0][1]
 
 
 def test_all_projects_are_collected_from_every_page_of_the_full_filter(isolated_home):

@@ -365,7 +365,7 @@ def _crowd(n, hits):
 
 
 def test_person_scan_scrolls_past_the_drawn_rows():
-    """실제 ERP 18:10 — '김형준' 검색이 21행만 읽혀 학번을 못 찾고 멈췄다. 끝까지 내려가 찾는다."""
+    """실제 ERP 18:10 — 흔한 이름 검색이 21행만 읽혀 학번을 못 찾고 멈췄다. 끝까지 내려가 찾는다."""
     grid, logs = FakeGrid(_crowd(30, {25})), []
     index, why, where = person._scan(grid, "가나다", "202600001", logs.append, lambda s: None)
     assert index is not None and why == "학번 일치" and where is grid
@@ -436,7 +436,7 @@ class FakeForm:
             return True
         if js is payee.CLICK_ID_JS:
             self.clicks.append(arg)
-            if arg in (scholarship.TAB_ID, scholarship.GENERAL_TAB_ID):
+            if arg == scholarship.TAB_ID:
                 self.v["TAB_GB"] = arg
             # 은행 · 계좌가 비어 있으면 ERP 는 '예금주조회시 은행/계좌번호는 필수입력입니다.' 알림만 띄우고 결과를 안 바꾼다
             if arg == scholarship.OWNER_CHECK_ID and self.owner_check is not None and self.v.get("ACCT_NO"):
@@ -444,8 +444,6 @@ class FakeForm:
             return {"ok": True}
         if js is scholarship.VISIBLE_ID_JS:
             return True
-        if js is scholarship.REQ_DIV_JS:
-            return self.v.get("REQ_DIV", "90")      # 청구구분 라디오 — 새 청구서는 (90) 기타
         if js is form.STATE_JS:
             out = {}
             for i in arg:
@@ -1026,6 +1024,51 @@ def test_person_recheck_skips_numbers_of_other_students_and_asks_when_nothing_fi
     assert searched == ["202600001"] and report.saved == 0 and asked and "소득자" in asked[0]
 
 
+def test_person_without_roster_number_is_searched_by_the_document_number_first(monkeypatch, tmp_path):
+    """담당자 2026-11-11: 증빙에 학번 · 사번이 있으면 그 번호로 먼저, 없으면 이름으로. 명단에 학번이 없으면 전에는 이름으로 먼저 찾고
+    (명단에 학번이 없어 고르지 않음) 그다음에야 개별증빙의 학번으로 찾았다 — 이제 개별증빙의 번호로 먼저 찾는다."""
+    job = _mismatch_job(tmp_path, ["Student 202600009"])
+    job.people[0].student_no = ""
+    frame = FakeForm(account="110594395796")
+    _patch_popups(monkeypatch, frame)
+    searched = []
+
+    def fake_search(page, fr, name, no, log, wait=None, messages=None, tab=None, auto_pick=True):
+        searched.append(no)
+        if no == "202600009":
+            frame.pick_person(name, no)
+            return person.PersonReport(ok=True, name=name, student_no=no, picked=True, chosen_no=no, pick_note="학번 일치")
+        return person.PersonReport(ok=True, name=name, student_no=no, rows=1, pick_note="명단에 학번이 없어 고르지 않음")
+
+    monkeypatch.setattr(person, "search", fake_search)
+    asked = []
+    lines: list[str] = []
+    report = scholarship.run(object(), frame, job, lines.append, ask=lambda m: asked.append(m) or False,
+                             wait=lambda s: None, dry_run=False)
+    assert searched == ["202600009"] and asked == [] and report.saved == 1      # 이름 검색 없이 번호로 바로
+    assert frame.saved[0]["RCV_CD"] == "202600009"
+    assert any("명단에 학번이 없어 개별증빙의 번호 202600009 로 소득자를 골랐습니다" in item for item in report.review_items())
+    assert any("번호 후보 1개로 먼저 찾습니다" in line for line in lines)
+
+    # 개별증빙에 번호가 없으면 전처럼 이름으로
+    (tmp_path / "b").mkdir()
+    job = _mismatch_job(tmp_path / "b", ["Bank 110-594-395796"])
+    job.people[0].student_no = ""
+    searched.clear()
+    frame = FakeForm(account="110594395796")
+    _patch_popups(monkeypatch, frame)
+    monkeypatch.setattr(person, "search", fake_search)
+    scholarship.run(object(), frame, job, lambda m: None, ask=lambda m: False, wait=lambda s: None, dry_run=False)
+    assert searched == [""]
+
+
+def test_evidence_numbers_take_labeled_numbers_first_and_skip_other_people(tmp_path):
+    job = _mismatch_job(tmp_path, ["Member 202600001", "Other 202600007", "Other 202600007"])
+    job.people[0].student_no = ""
+    numbers, read = scholarship.evidence_numbers(job, 0)
+    assert read == 1 and numbers == ["202600007", "202600001"]
+
+
 def test_account_mismatch_puts_the_document_account_then_presses_owner_check(monkeypatch, tmp_path):
     """담당자 결정(2026-10-14): ERP 계좌가 다르면 첨부서류의 계좌를 넣고, 앱이 [예금주조회] 를 눌러 '성공' 이면 이어 간다."""
     job = _mismatch_job(tmp_path, ["Account 110-594-395796"])
@@ -1227,64 +1270,20 @@ def test_previous_students_save_message_does_not_count_for_the_next(monkeypatch,
 
 
 # ── 청구 종류 (일반청구 화면에서 폴더마다 고른다) ─────────────────────────
-def test_kind_guess_recognizes_scholarship_folder_shape(tmp_path):
-    from claim_downloader.claims import kinds
-
-    general = tmp_path / "정수기 9월"
-    general.mkdir()
-    (general / "고지서.pdf").write_bytes(b"%PDF")
-    assert kinds.guess(str(general)) == kinds.GENERAL
-    (general / "전자세금계산서.pdf").write_bytes(b"%PDF")
-    assert kinds.guess(str(general)) == kinds.TAXBILL           # 파일 이름에 '세금계산서' — 증빙구분을 세금계산서로 두고 이어 넣는 종류(2026-10-22)
-    assert kinds.resolve(kinds.GENERAL, str(general)) == kinds.GENERAL   # 담당자가 일반을 고르면 그대로
-
-    sch_dir = tmp_path / "7월 (가)형"
-    sch_dir.mkdir()
-    make_ga(sch_dir / "명단.xlsx")
-    assert kinds.guess(str(sch_dir)) == kinds.GENERAL           # 엑셀만 있고 증빙 폴더가 없으면 아직 일반
-    (sch_dir / "개별증빙").mkdir()
-    assert kinds.guess(str(sch_dir)) == kinds.SCHOLARSHIP
-    (sch_dir / "~$명단.xlsx").write_bytes(b"x")                  # 엑셀이 열려 있을 때 생기는 임시 파일은 엑셀로 치지 않는다
-    assert kinds.looks_like_scholarship(str(sch_dir))
-
-
-def test_kind_guess_reads_payment_excel_without_evidence_folders(tmp_path):
-    """공통/개별 폴더가 없어도 '지급내역' 엑셀 + 장학금 · 혁신인재지원금 이름이면 명단 청구 — AI 가 PDF 를 읽지 않게(2026-10-19)."""
-    from claim_downloader.claims import kinds
-
-    def folder(name, excel):
-        d = tmp_path / name
-        d.mkdir(parents=True)
-        (d / excel).write_bytes(b"x")
-        (d / (excel.rsplit(".", 1)[0] + ".pdf")).write_bytes(b"%PDF")
-        return str(d)
-
-    assert kinds.guess(folder("9월", "2026학년도 (나)형 근로장학금 지급내역.xlsx")) == kinds.SCHOLARSHIP
-    assert kinds.guess(folder("소학회/9월", "진행요원비(소학회 회장) 혁신인재지원금 지급내역.xlsx")) == kinds.INNOVATION
-    # 자문료 지급내역은 자문료 증빙 창이 따로 있어 아직 일반 그대로. '지원내역'(프로그램참여지원비)은 개인 지급(일반청구 탭 · 증빙 기타,
-    # 담당자 2026-10-19 "개인 계좌이체의 경우는 지급내역 서류가 있습니다")
-    assert kinds.guess(folder("전문가/자문", "자문료 지급내역.xlsx")) == kinds.GENERAL
-    assert kinds.guess(folder("학회", "(양식) 프로그램참여지원비 지원내역.xlsx")) == kinds.PERSONAL
-    assert kinds.roster_excels(str(tmp_path / "9월")) == ["2026학년도 (나)형 근로장학금 지급내역.xlsx"]
-
-
-def test_kind_resolve_honors_choice_and_refuses_unready(tmp_path):
+def test_kinds_are_only_scholarship_innovation_and_card(tmp_path):
+    """담당자 2026-10-28 "일반청구에서는 장학금, 혁신인재지원금, 카드만 사용할게요 그외 기능은 삭제해주세요" — 그 밖의 종류는 받지 않는다.
+    넷째 카드 '첨부만 다시 올리기'(2026-12-11)는 종류가 아니라 ERP 에 이미 있는 청구서의 첨부만 바꾸는 일이다."""
     from claim_downloader.claims import kinds
 
     folder = tmp_path / "건"
     folder.mkdir()
-    assert kinds.resolve(kinds.AUTO, str(folder)) == kinds.GENERAL
+    assert [k.name for k in kinds.KINDS] == ["장학금", "혁신인재지원금", "카드", "첨부만 다시 올리기"]
     assert kinds.resolve(kinds.SCHOLARSHIP, str(folder)) == kinds.SCHOLARSHIP     # 담당자가 고르면 모양과 상관없이 그 종류
-    for key in (kinds.TRAVEL,):
-        assert not kinds.find(key).ready
+    assert kinds.resolve(kinds.INNOVATION, str(folder)) == kinds.INNOVATION and kinds.uses_roster(kinds.INNOVATION)
+    assert kinds.resolve(kinds.CARD, str(folder)) == kinds.CARD and not kinds.uses_roster(kinds.CARD)
+    for key in ("auto", "general", "taxbill", "personal", "travel", ""):
         with pytest.raises(ValueError):
             kinds.resolve(key, str(folder))
-    assert [k.name for k in kinds.KINDS] == ["일반", "세금계산서", "장학금", "혁신인재지원금", "개인 지급(기타)", "출장비", "카드"]
-    assert kinds.resolve(kinds.INNOVATION, str(folder)) == kinds.INNOVATION and kinds.uses_roster(kinds.INNOVATION)
-    # 세금계산서는 일반처럼 AI 로 읽는 종류 — 증빙구분은 종류가 정한다(담당자 2026-10-22)
-    assert kinds.resolve(kinds.TAXBILL, str(folder)) == kinds.TAXBILL and kinds.uses_ai(kinds.TAXBILL) and kinds.uses_ai(kinds.GENERAL)
-    assert not kinds.uses_roster(kinds.TAXBILL) and not kinds.uses_ai(kinds.SCHOLARSHIP)
-    assert kinds.fixed_values(kinds.TAXBILL) == {"evidence": "세금계산서"} and kinds.fixed_values(kinds.GENERAL) == {}
 
 
 def _roster_folder(base, *parts, excel="명단.xlsx"):
@@ -1294,8 +1293,8 @@ def _roster_folder(base, *parts, excel="명단.xlsx"):
     return folder
 
 
-def test_auto_kind_tells_innovation_from_scholarship_by_names(tmp_path):
-    """담당자 2026-10-14: 혁신인재지원금은 장학금과 같은 폴더 모양 · 같은 흐름이고 비목만 다르다. '자동' 은 이름으로 가른다 —
+def test_named_kind_tells_innovation_from_scholarship_and_load_job_warns(tmp_path):
+    """담당자 2026-10-14: 혁신인재지원금은 장학금과 같은 폴더 모양 · 같은 흐름이고 비목만 다르다. 이름으로 보아 고른 종류와 다르면 알린다 —
     둘을 함께 담은 묶음 폴더('4. 장학금 및 혁신인재지원금')는 건너뛴다."""
     from claim_downloader.claims import kinds
 
@@ -1304,10 +1303,13 @@ def test_auto_kind_tells_innovation_from_scholarship_by_names(tmp_path):
     inn_dir = _roster_folder(tmp_path, top, "혁신인재지원금", "진행요원비", "9월")
     inn_named = _roster_folder(tmp_path, "a", "b", "c", "9월", excel="2026년도 9월 진행요원비 혁신인재지원금.xlsx")
     plain = _roster_folder(tmp_path, "x", "y", "z", "9월")
-    assert kinds.guess(str(sch_dir)) == kinds.SCHOLARSHIP
-    assert kinds.guess(str(inn_dir)) == kinds.INNOVATION          # 위 폴더 이름에서
-    assert kinds.guess(str(inn_named)) == kinds.INNOVATION        # 명단 엑셀 이름에서
-    assert kinds.guess(str(plain)) == kinds.SCHOLARSHIP           # 못 정하면 장학금
+    assert kinds.named_kind(str(sch_dir)) == kinds.SCHOLARSHIP
+    assert kinds.named_kind(str(inn_dir)) == kinds.INNOVATION          # 위 폴더 이름에서
+    assert kinds.named_kind(str(inn_named)) == kinds.INNOVATION        # 명단 엑셀 이름에서
+    assert kinds.named_kind(str(plain)) == ""                          # 못 정하면 알리지 않는다
+    warned = scholarship.load_job(str(inn_dir), kind=kinds.SCHOLARSHIP)
+    assert any("혁신인재지원금 인데 장학금 으로" in w for w in warned.warnings)
+    assert not any("인데" in w for w in scholarship.load_job(str(inn_dir), kind=kinds.INNOVATION).warnings)
 
 
 def test_innovation_job_uses_its_own_category_and_rules(monkeypatch, tmp_path):
@@ -1737,3 +1739,63 @@ def test_person_with_two_rows_in_staff_list_is_not_looked_up_elsewhere(monkeypat
     monkeypatch.setattr(person, "open_popup", lambda *a, **k: (popup, ""))
     report = person.search(object(), FakeRcvFrame(popup), "가나다", "123456", lambda m: None, wait=lambda s: None, tab=person.TAB_STAFF)
     assert not report.picked and report.tab == person.TAB_STAFF and "2개" in report.pick_note
+
+
+def test_qa_20261116_roster_fixes(tmp_path):
+    """2026-11-16 검수 — 금액을 적고 다시 읽으면 다시 체크 · 대표적요가 다른 대표적요를 품는 두 폴더를 섞지 않음 · 같은 적요 둘은 넣기를 막음 ·
+    '이은' / '이은지' 는 긴 이름 · '기타' 폴더 파일은 붙이지 않음."""
+    from claim_downloader.claims import checks, reattach, sheet_check
+
+    folder = tmp_path / "(가) 서포터즈"
+    (folder / "공통증빙" / "기타").mkdir(parents=True)
+    (folder / "개별증빙").mkdir()
+    (folder / "공통증빙" / "공문.pdf").write_bytes(b"%PDF-1.4")
+    (folder / "공통증빙" / "기타" / "지난달_명단_사용안함.pdf").write_bytes(b"%PDF-1.4")
+    (folder / "개별증빙" / "이은지_청구서.pdf").write_bytes(b"%PDF-1.4")
+    make_ga(folder / "명단.xlsx", rows=[("이은", 202600001, "국민", "1", 12000, "25", 300000),
+                                       ("이은지", 202600002, "국민", "2", 12000, "25", None)], total=300000)
+    job = scholarship.load_job(str(folder))
+    assert job.selected == [True, False]                         # 금액이 빈 사람은 앱이 저절로 뺐다
+    assert [os.path.basename(f) for f in job.common_files] == ["공문.pdf"]
+    assert [os.path.basename(f) for f in job.person_files.get(1, [])] == ["이은지_청구서.pdf"] and not job.unmatched
+    make_ga(folder / "명단.xlsx", rows=[("이은", 202600001, "국민", "1", 12000, "25", 300000),
+                                       ("이은지", 202600002, "국민", "2", 12000, "25", 300000)])
+    again = scholarship.load_job(str(folder))
+    scholarship.keep_edits(again, job)
+    assert again.selected == [True, True]                         # 금액을 적고 다시 읽으면 넣을 사람
+    # 대표적요 '…근로장학금' 은 '…근로장학금 추가' 폴더의 줄에 들어 있지만 그 폴더의 청구서가 아니다
+    again.main_summary = "02_2026년도 9월 (가)형 근로장학금"
+    other = ["1 02_2026년도 9월 (가)형 근로장학금 추가_이은 300,000", "2 02_2026년도 9월 (가)형 근로장학금 추가_김철수 300,000"]
+    assert not sheet_check.belongs(again, other)
+    assert scholarship.sheet_owner(again, "401", other, "40")[0] is False
+    own = ["1 02_2026년도 9월 (가)형 근로장학금_이은 300,000", "2 02_2026년도 9월 (가)형 근로장학금_이은... 300,000"]
+    assert sheet_check.belongs(again, own) and scholarship.sheet_owner(again, "401", own, "40")[0] is True
+    # 같은 이름 두 학생 — 넣을 둘이 같은 적요면 넣기를 막고(고칠 것), 첨부만 다시 올리기도 하지 않는다
+    make_ga(folder / "명단.xlsx", rows=[("홍길동", 202600001, "국민", "1", 12000, "25", 300000),
+                                       ("홍길동", 202600099, "국민", "2", 12000, "25", 300000)])
+    twins = scholarship.load_job(str(folder))
+    same = [n for n in twins.problems() if "개별 적요가 같은 줄" in n]
+    assert same and checks.as_note(same[0]).level == checks.FIX and "{학번}" in checks.as_note(same[0]).todo
+    twins.selected = [True, False]
+    assert checks.as_note([n for n in twins.problems() if "개별 적요가 같은 줄" in n][0]).level == checks.CHECK
+    twins.selected = [True, True]
+    assert any("개별 적요가 같은 줄" in p for p in reattach.plan_for_job(twins).problems)
+
+
+def test_reattach_refuses_when_another_row_opened():
+    """줄을 연 뒤 입력 칸의 적요가 같은 명단의 다른 줄 적요면 열린 줄이 다르다 — 잘린 표 글자와 이어진다고 통과시키면 교과목 증빙이 엇갈렸다."""
+    from claim_downloader.claims import reattach
+
+    class Frame:
+        def __init__(self, ptcl):
+            self.ptcl = ptcl
+
+        def evaluate(self, _js, ids=None):
+            return {"REQ_PTCL": {"value": self.ptcl}, "REQ_AMT": {"value": "300,000"}}
+
+    want = "02_2026년도 9월 (나)형 근로장학금(진규정_컴퓨터아키텍처)"
+    other = "02_2026년도 9월 (나)형 근로장학금(진규정_첨단ICT 기술이해)"
+    sheet = "1 02_2026년도 9월 (나)형 근로장학금(진규정_ ... 300,000"
+    assert reattach.row_loaded(Frame(want), want, sheet, (other,))[0]
+    ok, why = reattach.row_loaded(Frame(other), want, sheet, (other,))
+    assert not ok and "다른 줄" in why

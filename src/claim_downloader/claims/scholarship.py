@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import time
 import traceback
@@ -26,8 +27,9 @@ from dataclasses import dataclass, field
 from .. import settings
 from ..minutes.logbook import log as file_log
 from ..minutes.textfile import _read_text
-from . import attach, kinds, nation as nation_mod, notice as notice_mod, person, roster as roster_mod
-from .schema import CATEGORY_CODES, category_code
+from . import attach, idnums, kinds, nation as nation_mod, person, roster as roster_mod, skip
+from .checks import CHECK, FIX, INFO, Note
+from .schema import CATEGORY_CODES
 from .nation import same_country  # noqa: F401 — 테스트 · 화면이 scholarship.same_country 로 부른다
 from .form import PROBE_JS, SET_SELECT_JS, SET_TEXT_JS, read_state, save_draft
 from .payee import CLICK_ID_JS, wait_until
@@ -96,40 +98,18 @@ SUMMARY_JS = """() => {
 }"""
 
 
-# 개인 지급(일반청구 탭 · 증빙 기타) — 대표적요의 바탕은 지급 공문 제목, 비목 번호는 공문의 비목에서(담당자 2026-10-19)
-# '지원내역' 은 지우지 않는다 — 담당자 실제(2026-10-20): 재직자 지원 10월 대표적요를 '… 교육 지원내역(10월)' 으로 고쳤고, 9월 실제 청구서도
-# '07_재직자 역량 강화 프로그램_AI 바이브 코딩 교육 지원내역(9월)' 이었다. 고치지 않은 규칙 파일은 다음에 읽을 때 이 값으로 바뀐다(기본값 쌍).
-PERSONAL_RULES_DEFAULT = """대표적요: {비목번호}_{제목}
-제목에서 뺄 말: 지급내역, 지급 내역
-행적요: {대표적요}_{이름}
-행적요(강좌): {대표적요}({이름}_{강좌명})"""
-GENERAL_TAB_ID = "10"                 # 작성 화면 서브탭 '일반청구' — <a id="10">, 숨은 #TAB_GB 도 10(실측 ① · ⑤)
-EVIDENCE_OTHER = "기타"               # 증빙구분(#EVDI_DIV_CD) 보기 글자 — 개인 계좌이체는 기타(담당자 2026-10-19 3번)
-REQ_DIV_OTHER = "90"                  # 청구구분 라디오(name=REQ_DIV_CD) (90) 기타 — 새 청구서의 기본값. 앱은 누르지 않고 보기만 한다
-# 보이는 청구구분 라디오 중 켜진 것의 값 — 일반청구 탭에만 있다(14절 '숨어 있다가 …'). 없으면 ''
-REQ_DIV_JS = """() => {
-  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-  const on = Array.from(document.querySelectorAll('input[name=REQ_DIV_CD]')).filter(r => r.checked);
-  const shown = on.filter(vis);
-  return String((shown[0] || on[0] || {}).value || '');
-}"""
-
-
 @dataclass(frozen=True)
 class Spec:
     """명단으로 사람마다 넣는 청구 종류마다 다른 것 — 담당자(2026-10-14): 혁신인재지원금은 장학금과 ERP 쓰는 법이 같고 비목만 다르다.
     (청구서 PDF 로도 확인: 혁신인재지원금도 인건비 탭 · 소득구분 장학금 · 공제 0 — CLAUDE.md 14절 '장학금 밖의 청구')
-    개인 지급(2026-10-19)은 같은 흐름을 **일반청구 탭**에서 한다 — 소득구분 · 지급예정년월 · 국적 칸이 없고 증빙구분(기타)이 있다."""
+    일반청구 탭에서 넣던 개인 지급(2026-10-19)은 2026-10-28 담당자 요청으로 걷어냈다("일반청구에서는 장학금, 혁신인재지원금, 카드만")."""
     kind: str
     name: str                    # 화면 · 로그에 보이는 이름
-    category: str                # ERP 비목(#PAY_EXP_CD) 보기 글자 — 실측 그대로. 비면 폴더마다(Job.category — 지급 공문에서)
+    category: str                # ERP 비목(#PAY_EXP_CD) 보기 글자 — 실측 그대로
     code: str                    # 대표적요 앞의 비목 번호(8절)
     rules_path: Callable[[], object]
     rules_base_path: Callable[[], object]
-    tab_id: str = TAB_ID         # 작성 화면 서브탭 — 인건비(소득성 경비) 20 · 일반청구 10
-    income: str = INCOME_KIND    # 소득구분(#INCM_DIV_CD) — 일반청구 탭에는 없다
-    evidence: str = ""           # 증빙구분(#EVDI_DIV_CD) — 인건비 탭에는 없다
-    rules_text: str = ""         # 규칙 파일 기본값(비우면 장학금 규칙의 비목 번호만 바꾼 것)
+    income: str = INCOME_KIND    # 소득구분(#INCM_DIV_CD)
 
     @property
     def rules_file(self) -> str:
@@ -137,16 +117,7 @@ class Spec:
 
     @property
     def rules_default(self) -> str:
-        return self.rules_text or RULES_DEFAULT.replace("02_", f"{self.code}_", 1)
-
-    @property
-    def payroll(self) -> bool:
-        """인건비(소득성 경비) 탭 — 소득구분 · 지급예정년월 · 국적 · 소득자."""
-        return self.tab_id == TAB_ID
-
-    @property
-    def who(self) -> str:
-        return "소득자" if self.payroll else "입금처"
+        return RULES_DEFAULT.replace("02_", f"{self.code}_", 1)
 
 
 SPECS = {
@@ -154,8 +125,6 @@ SPECS = {
                             settings.scholarship_rules_path, settings.scholarship_rules_base_path),
     kinds.INNOVATION: Spec(kinds.INNOVATION, "혁신인재지원금", "교육·연구프로그램개발·운영비", "03",
                            settings.innovation_rules_path, settings.innovation_rules_base_path),
-    kinds.PERSONAL: Spec(kinds.PERSONAL, "개인 지급", "", "", settings.personal_rules_path, settings.personal_rules_base_path,
-                         tab_id=GENERAL_TAB_ID, income="", evidence=EVIDENCE_OTHER, rules_text=PERSONAL_RULES_DEFAULT),
 }
 
 
@@ -244,10 +213,9 @@ def marked(job: "Job"):
         job.main_summary = original
 
 
-def main_summary(title: str, rules: dict[str, str] | None = None, code: str = "") -> str:
-    """{비목번호} 는 개인 지급의 대표적요 규칙에 쓰인다 — 비목을 못 정했으면 '00'(8절: 못 정하면 00)."""
+def main_summary(title: str, rules: dict[str, str] | None = None) -> str:
     rules = rules or parse_rules(RULES_DEFAULT)
-    return _render(rules.get("대표적요", "02_{제목}"), {"제목": clean_title(title, rules), "비목번호": code or "00"})
+    return _render(rules.get("대표적요", "02_{제목}"), {"제목": clean_title(title, rules)})
 
 
 def row_summary(main: str, p: roster_mod.Person, kind: str, rules: dict[str, str] | None = None) -> str:
@@ -269,6 +237,7 @@ class Job:
     common_files: list[str] = field(default_factory=list)
     person_files: dict[int, list[str]] = field(default_factory=dict)   # 명단 index → 그 학생의 개별 파일
     unmatched: list[str] = field(default_factory=list)                 # 어느 학생 것인지 못 정한 개별 파일
+    unmatched_why: dict = field(default_factory=dict)                  # 그중 교과목 줄이 여럿인 학생인데 어느 교과목인지 몰라 못 붙인 파일 → 까닭
     main_summary: str = ""
     pay_ym: str = ""                                                    # 지급예정년월 YYYY-MM
     tab: str = person.TAB_STUDENT
@@ -280,10 +249,7 @@ class Job:
     project_no: str = ""                    # 이 폴더를 넣을 ERP 과제 — 일반청구 화면에서 폴더를 넣을 때 고른다(담당자 2026-10-19)
     test_mode: bool = False                 # 시험 — 이미 올린 폴더로 시험할 때(중복 확인 건너뜀 · 대표적요 앞 [시험] · 기록 안 남김)
     test_req_cnt: str = ""                  # 시험으로 넣은 청구서의 결의번호 — 진짜 것(req_cnt)과 섞지 않는다(marked)
-    category: str = ""                      # 개인 지급의 비목(ERP 보기 글자) — 지급 공문에서, 화면에서 고친다. 비면 spec.category
-    notice: object = None                   # 개인 지급의 지급 공문(notice.Notice) — 비목 · 제목 · 금액을 어디서 찾았는지
-    default_summary: str = ""               # 읽을 때 앱이 만든 대표적요 · 비목 — 다시 읽을 때 사람이 고친 값인지 가려 남긴다(keep_edits)
-    default_category: str = ""
+    default_summary: str = ""               # 읽을 때 앱이 만든 대표적요 — 다시 읽을 때 사람이 고친 값인지 가려 남긴다(keep_edits)
 
     @property
     def spec(self) -> Spec:
@@ -295,18 +261,8 @@ class Job:
 
     @property
     def pay_category(self) -> str:
-        """ERP 에 고를 비목 — 종류에 정해진 것(장학금 · 혁신인재지원금) 또는 폴더마다 고른 것(개인 지급)."""
-        return self.spec.category or self.category
-
-    def set_category(self, name: str) -> None:
-        """개인 지급의 비목을 바꾼다 — 대표적요가 앞 비목 번호로 시작하면 번호도 바꾼다(사람이 고친 대표적요는 그 앞부분만)."""
-        old = category_code(self.category)
-        self.category = name
-        new = category_code(name)
-        if old and new and self.main_summary.startswith(old + "_"):
-            self.main_summary = new + self.main_summary[len(old):]
-        elif new and self.main_summary.startswith("00_"):
-            self.main_summary = new + self.main_summary[2:]
+        """ERP 에 고를 비목 — 종류에 정해진 것(장학금 · 혁신인재지원금)."""
+        return self.spec.category
 
     def chosen(self) -> list[int]:
         return [i for i, on in enumerate(self.selected) if on]
@@ -333,26 +289,46 @@ class Job:
         return row_summary(self.main_summary, self.people[index], self.roster.kind, self.rules)
 
     def problems(self) -> list[str]:
+        """넣기 전에 볼 것 — checks.Note(글은 옛 그대로 + 무엇 · 어디서 · 할 일 · 무게). 무게 fix 만 넣기를 막는다(claim._fill_scholarship)."""
         out = list(self.warnings) + self.roster.problems()
         if not self.main_summary:
-            out.append("대표적요가 비어 있습니다")
-        if self.spec.payroll and not re.fullmatch(r"\d{4}-\d{2}", self.pay_ym or ""):
-            out.append("지급예정년월은 YYYY-MM 꼴이어야 합니다")
-        if not self.pay_category:
-            why = self.notice.notes[0].split(" — ")[0] if self.notice is not None and self.notice.notes else ""
-            out.append("비목이 없습니다 — " + (why + ". " if why and self.notice.path else "") + "위에서 고르세요")
-        elif self.pay_category not in CATEGORY_CODES.values():
-            out.append(f"비목 '{self.pay_category}' 은 ERP 보기에 없습니다 — 위에서 고르세요")
-        if self.notice is not None and self.notice.amount and self.people and self.notice.amount != self.roster.total:
-            out.append(f"지급 공문의 금액({self.notice.amount:,}원)과 명단 합계({self.roster.total:,}원)가 다릅니다 — 확인하세요")
-        if self.unmatched:
-            out.append("어느 학생 것인지 모르는 개별증빙 %d개 — 붙이지 않습니다. 파일 이름에 학생 이름(또는 명단의 소학회명)이 있어야 합니다: %s"
-                       % (len(self.unmatched), " · ".join(os.path.basename(f) for f in self.unmatched[:5])))
+            out.append(Note("대표적요가 비어 있습니다", level=FIX, where="③ 오른쪽 칸 '대표적요'",
+                            todo="대표적요를 적으세요(명단 표 위에 제목이 있으면 앱이 채웁니다)"))
+        if not re.fullmatch(r"\d{4}-\d{2}", self.pay_ym or ""):
+            out.append(Note("지급예정년월은 YYYY-MM 꼴이어야 합니다", level=FIX, what=f"지급예정년월 '{self.pay_ym}' 이 YYYY-MM 꼴이 아닙니다",
+                            where="③ 오른쪽 칸 '지급예정년월'", todo="2026-11 처럼 적으세요"))
+        if self.pay_category not in CATEGORY_CODES.values():
+            out.append(Note(f"비목 '{self.pay_category}' 은 ERP 보기에 없습니다", level=FIX, where="청구 종류의 비목",
+                            todo="[로그 보내기] 로 알려 주세요(앱을 고쳐야 합니다)"))
+        nobody = [f for f in self.unmatched if f not in self.unmatched_why]
+        courseless = [f for f in self.unmatched if f in self.unmatched_why]
+        if nobody:
+            names = " · ".join(os.path.basename(f) for f in nobody[:5]) + (" …" if len(nobody) > 5 else "")
+            out.append(Note("어느 학생 것인지 모르는 개별증빙 %d개 — 붙이지 않습니다. 파일 이름에 학생 이름(또는 명단의 소학회명)이 있어야 합니다: %s"
+                            % (len(nobody), " · ".join(os.path.basename(f) for f in nobody[:5])),
+                            what=f"어느 학생 것인지 모르는 개별증빙 {len(nobody)}개 — 어느 줄에도 붙이지 않습니다",
+                            where="개별증빙 폴더의 파일: " + names,
+                            todo="파일 이름(또는 하위 폴더 이름)에 학생 이름이나 명단의 소학회명을 넣고 [다시 읽기]"))
+        if courseless:
+            # TA 교과목 여럿인 학생 — 교과목 증빙인데 교과목 이름이 명단과 달라 어느 줄인지 모르면 아무 줄에도 붙이지 않는다(담당자 2026-12-14)
+            names = " · ".join(f"{os.path.basename(f)} ({self.unmatched_why[f]})" for f in courseless[:5]) + (" …" if len(courseless) > 5 else "")
+            out.append(Note("교과목 줄이 여럿인 학생의 개별증빙 %d개 — 어느 교과목인지 몰라 붙이지 않습니다: %s" % (len(courseless), names),
+                            what=f"교과목 줄이 여럿인 학생의 개별증빙 {len(courseless)}개 — 어느 교과목 줄의 것인지 몰라 붙이지 않습니다",
+                            where="개별증빙 폴더의 파일: " + names,
+                            todo="파일 이름의 교과목을 명단 엑셀의 강좌명과 같게 고치고 [다시 읽기]"))
         # ERP 청구내역 표에서는 줄을 적요로 구분한다 — 같은 적요가 둘이면 어느 줄이 누구 것인지 모른다
         summaries = [self.row_summary(i) for i in range(len(self.people))]
         same = sorted({t for t in summaries if t and summaries.count(t) > 1})
+        chosen = self.selected if len(self.selected) == len(summaries) else [True] * len(summaries)
         for text in same:
-            out.append(f"개별 적요가 같은 줄이 둘 이상입니다: {text} — {self.spec.rules_file} 로 구분되게 고치세요")
+            # 넣을 사람 둘 이상이 같은 적요면 넣기를 막는다 — 같은 이름 두 학생(학번이 다름)이 한 줄로 보여, 신청 전 대조가 정상 줄을
+            # '두 번 들어감' 으로 지우라 하고 첨부만 다시 올리기는 남의 서류를 붙였다(2026-11-16 검수). 한쪽만 넣으면 알리기만.
+            both = sum(1 for t, on in zip(summaries, chosen) if t == text and on) > 1
+            out.append(Note(f"개별 적요가 같은 줄이 둘 이상입니다: {text} — {self.spec.rules_file} 로 구분되게 고치세요",
+                            level=FIX if both else CHECK,
+                            what=f"개별 적요가 같은 줄이 둘 이상: {text} — ERP 청구내역에서 어느 줄이 누구 것인지 모릅니다",
+                            where=f"적요 규칙 파일 「{self.spec.rules_file}」(사용자 폴더)",
+                            todo="같은 이름이면 그 파일의 '행적요:' 줄을 '행적요: {대표적요}_{이름}({학번})' 처럼 학번이 들어가게 고친 뒤 [다시 읽기]"))
         return out
 
     def _project_text(self) -> str:
@@ -365,27 +341,25 @@ class Job:
         chosen = self.chosen()
         total = sum(self.people[i].amount or 0 for i in chosen)
         spec = self.spec
-        where = (f"지급예정년월: {self.pay_ym} · 소득자 구분: {self.tab}" if spec.payroll else
-                 f"일반청구 탭 · 증빙구분 {spec.evidence} · 청구구분 (90) 기타 · 입금처 구분: {self.tab}")
-        notice = self.notice
-        found = ([f"지급 공문: {os.path.basename(notice.path)} — 제목 '{notice.title or '못 찾음'}' · 비목 {notice.category or '못 찾음'}"
-                  + (f" · 금액 {notice.amount:,}원" if notice.amount else "")]
-                 if notice is not None and notice.path else ["지급 공문: 찾지 못함 — 비목 · 대표적요를 확인하세요"]
-                 if notice is not None else [])
+        where = f"지급예정년월: {self.pay_ym} · 소득자 구분: {self.tab}"
         return [f"종류: {spec.name} (비목 {self.pay_category or '—'})" + (" · 시험(대표적요 앞에 [시험])" if self.test_mode else ""),
                 f"ERP 과제: {self._project_text()}",
                 f"폴더: {self.folder}", f"명단: {os.path.basename(self.roster.path)} — {self.roster.title or '제목 없음'}",
-                *found,
                 f"대표적요: {self.main_summary}", where,
                 f"넣을 사람 {self.count_text(chosen)} / 명단 {self.count_text(list(range(len(self.people))))} · 합계 {total:,}원",
                 f"공통증빙 {len(self.common_files)}개 · 개별증빙 {sum(len(v) for v in self.person_files.values())}개"]
 
 
 def _files_under(folder: str) -> list[str]:
+    """공통 · 개별증빙 폴더의 파일 — '기타' · '사용안함' · '이전' 같은 폴더와 숨은 · 임시 파일은 붙이지 않는다(카드청구 · 출장증빙과 같은 규칙,
+    2026-11-16 검수: '공통증빙/기타/지난달_명단_사용안함.pdf' 가 모든 학생 줄에 붙었다)."""
+    from ..travel.model import skip_part
     out = []
-    for root, _dirs, files in os.walk(folder):
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in sorted(dirs) if not skip_part(Path(d) / "x")]
         for fn in sorted(files):
-            out.append(os.path.join(root, fn))
+            if not skip_part(Path(fn)):
+                out.append(os.path.join(root, fn))
     return attach.attachable(out)
 
 
@@ -411,16 +385,21 @@ def _course_keys(course: str) -> set[str]:
 
 
 def _rows_of_student(key: str, indexes: list[int], people: list[roster_mod.Person]) -> list[int]:
-    """같은 이름 줄들 중 이 파일(경로 글자 key)의 줄. 담당자 규칙(2026-10-14): 학번이 다르면 다른 학생, 학번까지 같으면
+    """같은 이름 줄들 중 이 파일(경로 글자 key)의 줄 — _course_match 의 줄만."""
+    return _course_match(key, indexes, people)[0]
+
+
+def _course_match(key: str, indexes: list[int], people: list[roster_mod.Person]) -> tuple[list[int], bool]:
+    """(이 파일의 줄, 교과목 글자로 골랐는지). 담당자 규칙(2026-10-14): 학번이 다르면 다른 학생, 학번까지 같으면
     한 학생이 교과목 여럿을 맡은 것. 그래서 학번으로 학생을 정하고(동명이인이면 경로에 학번이 있어야 한다), 그 학생의 줄이
-    여럿이면 **경로에 교과목이 적힌 줄만** — 교과목이 하나도 없는 파일(개인 서류)만 그 학생의 모든 줄에 붙인다.
+    여럿이면 **경로에 교과목이 적힌 줄만** — 교과목이 하나도 없는 파일(개인 서류)만 그 학생의 모든 줄에 붙인다(그때 둘째 값이 False).
     담당자 주의(2026-10-22): 한 학생이 A · B · C 과목 TA 면 A 과목 줄에 B · C 과목 개별증빙이 붙어서는 안 된다. 그래서
     교과목은 띄어쓰기 · 괄호 · 대소문자를 무시하고 맞추고('자료구조(01분반)' ↔ '자료구조 근무일지'), '자료구조' 와 '자료구조실습' 처럼
     한 이름이 다른 이름에 들어 있으면 **더 긴 쪽이 맞는 줄**만 고른다. 두 교과목이 다 적힌 파일은 그 두 줄에만(셋째 줄 아님)."""
     if len({people[i].student_no for i in indexes}) > 1:
         indexes = [i for i in indexes if people[i].student_no and people[i].student_no in key]
         if len({people[i].student_no for i in indexes}) != 1:
-            return []
+            return [], False
     loose_key = _loose(key)
     matched: dict[int, str] = {}            # 줄 → 경로에 든 그 줄의 교과목 글자(가장 긴 것)
     for i in indexes:
@@ -428,10 +407,65 @@ def _rows_of_student(key: str, indexes: list[int], people: list[roster_mod.Perso
         if hits:
             matched[i] = max(hits, key=len)
     if not matched:
-        return indexes                       # 교과목이 없는 개인 서류 — 교과목마다 같은 서류를 붙인다
+        return indexes, False                # 교과목이 없는 개인 서류 — 교과목마다 같은 서류를 붙인다(_course_unknown 이 한 번 더 본다)
     # '자료구조' 줄은 '자료구조실습' 줄이 맞은 파일에서는 빠진다(그 글자가 더 긴 이름의 일부일 뿐). 서로 다른 두 과목이 다 적혔으면 둘 다 남는다
     return [i for i in indexes if i in matched
-            and not any(j != i and matched[i] != matched[j] and matched[i] in matched[j] for j in matched)]
+            and not any(j != i and matched[i] != matched[j] and matched[i] in matched[j] for j in matched)], True
+
+
+def _plain(text) -> str:
+    """교과목 자리 견주기용 — _loose 에서 숫자까지 뗀다(문서번호 '2026-133' · 학번이 파일마다 달라서)."""
+    return re.sub(r"\d+", "", _loose(text))
+
+
+def _without_name(rel: str, name: str) -> str:
+    stem = os.path.splitext(str(rel))[0]
+    text = _plain(stem)
+    me = _plain(name)
+    return text.replace(me, "") if len(me) >= 2 else text
+
+
+def _course_templates(picked: list[tuple[str, str, set]], people: list[roster_mod.Person], keys: set[str]) -> dict[tuple[str, str], set[str]]:
+    """폴더 파일 이름의 '교과목 자리' — 교과목이 적힌 파일에서 이름 · 숫자 · 교과목을 빼고 남은 앞 · 뒤 글자.
+    (나)형 TA 개별증빙은 '2026-133 [지원신청] 근로장학금 지출자료(교과목)_(이름_학번).pdf' 처럼 한 꼴이라, 그 꼴에서 교과목 자리에
+    서로 다른 교과목이 둘 이상 들어간 것만 자리로 본다(한 파일뿐인 꼴은 우연일 수 있다)."""
+    plain_keys = sorted({_plain(k) for k in keys if len(_plain(k)) >= 2}, key=len, reverse=True)
+    slots: dict[tuple[str, str], set[str]] = {}
+    for _path, rel, hits in picked:
+        if not hits:
+            continue
+        text = _without_name(rel, people[min(hits)].name)
+        key = next((k for k in plain_keys if k in text), "")
+        if not key:
+            continue
+        at = text.find(key)
+        pair = (text[:at], text[at + len(key):])
+        if len(pair[0]) + len(pair[1]) >= 2:
+            slots.setdefault(pair, set()).add(key)
+    return {pair: found for pair, found in slots.items() if len(found) >= 2}
+
+
+def _course_unknown(rel: str, rows: list[int], people: list[roster_mod.Person], templates: dict, keys: set[str]) -> str:
+    """교과목 줄이 여럿인 학생의 파일인데 그 학생의 교과목 글자가 없을 때 — 개인 서류(모든 교과목 줄에)인지, 교과목 증빙인데
+    교과목 이름이 ERP · 명단과 달라 못 알아본 것인지. 뒤의 것이면 까닭(붙이지 않는다 — 담당자 2026-12-14 "erp에서 교과목별로도 따로
+    입력하기 때문에 구분해서 증빙 업로드 해야 합니다": 전에는 모든 교과목 줄에 붙여 A 과목 줄에 B 과목 지출자료가 들어갈 수 있었다).
+    교과목 증빙으로 보는 것: 다른 교과목 이름이 들어 있음 · 폴더 파일 이름의 교과목 자리(_course_templates)에 다른 글자가 있음."""
+    me = people[rows[0]]
+    text = _without_name(rel, me.name)
+    own = {_plain(k) for i in rows for k in _course_keys(people[i].course)}
+    other = sorted({_plain(k) for k in keys} - own - {""}, key=len, reverse=True)
+    # 다른 교과목 이름 — 괄호 안 조각('01분반' → '분반')처럼 짧은 것은 서류 낱말과 헷갈려 세 글자부터
+    seen = next((k for k in other if len(k) >= 3 and k in text), "")
+    if not seen:
+        for (head, tail), _found in templates.items():
+            if text.startswith(head) and text.endswith(tail) and len(text) - len(head) - len(tail) >= 2:
+                seen = text[len(head):len(text) - len(tail)]
+                break
+    if not seen:
+        return ""
+    courses = [people[i].course for i in rows if people[i].course]
+    where = " · ".join(dict.fromkeys(courses)) if courses else "적요로 교과목을 가르지 못함"
+    return f"{me.name or me.student_no}: 교과목 줄 {len(rows)}개({where}) 중 어느 줄의 것인지 모름 — 파일 이름의 교과목을 ERP 적요의 교과목과 같게 고치세요"
 
 
 def course_rows_of(index: int, people: list[roster_mod.Person]) -> list[int]:
@@ -476,30 +510,88 @@ def _rows_of_group(key: str, people: list[roster_mod.Person]) -> list[int]:
     return rows if len(students) == 1 else []
 
 
-def assign_person_files(files: list[str], base: str, people: list[roster_mod.Person]) -> tuple[dict[int, list[str]], list[str]]:
+_LEAD_SKIP = re.compile(r"^[\s\d._\-()\[\]{}（）·,]+")     # 파일 이름 앞의 차례 번호 '01_' · '1. ' · '(2)' 는 건너뛴다
+
+
+def lead_names(rel: str, names: list[str]) -> list[str]:
+    """경로(개별증빙 폴더 기준)의 칸마다 — 하위 폴더 이름 · 파일 이름 — 맨 앞에 오는 이름. names 는 _squash 한 이름들.
+    한 칸 맨 앞에 둘이 걸리면('이은' · '이은지') 긴 이름."""
+    out: list[str] = []
+    parts = [p for p in str(rel).replace("\\", "/").split("/") if p]
+    for n, part in enumerate(parts):
+        if n == len(parts) - 1:
+            part = os.path.splitext(part)[0]
+        head = _squash(_LEAD_SKIP.sub("", part))
+        hits = [name for name in names if name and head.startswith(name)]
+        if hits:
+            best = max(hits, key=len)
+            if best not in out:
+                out.append(best)
+    return out
+
+
+def assign_person_files(files: list[str], base: str, people: list[roster_mod.Person], known_courses=(),
+                        why: dict | None = None) -> tuple[dict[int, list[str]], list[str]]:
     """개별증빙 파일을 학생에게 — 파일명이나 상위 폴더 이름에 이름이 들어 있으면 그 학생. 같은 이름이 둘이면 학번으로 가린다.
-    이름이 없으면 명단의 소학회명(동아리 · 팀)으로 찾는다(_rows_of_group)."""
+    이름이 없으면 명단의 소학회명(동아리 · 팀)으로 찾는다(_rows_of_group). 교과목 줄이 여럿인 학생은 교과목마다(_course_match) —
+    교과목 증빙인데 어느 교과목인지 모르는 파일은 붙이지 않는다(_course_unknown). known_courses 는 people 밖에서 아는 교과목(명단 엑셀),
+    why 를 주면 붙이지 않은 파일마다 까닭(교과목을 몰라서일 때)을 적는다."""
     by_name: dict[str, list[int]] = {}
     for i, p in enumerate(people):
         by_name.setdefault(_squash(p.name), []).append(i)
     assigned: dict[int, list[str]] = {}
     unmatched: list[str] = []
+    picked: list[tuple[str, str, set]] = []
+    loose_rows: set[str] = set()            # 교과목 줄이 여럿인 학생인데 교과목 글자가 없어 모든 줄에 걸린 파일
     for path in files:
         rel = os.path.relpath(path, base).replace("\\", "/")
         key = _squash(rel)
         hits: set[int] = set()
-        for name, indexes in by_name.items():
-            if name and name in key:
-                hits.update(_rows_of_student(key, indexes, people))
+        # '이은' 과 '이은지' 처럼 한 이름이 다른 이름에 들어 있으면 긴 이름만 — 둘 다 걸려 '어느 학생 것인지 모름' 이 되면 고칠 길이 없었다(2026-11-16 검수)
+        found = [name for name in by_name if name and name in key]
+        found = [name for name in found if not any(name != other and name in other for other in found)]
+        if len(found) > 1:
+            # 이름이 둘 이상이면 파일 이름(또는 하위 폴더 이름) 맨 앞의 이름이 그 사람 — '김민숙 국내 출장신청서(방주희 외,…).pdf' 는 김민숙 것.
+            # 전에는 두 사람에 걸려 아무 줄에도 붙지 않았고, 첨부만 다시 올리기가 옛 첨부를 지운 뒤 이 파일 없이 올렸다(담당자 2026-12-11)
+            leads = lead_names(rel, found)
+            if len(leads) == 1:
+                found = leads
+        loose = False
+        for name in found:
+            rows, by_course = _course_match(key, by_name[name], people)
+            hits.update(rows)
+            loose = loose or (len(rows) > 1 and not by_course)
         if not hits:
             hits.update(_rows_of_group(key, people))
+        if not hits:
+            # 이름 없이 학번 · 사번만 적힌 파일(담당자 2026-12-11 "개별증빙은 이름, 사번or학번 등으로 구별") — 앞뒤가 다른 숫자가 아닌 번호가
+            # 한 사람 것일 때만. 6자리 아래는 날짜 · 금액과 헷갈려 보지 않는다
+            numbers = {no for no in {re.sub(r"\D", "", p.student_no or "") for p in people}
+                       if len(no) >= 6 and re.search(rf"(?<!\d){no}(?!\d)", rel)}
+            if len(numbers) == 1:
+                no = numbers.pop()
+                rows, by_course = _course_match(key, [i for i, p in enumerate(people) if re.sub(r"\D", "", p.student_no or "") == no], people)
+                hits.update(rows)
+                loose = len(rows) > 1 and not by_course
         # 한 학생의 줄만 맞았을 때만 붙인다 — 두 학생에 걸리면 사람이 정한다
         students = {(_squash(people[i].name), people[i].student_no) for i in hits}
-        if hits and len(students) == 1:
-            for i in sorted(hits):
-                assigned.setdefault(i, []).append(path)
-        else:
+        picked.append((path, rel, hits if hits and len(students) == 1 else set()))
+        if loose and len(students) == 1:
+            loose_rows.add(path)
+    keys = {k for p in people for k in _course_keys(p.course)} | {k for c in known_courses for k in _course_keys(c)}
+    templates = _course_templates(picked, people, keys) if loose_rows else {}
+    for path, rel, hits in picked:
+        if not hits:
             unmatched.append(path)
+            continue
+        reason = _course_unknown(rel, sorted(hits), people, templates, keys) if path in loose_rows else ""
+        if reason:
+            unmatched.append(path)
+            if why is not None:
+                why[path] = reason
+            continue
+        for i in sorted(hits):
+            assigned.setdefault(i, []).append(path)
     return assigned, unmatched
 
 
@@ -516,73 +608,57 @@ def load_job(folder: str, excel: str | None = None, rules: dict[str, str] | None
         entries = []
     candidates = [os.path.join(folder, n) for n in entries
                   if n.lower().endswith(EXCEL_SUFFIXES) and not n.startswith(("~$", "."))]
-    if not spec.payroll:
-        # 개인 지급 — 지급내역 · 지원내역 엑셀을 먼저(폴더 바로 아래에 없으면 공통증빙 안에서). 다른 엑셀(견적 등)은 뒤로
-        named = kinds._excels_under(folder, kinds.PERSONAL_EXCEL_WORDS)
-        candidates = named + [c for c in candidates if c not in named]
     chosen = excel if excel and os.path.isfile(excel) else (candidates[0] if candidates else "")
-    roster = roster_mod.read(chosen) if chosen else roster_mod.Roster(path="", warnings=["폴더 바로 아래에 명단 엑셀(.xlsx)이 없습니다"])
+    roster = roster_mod.read(chosen) if chosen else roster_mod.Roster(path="", warnings=[Note(
+        "폴더 바로 아래에 명단 엑셀(.xlsx)이 없습니다", level=FIX, where=f"폴더 「{os.path.basename(folder)}」 바로 아래",
+        todo="명단 엑셀(.xlsx)을 폴더 바로 아래에 두고 [다시 읽기]")])
     job = Job(folder=folder, roster=roster, excel_candidates=candidates, rules=rules, kind=spec_for(kind).kind)
     if len(candidates) > 1 and not excel:
-        job.warnings.append("엑셀이 %d개 있어 첫 것을 읽었습니다: %s" % (len(candidates), os.path.basename(chosen)))
+        job.warnings.append(Note("엑셀이 %d개 있어 첫 것을 읽었습니다: %s" % (len(candidates), os.path.basename(chosen)),
+                                 what=f"엑셀이 {len(candidates)}개라 「{os.path.basename(chosen)}」 을 명단으로 읽었습니다",
+                                 where=f"폴더 「{os.path.basename(folder)}」 바로 아래",
+                                 todo="명단이 다른 엑셀이면 ③ 오른쪽 칸에서 명단 엑셀을 바꾸세요"))
     for d in _subdirs_with(folder, COMMON_DIR_WORD):
         job.common_files.extend(_files_under(d))
     person_dirs = _subdirs_with(folder, PERSON_DIR_WORD)
     files = [f for d in person_dirs for f in _files_under(d)]
     if person_dirs:
-        job.person_files, job.unmatched = assign_person_files(files, person_dirs[0] if len(person_dirs) == 1 else folder, roster.people)
+        job.person_files, job.unmatched = assign_person_files(files, person_dirs[0] if len(person_dirs) == 1 else folder, roster.people,
+                                                              why=job.unmatched_why)
     if not job.common_files and not files:
-        job.warnings.append("공통증빙\\ · 개별증빙\\ 폴더가 비어 있거나 없습니다 — 첨부 없이 넣습니다")
-    if spec.payroll:
-        job.main_summary = main_summary(roster.title, rules) if roster.title else ""
-    else:
-        _read_notice(job, entries, rules)
+        job.warnings.append(Note("공통증빙\\ · 개별증빙\\ 폴더가 비어 있거나 없습니다 — 첨부 없이 넣습니다",
+                                 what="공통증빙 · 개별증빙 폴더가 비어 있거나 없어 첨부 없이 넣습니다",
+                                 where=f"폴더 「{os.path.basename(folder)}」 — 이름에 '공통' · '개별' 이 든 하위 폴더",
+                                 todo="첨부할 서류가 있으면 그 하위 폴더에 넣고 [다시 읽기]"))
+    named = kinds.named_kind(folder)
+    if named and named != spec.kind:
+        job.warnings.append(Note(f"폴더 · 명단 이름으로는 {kinds.name_of(named)} 인데 {spec.name} 으로 넣습니다(비목 {spec.code}) — "
+                                 "맞지 않으면 오른쪽 칸 위의 '종류' 를 바꾸세요",
+                                 what=f"폴더 · 명단 이름은 {kinds.name_of(named)} 인데 {spec.name}(비목 {spec.code})으로 넣습니다",
+                                 where="③ 오른쪽 칸 위 '종류'", todo=f"{kinds.name_of(named)} 이 맞으면 '종류' 를 바꾸세요"))
+    job.main_summary = main_summary(roster.title, rules) if roster.title else ""
     job.pay_ym = time.strftime("%Y-%m")
     job.selected = [bool(p.name) and p.amount is not None and p.amount > 0 for p in roster.people]
-    job.default_summary, job.default_category = job.main_summary, job.category
+    job.default_summary = job.main_summary
     return job
 
 
 def keep_edits(job: Job, old: Job) -> None:
     """같은 폴더를 다시 읽을 때([다시 읽기] · 엑셀 바꾸기 · 종류 바꾸기) 사람이 고친 것을 남긴다.
     담당자 실제(2026-10-20 13:40 → 13:42): 고친 대표적요가 다시 읽기로 공문 제목으로 돌아갔고, (2026-10-21) 임시저장해 체크가 풀린
-    학생들이 다시 체크돼 같은 청구서에 또 넣으려 했다. 대표적요 · 비목은 종류가 같을 때만(장학금 02_ ↔ 혁신인재지원금 03_)."""
+    학생들이 다시 체크돼 같은 청구서에 또 넣으려 했다. 대표적요는 종류가 같을 때만(장학금 02_ ↔ 혁신인재지원금 03_)."""
     if old.pay_ym and re.fullmatch(r"\d{4}-\d{2}", old.pay_ym):
         job.pay_ym = old.pay_ym
     job.tab = old.tab
-    if old.kind == job.kind:
-        if old.category and old.category != old.default_category:
-            job.category = old.category
-        if old.main_summary and old.main_summary != old.default_summary:
-            job.main_summary = old.main_summary
+    if old.kind == job.kind and old.main_summary and old.main_summary != old.default_summary:
+        job.main_summary = old.main_summary
+    # 사람이 풀었거나 넣어서 풀린 체크만 이어받는다 — 금액이 비어 앱이 저절로 푼 체크까지 이어받으면, 금액을 적고 [다시 읽기] 해도
+    # 그 학생이 빠진 채 넣어졌다(2026-11-16 검수). 앱이 처음에 켜 두었던(이름 · 금액이 있던) 사람의 체크가 풀린 것만 센다.
     unchecked = {(_squash(p.name), p.student_no, _squash(p.course))
-                 for p, on in zip(old.people, old.selected) if not on}
+                 for p, on in zip(old.people, old.selected) if not on and bool(p.name) and p.amount is not None and p.amount > 0}
     for i, p in enumerate(job.people):
         if (_squash(p.name), p.student_no, _squash(p.course)) in unchecked:
             job.selected[i] = False
-
-
-def _read_notice(job: Job, entries: list[str], rules: dict[str, str]) -> None:
-    """개인 지급 — 공통증빙 · 폴더 바로 아래 PDF 중 지급 공문을 찾아 비목 · 대표적요를 정한다(담당자 2026-10-19:
-    "지급 공문의 비목이랑 적요 찾고"). 제목을 못 찾으면 명단 제목 → 폴더 이름. 비목을 못 찾으면 비워 두고 화면에서 고른다."""
-    root_files = [os.path.join(job.folder, n) for n in entries if os.path.isfile(os.path.join(job.folder, n))]
-    found = notice_mod.find(list(job.common_files) + attach.attachable(root_files))
-    job.notice = found
-    job.category = found.category
-    # 공문 제목은 '지급' 공문일 때만 대표적요로 — 담당자 실제(2026-10-20): 10월 재직자 지원 폴더의 공문이 '… 지도교수 추가'(계획 변경)여서
-    # 대표적요가 그 제목이 됐고, 담당자가 명단 제목으로 고쳤다(9월 실제 청구서도 명단 제목 '… 지원내역(9월)'). 지급 공문이 아니면 명단 제목.
-    paid = "지급" in (found.title or "")
-    title = ((found.clean_title if paid else "") or job.roster.title or found.clean_title
-             or os.path.basename(os.path.normpath(job.folder)))
-    job.main_summary = main_summary(title, rules, found.code)
-    if found.clean_title:
-        # 명단 위 제목이 없다는 알림은 공문 제목이 있으면 필요 없다
-        job.roster.warnings = [w for w in job.roster.warnings if not w.startswith("표 위에 제목")]
-    if not found.path:
-        job.warnings.append("지급 공문(공통증빙의 PDF)을 찾지 못했습니다 — 대표적요는 "
-                            + ("명단 제목" if job.roster.title else "폴더 이름") + "으로 만들었습니다. 비목 · 대표적요를 확인하세요")
-    elif not found.clean_title:
-        job.warnings.append(f"지급 공문({os.path.basename(found.path)})에서 제목을 찾지 못했습니다 — 대표적요를 확인하세요")
 
 
 # ── ERP 흐름 ──────────────────────────────────────────────────────────────
@@ -603,6 +679,8 @@ class PersonResult:
     # 저장은 했지만 [신청] 전에 사람이 ERP 에서 봐야 할 것 — 담당자 결정(2026-10-14): 소득구분이 앱으로 안 바뀌면
     # 멈추지 말고 그대로 임시저장한 뒤 신청 전 확인 목록으로 알린다
     review: list[str] = field(default_factory=list)
+    # 미리 보기에서 이 줄에 볼 것(checks.Note) — 명단 줄의 문제는 Job.problems() 쪽에 있다(같은 것을 두 번 세지 않게)
+    notes: list = field(default_factory=list)
 
 
 @dataclass
@@ -622,13 +700,19 @@ class ScholarshipReport:
     def present(self) -> int:
         return sum(1 for r in self.results if r.status == "present")
 
+    @property
+    def skipped(self) -> int:
+        """노란 띠의 [이 건 넘기기] 로 넘긴 사람 — 체크가 남아 다시 누르면 넣는다."""
+        return sum(1 for r in self.results if r.status == "skipped")
+
     def review_items(self) -> list[str]:
         """[신청] 전에 ERP 에서 확인할 것 — 결과 창 · 진행 기록 · 로그에 그대로 보인다."""
         return [f"{r.index + 1}. {r.name} — {item}" for r in self.results for item in r.review]
 
     def lines(self) -> list[str]:
         out = ["미리 보기 (ERP 에 넣지 않음)" if self.dry_run else f"ERP 임시저장 {self.saved}명"
-               + (f" · 이미 청구내역에 있어 건너뜀 {self.present}명" if self.present else "") + (" — 멈춤" if self.stopped else "")]
+               + (f" · 이미 청구내역에 있어 건너뜀 {self.present}명" if self.present else "")
+               + (f" · 넘김 {self.skipped}명" if self.skipped else "") + (" — 멈춤" if self.stopped else "")]
         if self.blocked:
             out.append("✗ " + self.blocked)
         review = self.review_items()
@@ -639,7 +723,7 @@ class ScholarshipReport:
             out.append("신청 전 대조: " + self.check.heading())
             out.extend("  ! " + item for item in self.check.problems)
         for r in self.results:
-            mark = {"saved": "✓", "present": "=", "planned": "·", "stopped": "■", "failed": "✗"}.get(r.status, "·")
+            mark = {"saved": "✓", "present": "=", "planned": "·", "stopped": "■", "failed": "✗", "skipped": "–"}.get(r.status, "·")
             out.append(f"{mark} {r.index + 1}. {r.name}" + (f" — {r.note}" if r.note else ""))
             out.extend("    " + line for line in r.lines)
         if not self.dry_run:
@@ -789,20 +873,30 @@ def plan_person(job: Job, index: int) -> PersonResult:
     result.lines = [f"학번 {p.student_no or '—'} · 청구액 {p.amount:,}원" if p.amount else f"학번 {p.student_no or '—'} · 청구액 —",
                     f"적요: {job.row_summary(index)}",
                     f"첨부 {len(files)}개" + (": " + " · ".join(os.path.basename(f) for f in files[:6]) if files else "")]
-    if p.foreign_nation and job.spec.payroll:
+    if p.foreign_nation:
         result.lines.append(f"국적 {p.nation}(명단) — 넣을 때 앱이 ERP 국적조회에서 고릅니다(못 고르면 노란 띠로 묻습니다)")
-    notes = [p.note] if p.note else []
+    who = f"{p.name}" + (f"({p.course})" if p.course else "")
+    notes = []
     if (job.person_files or job.unmatched) and not job.person_files.get(index):
-        notes.append("개별증빙 없음 — 공통증빙만 붙습니다")
+        notes.append(Note("개별증빙 없음 — 공통증빙만 붙습니다", what=f"{who} — 개별증빙이 없어 공통증빙만 붙습니다",
+                          where="개별증빙 폴더", person=index,
+                          todo="이 학생 서류가 있으면 파일 이름(또는 하위 폴더 이름)에 이름을 넣고 [다시 읽기]. 원래 없으면 그대로"))
     shared = job.shared_course_files(index)
     if shared:
         # TA 교과목 여럿인 학생 — 교과목 이름이 없는 파일은 개인 서류로 보고 모든 교과목 줄에 붙인다. 다른 과목 증빙이면 파일 이름에 교과목을 넣어야 한다
-        notes.append("교과목 이름이 없는 개별증빙 %d개는 이 학생의 교과목 줄 모두에 붙습니다(다른 과목 서류면 파일 이름에 교과목을 넣으세요): %s"
-                     % (len(shared), " · ".join(os.path.basename(f) for f in shared[:4])))
-    if p.foreign_nation and job.spec.payroll:
-        notes.append(f"외국인({p.nation}) — 국적은 앱이 고름")
-    if notes:
-        result.note = " · ".join(notes)
+        names = " · ".join(os.path.basename(f) for f in shared[:4])
+        notes.append(Note("교과목 이름이 없는 개별증빙 %d개는 이 학생의 교과목 줄 모두에 붙습니다(다른 과목 서류면 파일 이름에 교과목을 넣으세요): %s"
+                          % (len(shared), names), what=f"{who} — 교과목 이름이 없는 개별증빙 {len(shared)}개가 이 학생의 교과목 줄 모두에 붙습니다",
+                          where="개별증빙 폴더의 파일: " + names, person=index,
+                          todo="한 과목 서류면 파일 이름에 교과목을 넣고 [다시 읽기]. 모든 과목에 쓰는 개인 서류면 그대로"))
+    if p.foreign_nation:
+        notes.append(Note(f"외국인({p.nation}) — 국적은 앱이 고름", level=INFO, what=f"{who} — 외국인 학생(국적 {p.nation})",
+                          where=f"{job.roster.where} {p.row}행 — 국적 칸", person=index,
+                          todo="할 일 없음 — 넣을 때 앱이 ERP 국적조회에서 고릅니다(못 고르면 노란 띠로 묻습니다)"))
+    result.notes = notes
+    texts = ([p.note] if p.note else []) + [str(n) for n in notes]
+    if texts:
+        result.note = " · ".join(texts)
     return result
 
 
@@ -832,6 +926,8 @@ def run(page, frame, job: Job, log: Callable[[str], None], ask: Ask, wait: Calla
         log("%s 청구 멈춤 — %s" % (job.spec.name, why))
         return report
     already = _already_on_sheet(frame, job, chosen, log) if why != "새 청구서" else {}
+    # 노란 띠에 [이 건 넘기기](담당자 2026-12-16 — claims/skip.py) — 그 사람의 첨부가 작성 화면에 아직 없고 국적을 바꾸지 않았을 때만
+    person_ask = skip.offering(ask, lambda: _clean_person(frame))
     for index in chosen:
         if index in already:
             result = new_result(job, index)
@@ -849,16 +945,22 @@ def run(page, frame, job: Job, log: Callable[[str], None], ask: Ask, wait: Calla
         result = new_result(job, index)
         live.clear()
         try:
-            ok, note = _run_person(page, frame, job, index, log, ask, wait, live, result, auto_pick)
+            ok, note = _run_person(page, frame, job, index, log, person_ask, wait, live, result, auto_pick,
+                                   first=not any(r.status == "saved" for r in report.results))
+        except skip.SkipItem:
+            ok, note = _after_skip(page, frame, p.name, log)
+            result.lines.append(note)
         except Exception as error:  # noqa: BLE001 — 한 사람에서 터져도 어디까지 됐는지는 알려 준다
             log("%s 청구 오류(%s)\n%s" % (job.spec.name, p.name, traceback.format_exc()))
             ok, note = False, "오류: " + (str(error).splitlines()[0][:100] if str(error) else type(error).__name__)
         report.messages.extend(live)
         live.clear()
         result.note = note
-        result.status = "saved" if ok else "stopped"
+        result.status = "skipped" if ok == "skipped" else "saved" if ok else "stopped"
         report.results.append(result)
-        notify(index, "review" if ok and result.review else result.status, note)     # 저장했지만 신청 전 확인할 것이 있다
+        notify(index, "review" if result.status == "saved" and result.review else result.status, note)     # 저장했지만 신청 전 확인할 것이 있다
+        if result.status == "skipped":
+            continue
         if not ok:
             report.stopped = True
             log("%s 청구 멈춤 — %d. %s: %s" % (job.spec.name, index + 1, p.name, note))
@@ -867,8 +969,34 @@ def run(page, frame, job: Job, log: Callable[[str], None], ask: Ask, wait: Calla
     for item in report.review_items():
         log("  신청 전 확인: " + item)
     if report.saved or report.present:
-        report.check = check_sheet(frame, job, log, wait, partial=report.stopped)
+        report.check = check_sheet(frame, job, log, wait, partial=report.stopped or bool(report.skipped))
     return report
+
+
+def _clean_person(frame) -> bool:
+    """작성 화면에 [저장] 하지 않은 그 사람의 첨부가 없고 국적도 기본(KR)인가 — 아니면 넘기지 않는다(다음 사람의 [저장] 에 첨부가 함께 들어가고,
+    다음 사람이 내국인이면 앱은 국적을 되돌리지 않는다)."""
+    return attach.file_count(frame) == 0 and _state(frame, ["NATION_CD"])["NATION_CD"] in ("", "KR")
+
+
+def _after_skip(page, frame, name: str, log) -> tuple[object, str]:
+    """[이 건 넘기기] 뒤 — 그 사람에서 앱이 연 창(소득자 · 국적 · 파일등록)을 닫고(창 닫기) 첨부가 작성 화면에 없으면 넘긴다. 다음 사람은 탭 · 비목 ·
+    소득구분 · 소득자부터 다시 넣으므로 넘긴 사람의 칸은 덮인다."""
+    from .payee import close_stale, find_popup
+    if page is not None:
+        for probe, what in ((person.POPUP_PROBE_JS, "소득자 창"), (nation_mod.POPUP_PROBE_JS, "국적조회 창"), (attach.POPUP_PROBE_JS, "파일등록 창")):
+            popup = find_popup(page.context, probe)
+            if popup is not None:
+                close_stale(popup, lambda _m: None, what)
+    try:
+        clean = _clean_person(frame)
+    except Exception:  # noqa: BLE001 — 화면을 못 읽으면 넘기지 않는다
+        clean = False
+    if not clean:
+        log(f"[이 건 넘기기] — {name}: 작성 화면에 이 사람의 첨부가 이미 들어가(또는 국적을 바꿔) 넘기지 않고 멈춥니다")
+        return False, "넘기려 했지만 작성 화면에 이 사람의 첨부가 이미 들어가(또는 국적을 바꿔) 멈춤 — 이 사람을 마저 넣고 [저장] 하거나 그 입력을 지운 뒤 다시 누르세요"
+    log(f"[이 건 넘기기] — {name}: 넘기고 다음 사람부터 넣습니다")
+    return "skipped", skip.SKIPPED_NOTE
 
 
 def _already_on_sheet(frame, job: Job, chosen: list[int], log) -> dict[int, list[int]]:
@@ -933,8 +1061,9 @@ def sheet_owner(job: Job, req_cnt: str, rows: list[str], appr: str = "") -> tupl
     if not job.test_mode and any(test_mark in re.sub(r"\s+", "", t) for t in rows):
         # 시험 청구서의 줄 '[시험] 02_…' 에도 진짜 대표적요 '02_…' 가 들어 있다 — 진짜 줄을 시험 청구서에 잇지 않는다
         return False, f"작성 화면이 시험 청구서입니다(결의번호 {req_cnt or '?'} · 청구내역 {len(rows)}줄)"
-    if rows and main and all(main in re.sub(r"\s+", "", t) for t in rows):
-        return True, f"이 폴더의 청구서(청구내역 {len(rows)}줄의 적요가 대표적요와 같음)에 이어서"
+    from . import sheet_check
+    if rows and main and sheet_check.belongs(job, rows):
+        return True, f"이 폴더의 청구서(청구내역 {len(rows)}줄의 적요가 이 명단의 적요와 같음)에 이어서"
     return False, f"작성 화면이 이미 저장된 다른 청구서입니다(결의번호 {req_cnt or '?'} · 청구내역 {len(rows)}줄)"
 
 
@@ -1000,7 +1129,7 @@ def _ask_until(check: Callable[[], tuple[bool, str]], ask: Ask, message_for: Cal
 
 
 def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages: list[str],
-                result: PersonResult, auto_pick: bool) -> tuple[bool, str]:
+                result: PersonResult, auto_pick: bool, first: bool = False) -> tuple[bool, str]:
     p = job.people[index]
     summary = job.row_summary(index)
     log("── %d. %s (학번 %s · %s원)" % (index + 1, p.name, p.student_no or "—", f"{p.amount:,}" if p.amount else "—"))
@@ -1010,43 +1139,26 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
         return False, "작성 화면이 다시 뜨지 않음"
 
     spec = job.spec
-    who = spec.who
+    who = "소득자"
 
-    # 1. 탭 — 장학금 · 혁신인재지원금은 인건비(소득성 경비) 탭(저장 뒤 일반청구 탭으로 돌아가므로 사람마다 누른다, 실측 ⑤).
-    #    개인 지급은 일반청구 탭 — 새 청구서 · 저장 뒤의 기본 탭이라 다른 탭일 때만 누른다.
-    tab_name = "인건비(소득성 경비)" if spec.payroll else "일반청구"
-    if spec.payroll or _state(frame, ["TAB_GB"])["TAB_GB"] != spec.tab_id:
-        clicked = frame.evaluate(CLICK_ID_JS, spec.tab_id)
-        if not clicked.get("ok"):
-            return False, f"{tab_name} 탭을 누르지 못함: " + str(clicked.get("why", ""))
-        if not wait_until(lambda: _state(frame, ["TAB_GB"])["TAB_GB"] == spec.tab_id, wait, tries=20):
-            return False, f"{tab_name} 탭으로 바뀌지 않음"
-        wait(0.3)
+    # 1. 탭 — 장학금 · 혁신인재지원금은 인건비(소득성 경비) 탭(저장 뒤 일반청구 탭으로 돌아가므로 사람마다 누른다, 실측 ⑤)
+    clicked = frame.evaluate(CLICK_ID_JS, TAB_ID)
+    if not clicked.get("ok"):
+        return False, "인건비(소득성 경비) 탭을 누르지 못함: " + str(clicked.get("why", ""))
+    if not wait_until(lambda: _state(frame, ["TAB_GB"])["TAB_GB"] == TAB_VALUE, wait, tries=20):
+        return False, "인건비(소득성 경비) 탭으로 바뀌지 않음"
+    wait(0.3)
 
-    # 2. 비목 → 소득구분 (인건비구분 라디오는 건드리지 않는다) / 개인 지급: 비목 → 증빙구분 기타 (청구구분 라디오는 (90) 기타 그대로)
+    # 2. 비목 → 소득구분 (인건비구분 라디오는 건드리지 않는다)
     category = job.pay_category
-    if not category:
-        return False, "비목이 없습니다 — 화면에서 비목을 고른 뒤 다시 누르세요"
     r = _set(frame, "select", "PAY_EXP_CD", category)
     if not r.get("ok"):
         return False, f"비목을 '{category}' 으로 고르지 못함: " + str(r.get("why", ""))
     wait(0.6)                                                   # 비목을 고르면 잔액·인건비구분이 다시 그려진다
-    if spec.income:
-        r = _set(frame, "select", "INCM_DIV_CD", spec.income)
-        if not r.get("ok"):
-            return False, f"소득구분을 '{spec.income}' 으로 고르지 못함: " + str(r.get("why", ""))
-        result.lines.append(f"✓ 비목 {category} · 소득구분 {spec.income}")
-    if spec.evidence:
-        r = _set(frame, "select", "EVDI_DIV_CD", spec.evidence)
-        if not r.get("ok"):
-            return False, f"증빙구분을 '{spec.evidence}' 로 고르지 못함: " + str(r.get("why", ""))
-        wait(0.4)                                               # 증빙구분에 따라 일자 · 증빙 칸이 다시 그려진다(14절 팝업 ②)
-        result.lines.append(f"✓ 비목 {category} · 증빙구분 {spec.evidence}")
-        ok, why = _ask_until(lambda: _req_div_ok(frame), ask,
-                             lambda w: ("%d. %s — 청구구분이 (90) 기타가 아닙니다(%s). 앱은 청구구분을 누르지 않습니다 — ERP 에서 (90) 기타로 "
-                                        "고른 뒤 [계속]." % (index + 1, p.name, w)), wait)
-        if not ok:
-            return False, "청구구분이 (90) 기타가 아님 — " + why
+    r = _set(frame, "select", "INCM_DIV_CD", spec.income)
+    if not r.get("ok"):
+        return False, f"소득구분을 '{spec.income}' 으로 고르지 못함: " + str(r.get("why", ""))
+    result.lines.append(f"✓ 비목 {category} · 소득구분 {spec.income}")
 
     # 3. 소득자 — 학번이 맞는 행 하나면 앱이, 아니면 사람
     want = {"no": p.student_no}                  # 개별증빙의 학번으로 고르면 그 학번(_recheck_student_no)
@@ -1059,10 +1171,16 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
             return True, ""
         return False, f"작성 화면의 {who}가 {p.name}({want['no'] or '학번 없음'}) 이 아님 (지금: {s['RCV_NM'] or '—'} {s['RCV_CD'] or ''})"
 
-    found = person.search(page, frame, p.name, p.student_no, log, wait=wait, messages=messages, tab=job.tab, auto_pick=auto_pick)
-    result.lines.extend(line.replace("소득자", who) for line in found.lines())      # 일반청구 탭에서는 같은 팝업이 '입금처'
-    if auto_pick and not found.picked and _not_found(found.pick_note) and not person_ok()[0]:
-        found = _recheck_student_no(page, frame, job, index, log, wait, messages, result, want) or found
+    found = None
+    if auto_pick and not _digits(p.student_no):
+        # 명단에 학번 · 사번이 없으면 그 사람 개별증빙의 번호로 먼저 — 번호가 있으면 번호로 먼저, 없으면 이름으로(담당자 2026-11-11).
+        # 전에는 이름으로 먼저 찾고(명단에 학번이 없어 고르지 않음) 그다음에야 개별증빙의 학번으로 찾았다
+        found = _search_by_evidence(page, frame, job, index, log, wait, messages, result, want, first=True)
+    if found is None:
+        found = person.search(page, frame, p.name, p.student_no, log, wait=wait, messages=messages, tab=job.tab, auto_pick=auto_pick)
+        result.lines.extend(found.lines())
+        if auto_pick and _digits(p.student_no) and not found.picked and _not_found(found.pick_note) and not person_ok()[0]:
+            found = _recheck_student_no(page, frame, job, index, log, wait, messages, result, want) or found
     ok, why = _ask_until(person_ok, ask, lambda w: ("%d. %s — %s 팝업에서 %s 을(를) 고르고 [확인] 을 누른 뒤 [계속] 을 누르세요. "
                                                     "팝업이 닫혀 있으면 작성 화면의 돋보기를 눌러 여세요.\n(%s)"
                                                     % (index + 1, p.name, who, p.name, found.pick_note or found.note or w)), wait)
@@ -1070,12 +1188,11 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
         return False, f"{who}를 고르지 못함"
     wait(0.5)
 
-    if spec.income:
-        _ensure_income(frame, wait, log, result, "소득자를 고른 뒤")      # 안 바뀌어도 여기서는 넘어간다 — 저장 직전에 다시 본다
+    _ensure_income(frame, wait, log, result, "소득자를 고른 뒤")      # 안 바뀌어도 여기서는 넘어간다 — 저장 직전에 다시 본다
 
-    # 3-1. 외국인 학생이면 국적 — 국적 칸은 인건비 탭에만 있다(일반청구 탭에는 없음, 14절 표)
+    # 3-1. 외국인 학생이면 국적 — 국적 칸은 인건비 탭에만 있다(14절 표)
     s = _state(frame, ["VW_SSN", "OWNR", "OWNR_INQ_RSLT"])
-    foreign = foreign_reason(s["VW_SSN"], [s["OWNR"], s["OWNR_INQ_RSLT"]], p.foreign_nation) if spec.payroll else ""
+    foreign = foreign_reason(s["VW_SSN"], [s["OWNR"], s["OWNR_INQ_RSLT"]], p.foreign_nation)
     if foreign:
         log("외국인 학생으로 봄: %d. %s (%s)" % (index + 1, p.name, foreign))
         ok, why = _ensure_nation(page, frame, ask, wait, index, p, foreign, "소득자를 고른 뒤", result, log, messages, auto_pick)
@@ -1138,24 +1255,18 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
         result.review.append(item)
         log("신청 전 확인: %d. %s — %s" % (index + 1, p.name, item))
 
-    # 5. 청구액 · 지급예정년월(인건비 탭) · 적요 (· 첫 사람이면 대표적요)
-    fields = [("REQ_AMT", str(p.amount or ""), "청구액")]
-    if spec.payroll:
-        fields.append(("PAY_PLAN_YM", job.pay_ym, "지급예정년월"))
-    fields.append(("REQ_PTCL", summary, "적요"))
+    # 5. 청구액 · 지급예정년월 · 적요 (· 첫 사람이면 대표적요)
+    fields = [("REQ_AMT", str(p.amount or ""), "청구액"), ("PAY_PLAN_YM", job.pay_ym, "지급예정년월"), ("REQ_PTCL", summary, "적요")]
     for element_id, value, label in fields:
         r = _set(frame, "text", element_id, value)
         if not r.get("ok"):
             return False, f"{label} 을(를) 넣지 못함: " + str(r.get("why", ""))
-    if spec.evidence:
-        _supply_and_tax(frame, p, log, wait, result)
     appl = read_state(frame, ["APPL_CONT"]).get("APPL_CONT") or {}
     if appl and not appl.get("readonly") and not appl.get("disabled") and not (appl.get("value") or "").strip():
         r = _set(frame, "text", "APPL_CONT", job.main_summary)
         if r.get("ok"):
             result.lines.append("✓ 대표적요 " + job.main_summary)
-    result.lines.append("✓ 청구액 %s · %s적요 %s" % (f"{p.amount:,}" if p.amount else "—",
-                                                    f"지급예정년월 {job.pay_ym} · " if spec.payroll else "", summary))
+    result.lines.append("✓ 청구액 %s · 지급예정년월 %s · 적요 %s" % (f"{p.amount:,}" if p.amount else "—", job.pay_ym, summary))
 
     # 6. 첨부
     files = job.files_for(index)
@@ -1164,8 +1275,18 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
         # 전에는 [계속] 마다 처음부터 다시 올려 사람이 올린 것과 겹쳤다(2026-10-14 점검).
         want = len(attach.attachable(list(files)))
         base = attach.file_count(frame)
+        if first and base > 0:
+            # 이번 넣기의 첫 사람인데 첨부문서 칸에 벌써 파일이 있다 — 앞에서 [저장] 전에 멈춘 줄의 파일일 수 있다. 그대로 올리면 같은 줄에 겹치거나
+            # (그 사람을 빼고 넣으면) 다음 학생 줄에 앞 학생의 신분증 · 통장이 붙는다(2026-11-16 검수). 사람이 보고 지운 뒤 [계속].
+            log("%d. %s — 첨부문서 칸에 이미 %d개가 있습니다" % (index + 1, p.name, base))
+            if not ask("%d. %s — 첨부문서 칸에 이미 파일 %d개가 있습니다. 앞에서 저장하기 전에 멈춘 줄의 파일일 수 있습니다 — ERP 작성 화면의 "
+                       "첨부문서 목록에서 지운 뒤 [계속] 을 누르세요(이 학생의 파일이 맞으면 그대로 [계속])." % (index + 1, p.name, base)):
+                return False, "첨부문서 칸에 앞 파일이 남아 멈춤"
+            base = attach.file_count(frame)
         rep = attach.upload(page, frame, files, log, wait=wait, messages=messages)
         result.lines.extend(rep.lines())
+        if rep.renamed:
+            result.review.append(rep.review())
         if not rep.ok:
             def attached_ok() -> tuple[bool, str]:
                 added = attach.file_count(frame) - base
@@ -1182,28 +1303,22 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
 
     # 7. 저장 전 검사 — 소득구분은 첨부 뒤에도 한 번 더 보고 고친다(위 _ensure_income). 그래도 안 바뀌면 멈추지 않고
     #    그대로 임시저장한 뒤 '신청 전 확인할 것' 으로 남긴다(담당자 결정 2026-10-14) — [신청] 은 어차피 사람이 검토하고 누른다.
-    income_ok = True
-    if spec.income:
-        income_ok, income_why = _ensure_income(frame, wait, log, result, "저장 직전")
-        if not income_ok:
-            item = f"{income_why} — 앱이 '장학금' 으로 바꾸지 못한 채 임시저장함. ERP 에서 이 줄의 소득구분을 '장학금' 으로 고친 뒤 [신청]"
-            result.review.append(item)
-            log("신청 전 확인: %d. %s — %s" % (index + 1, p.name, item))
+    income_ok, income_why = _ensure_income(frame, wait, log, result, "저장 직전")
+    if not income_ok:
+        item = f"{income_why} — 앱이 '장학금' 으로 바꾸지 못한 채 임시저장함. ERP 에서 이 줄의 소득구분을 '장학금' 으로 고친 뒤 [신청]"
+        result.review.append(item)
+        log("신청 전 확인: %d. %s — %s" % (index + 1, p.name, item))
     if foreign:
         ok, why = _ensure_nation(page, frame, ask, wait, index, p, foreign, "저장 직전", result, log, messages, auto_pick)
         if not ok:
             return False, why
-    s = read_state(frame, ["PAY_EXP_CD", "INCM_DIV_CD", "EVDI_DIV_CD", "REQ_AMT", "REQ_PTCL", "RCV_NM"])
+    s = read_state(frame, ["PAY_EXP_CD", "INCM_DIV_CD", "REQ_AMT", "REQ_PTCL", "RCV_NM"])
     pay = (s.get("PAY_EXP_CD") or {}).get("text", "")
     income = (s.get("INCM_DIV_CD") or {}).get("text", "")
-    evidence = (s.get("EVDI_DIV_CD") or {}).get("text", "")
     amount = (s.get("REQ_AMT") or {}).get("value", "")
-    checks = {f"비목(지금: {pay or '비어 있음'})": _same(pay, category)}
-    if spec.income:
-        checks[f"소득구분(지금: {income or '비어 있음'})"] = _same(income, spec.income) or not income_ok   # 못 바꾼 것은 위에서 확인 목록으로
-    if spec.evidence:
-        checks[f"증빙구분(지금: {evidence or '비어 있음'})"] = _same(evidence, spec.evidence)
-        checks["청구구분(90 기타 아님)"] = _req_div_ok(frame)[0]
+    checks = {f"비목(지금: {pay or '비어 있음'})": _same(pay, category),
+              # 못 바꾼 소득구분은 위에서 확인 목록으로
+              f"소득구분(지금: {income or '비어 있음'})": _same(income, spec.income) or not income_ok}
     checks.update({
         f"청구액(지금: {amount or '비어 있음'})": _digits(amount) == str(p.amount or ""),
         "적요(비어 있음)": bool((s.get("REQ_PTCL") or {}).get("value", "").strip()),
@@ -1242,8 +1357,7 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
     # 소득구분 문제와 같은 뿌리라 멈추지 않고 신청 전 확인 목록으로 남긴다(담당자 결정 2026-10-14).
     added = (totals[2] - (before_totals[2] if len(before_totals) >= 3 else 0)) if len(totals) >= 3 else 0
     if added:
-        item = (f"공제 {added:,}원이 잡힘(장학금이면 0) — ERP 에서 이 줄의 소득구분을 확인한 뒤 [신청]" if spec.payroll else
-                f"공제 {added:,}원이 잡힘({spec.name}(기타)이면 0) — ERP 에서 이 줄을 확인한 뒤 [신청]")
+        item = f"공제 {added:,}원이 잡힘(장학금이면 0) — ERP 에서 이 줄의 소득구분을 확인한 뒤 [신청]"
         result.review.append(item)
         log("신청 전 확인: %d. %s — %s" % (index + 1, p.name, item))
     result.lines.append("✓ 청구내역 %d줄" % rows_after + (f" · 공제합계 {totals[2]:,}" if len(totals) >= 3 else ""))
@@ -1251,45 +1365,6 @@ def _run_person(page, frame, job: Job, index: int, log, ask: Ask, wait, messages
         result.lines.extend("! " + item for item in result.review)
         return True, "임시저장 — 신청 전 확인: " + " / ".join(result.review)
     return True, "임시저장"
-
-
-def _req_div_ok(frame) -> tuple[bool, str]:
-    """일반청구 탭의 청구구분 라디오가 (90) 기타인지 — 앱은 라디오를 누르지 않고 보기만 한다(새 청구서의 기본값이 90, 14절)."""
-    try:
-        value = str(frame.evaluate(REQ_DIV_JS) or "")
-    except Exception:  # noqa: BLE001 — 다시 그리는 중
-        value = ""
-    if not value or value == REQ_DIV_OTHER:
-        return True, value or "청구구분 칸을 못 읽음"          # 못 읽으면 막지 않는다 — 저장 뒤 ERP 가 알린다
-    return False, f"지금 ({value})"
-
-
-def _supply_and_tax(frame, p, log, wait, result: PersonResult) -> None:
-    """개인 지급(증빙 기타) — 공급가액 · 부가세. 청구액을 넣고 ERP 가 나눠 채우면 그대로 두고(부가세가 잡히면 확인 목록), 비어 있으면
-    공급가액 = 청구액 · 부가세 0 을 넣는다. 개인 계좌이체에는 부가세가 없다. 이 칸들이 기타 증빙에서 어떻게 움직이는지는 미실측 —
-    무엇을 보고 했는지 로그에 남긴다. 화면에 안 보이는 칸은 건드리지 않는다."""
-    wait(0.3)
-    now = _state(frame, ["SUPPLY_AMT", "TAX_AMT"])
-    supply, tax = _digits(now["SUPPLY_AMT"]), _digits(now["TAX_AMT"])
-    log("청구액을 넣은 뒤 공급가액 %s · 부가세 %s" % (now["SUPPLY_AMT"] or "(비어 있음)", now["TAX_AMT"] or "(비어 있음)"))
-    if int(tax or 0) > 0:
-        result.review.append(f"부가세 {int(tax):,}원이 잡힘 — 개인 지급(기타)이면 공급가액 = 청구액 · 부가세 0 인지 ERP 에서 확인한 뒤 [신청]")
-        return
-    if int(supply or 0) == (p.amount or 0):
-        return
-    try:
-        shown = frame.evaluate(VISIBLE_ID_JS, "SUPPLY_AMT")
-    except Exception:  # noqa: BLE001
-        shown = False
-    if not shown:
-        log("공급가액 칸이 화면에 없어 넣지 않음")
-        return
-    a = _set(frame, "text", "SUPPLY_AMT", str(p.amount or ""))
-    b = _set(frame, "text", "TAX_AMT", "0")
-    if a.get("ok") and b.get("ok"):
-        result.lines.append(f"✓ 공급가액 {p.amount:,} · 부가세 0" if p.amount else "✓ 부가세 0")
-    else:
-        log("공급가액 · 부가세를 넣지 못함: %s %s" % (a.get("why", ""), b.get("why", "")))
 
 
 def _check_main_summary(frame, job: Job, log, result: PersonResult) -> None:
@@ -1309,33 +1384,52 @@ def _not_found(pick_note: str) -> bool:
     return note.endswith("인 행이 없음") or note == "검색 결과가 없음" or note.startswith("명단에 학번이 없어")
 
 
-def _recheck_student_no(page, frame, job: Job, index: int, log, wait, messages: list[str], result: PersonResult,
-                        want: dict):
-    """명단 학번으로 소득자를 못 찾았을 때 — 그 학생 개별증빙 PDF 의 학번으로 다시 찾는다(담당자 요청 2026-10-19: "오류가 생기면
-    개별증빙에 있는 자료로 지급대상의 정보를 재확인"). 명단은 담당자가 첨부서류를 보고 옮긴 것이라 옮기다 틀릴 수 있다.
-
-    고르는 것은 person.search 그대로 — 목록의 학번이 그 후보와 같고 **이름도 명단과 같은** 줄이 하나일 때만(person.match). 그래서 PDF 에
-    다른 학생 학번이 섞여 있어도 엉뚱한 사람을 고르지 않는다. 명단의 다른 학생 학번은 후보에서 뺀다. 학번(인적정보) 탭에서만 —
-    참여인력 사번(6자리)은 PDF 의 다른 숫자와 가르기 어렵다. 고르면 '신청 전 확인할 것' 에 남긴다(명단을 고치시라고)."""
-    if job.tab != person.TAB_STUDENT:
-        return None
+def evidence_numbers(job: Job, index: int, limit: int = 3) -> tuple[list[str], int]:
+    """그 사람 개별증빙 PDF 의 학번 · 사번 후보 — 이름표가 붙은 번호('학번 : …' · '사번 …') 먼저, 그다음 학번 꼴(20 으로 시작하는 9자리),
+    같은 무리에서는 많이 나온 것부터(idnums.ranked). 그 사람의 명단 번호 · 명단의 다른 사람 번호는 뺀다. (후보, 글자를 읽을 수 있었던 PDF 수)."""
     p = job.people[index]
-    others = {q.student_no for i, q in enumerate(job.people) if i != index and q.student_no}
-    numbers, read = student_numbers_in_files(job.person_files.get(index, []))
-    candidates = [n for n in numbers if n != p.student_no and n not in others][:3]
-    log("소득자 재확인: 명단 학번 %s 로 못 찾음 — 개별증빙 PDF %d개(글자 있는 것)에서 학번 후보 %d개"
-        % (p.student_no or "(없음)", read, len(candidates)))
+    others = {_digits(q.student_no) for i, q in enumerate(job.people) if i != index and _digits(q.student_no)}
+    texts = [t for t in _pdf_texts(job.person_files.get(index, [])) if t.strip()]
+    numbers = [n for n in idnums.ranked(texts) if n != _digits(p.student_no) and n not in others]
+    return numbers[:limit], len(texts)
+
+
+def _search_by_evidence(page, frame, job: Job, index: int, log, wait, messages: list[str], result: PersonResult,
+                        want: dict, first: bool):
+    """개별증빙의 번호로 소득자를 찾는다 — first 면 명단에 번호가 없어 처음부터(담당자 2026-11-11 "증빙자료에 사번이나 학번이 있으면 그 번호로 먼저"),
+    아니면 명단 번호로 못 찾은 뒤 다시(담당자 요청 2026-10-19: "오류가 생기면 개별증빙에 있는 자료로 지급대상의 정보를 재확인").
+
+    고르는 것은 person.search 그대로 — 목록의 번호가 그 후보와 같고 **이름도 명단과 같은** 줄이 하나일 때만(person.match). 그래서 PDF 에
+    다른 사람 번호가 섞여 있어도 엉뚱한 사람을 고르지 않는다. 고르면 '신청 전 확인할 것' 에 남긴다(명단을 고치시라고). 못 고르면 None."""
+    p = job.people[index]
+    candidates, read = evidence_numbers(job, index)
+    what = "학번" if job.tab == person.TAB_STUDENT else "학번 · 사번"
+    if first:
+        log("소득자 찾기: 명단에 %s이 없어 개별증빙 PDF %d개(글자 있는 것)의 번호 후보 %d개로 먼저 찾습니다" % (what, read, len(candidates)))
+    else:
+        log("소득자 재확인: 명단 %s %s 로 못 찾음 — 개별증빙 PDF %d개(글자 있는 것)에서 번호 후보 %d개"
+            % (what, p.student_no or "(없음)", read, len(candidates)))
     for no in candidates:
         again = person.search(page, frame, p.name, no, log, wait=wait, messages=messages, tab=job.tab, auto_pick=True)
         if again.picked:
             want["no"] = no
             result.lines.extend(again.lines())
-            item = (f"명단 학번({p.student_no or '없음'})으로는 소득자를 찾지 못해 개별증빙의 학번 {no} 로 골랐습니다(이름도 같음) — "
+            item = (f"명단에 {what}이 없어 개별증빙의 번호 {no} 로 소득자를 골랐습니다(이름도 같음) — 명단 엑셀에 {what}을 적어 두세요" if first else
+                    f"명단 학번({p.student_no or '없음'})으로는 소득자를 찾지 못해 개별증빙의 학번 {no} 로 골랐습니다(이름도 같음) — "
                     "명단 엑셀의 학번을 고치세요")
             result.review.append(item)
             log("신청 전 확인: %d. %s — %s" % (index + 1, p.name, item))
             return again
+    if first and candidates:
+        log("개별증빙의 번호로 못 찾음 — 이름으로 찾습니다")
     return None
+
+
+def _recheck_student_no(page, frame, job: Job, index: int, log, wait, messages: list[str], result: PersonResult,
+                        want: dict):
+    """명단 번호로 소득자를 못 찾았을 때 — 그 사람 개별증빙 PDF 의 번호로 다시 찾는다(_search_by_evidence). 참여인력 탭(사번)도 —
+    이름표가 붙은 번호('사번 …')만 아니라 학번 꼴도 보지만, 이름까지 같은 줄만 고르므로 PDF 의 다른 숫자로 엉뚱한 사람을 고르지 않는다."""
+    return _search_by_evidence(page, frame, job, index, log, wait, messages, result, want, first=False)
 
 
 def _use_document_account(frame, job: Job, index: int, s: dict, log, ask: Ask, wait,

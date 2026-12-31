@@ -12,10 +12,18 @@ AI 플랫폼은 설정(`minutes_backend`)에서 정하고 로그인은 위쪽 �
 ui/ai_status.py 의 상태를 ② 에 보여 주기만 한다. Claude Code 가 없는 PC 에서는 화면은 보이되 ② 의 안내와 함께
 [작업 시작] 이 비활성이다. 확인은 뒤 스레드에서 하므로 화면은 바로 뜬다. 다른 화면은 영향을 받지 않는다.
 진행 기록 · 규칙 파일은 머리 오른쪽 [진행 기록] · [도구] 에 둔다 — 늘 펼쳐 두지 않는다.
+
+외부참석자(담당자 2026-12-14 "회의록 생성할 때 이제 외부참석자가 필수" · "회의록을 만들기 전에 폴더별로 외부참석자를 먼저 지정하고 회의록을 만들기 시작,
+여러개의 폴더의 경우 여러개의 폴더의 외부참석자를 지정하고 연속으로 회의록 제작"): [작업 시작] 을 누르면 아직 정하지 않은 회의 폴더마다 '외부참석자 지정'
+창(ui/external_pick.py)이 차례로 떠 담당자가 실제로 참석한 사람을 구글 시트 '외부참석자' 탭(이름 · 소속)의 명단에서 고르거나 적고(회의 자료에 이미 있으면
+'지정 안 함'), 다 정하면 회의록을 멈추지 않고 이어 만든다. 미리 정하려면 표에서 회의를 골라 [외부참석자 지정](여럿이면 같은 사람으로) · 표의 '외부참석자'
+칸 두 번 누르기. 앱이 명단에서 스스로 넣지 않는다(minutes/externals.py). ② 에 명단 수 · [명단 열기] · [다시 읽기] · [엑셀에서 불러오기]
+(시트 탭이 비었거나 스크립트가 옛 판이어도 이 PC 의 명단에 바로 넣어 지정 창에 보인다 — 2026-12-15).
 """
 from __future__ import annotations
 
 import os
+import re
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -37,20 +45,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ... import ai, settings
+from ... import ai, parking_sheet, settings
+from ...minutes import externals as minutes_externals
 from ...minutes import rules
 from ...minutes.backends import claude_cli
 from .. import ai_status
 from ..art import Art
+from ..external_pick import ExternalPickDialog, import_people, pick_file
 from ..log_button import LogSendButton, warn
-from ..flow import CURRENT, HIDDEN, FlowArea, FlowStep
+from ..flow import CURRENT, HIDDEN, FlowArea, FlowStep, RestartButton
 from ..flowlogic import MINUTES_ORDER, flow_states, minutes_stage
-from ..minutes_worker import MinutesWorker
-from ..widgets import Card, Pill, PillDelegate, WrapLabel, muted_label
+from ..minutes_worker import MinutesWorker, PoolInfo
+from ..widgets import Card, ElideLabel, Pill, PillDelegate, WrapLabel, muted_label
 
 # (머리글, 너비). None 이면 남는 폭을 채운다.
-COLUMNS = [("상태", 104), ("회의 (폴더)", 360), ("생성된 회의록", 300), ("보완요청", None)]
-COL_STATUS, COL_DIR, COL_FILE, COL_NOTE = 0, 1, 2, 3
+COLUMNS = [("상태", 104), ("회의 (폴더)", 320), ("생성된 회의록", 280), ("외부참석자", 240), ("보완요청", None)]
+COL_STATUS, COL_DIR, COL_FILE, COL_EXT, COL_NOTE = 0, 1, 2, 3, 4
 
 ROW_STATUS = {
     "waiting": ("대기", "neutral"),
@@ -61,7 +71,40 @@ ROW_STATUS = {
     "stopped": ("안 함", "neutral"),
 }
 
-GUIDE_START = "표에서 회의를 확인하고 [작업 시작] 을 누르세요. 회의 1건에 수십 초에서 몇 분이 걸립니다."
+# 회의 폴더로 보지 않는 하위 폴더 — 앱이 만든 결과 · 담당자가 빼 둔 것(카드청구 · 출장증빙과 같은 규칙)
+SKIP_SUBDIRS = ("업로드", "기타", "제외", "사용안함", "미사용", "안씀", "이전", "백업", "old", "backup")
+# 앱이 만든 회의록 이름 — 'yyyy-mm-dd 요일 안건요약.hwpx'(13절, 같은 이름이 있으면 '-2')
+MADE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\S+.*\.(hwpx|docx)$", re.I)
+
+
+def meeting_subdirs(parent: str) -> list[str]:
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return []
+    return [os.path.join(parent, x) for x in names
+            if os.path.isdir(os.path.join(parent, x)) and not x.startswith(".")
+            and re.sub(r"\s+", "", x).lower() not in SKIP_SUBDIRS]
+
+
+def _has_files(folder: str) -> bool:
+    try:
+        return any(os.path.isfile(os.path.join(folder, x)) and not x.startswith((".", "~$")) for x in os.listdir(folder))
+    except OSError:
+        return False
+
+
+def existing_minutes(folder: str) -> str:
+    """회의 폴더 바로 아래에 앱이 만든 회의록이 있으면 그 경로(가장 최근 것), 없으면 ''."""
+    try:
+        made = [os.path.join(folder, x) for x in os.listdir(folder) if MADE_RE.match(x)]
+    except OSError:
+        return ""
+    return max(made, key=os.path.getmtime) if made else ""
+
+
+GUIDE_START = ("표에서 회의를 확인하고 [작업 시작] 을 누르세요 — 외부참석자를 정하지 않은 회의는 먼저 묻고, 다 정하면 이어 만듭니다"
+               "(표의 '외부참석자' 칸을 두 번 누르면 지금 정합니다). 회의 1건에 수십 초에서 몇 분이 걸립니다.")
 GUIDE_RUNNING = "회의 1건에 수십 초에서 몇 분이 걸립니다. 다른 탭으로 가도 작업은 이어집니다."
 NO_BACKEND = ("이 기능은 Claude Code 가 필요합니다. Claude Code 를 설치한 뒤 [다시 확인] 을 누르세요. "
               "설치했는데도 이 안내가 보이면 컴퓨터를 다시 시작해 보세요.")
@@ -70,6 +113,7 @@ NO_BACKEND = ("이 기능은 Claude Code 가 필요합니다. Claude Code 를 �
 class MinutesPage(QWidget):
     busy_changed = Signal(bool)     # 작업 중인지 — 작업 탭의 점이 본다
     need_settings = Signal()        # [설정에서 바꾸기] — AI 플랫폼은 설정에서 고른다
+    need_sheet = Signal()           # 외부참석자 명단을 읽을 구글 시트가 연결돼 있지 않을 때 [설정 열기]
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -80,6 +124,7 @@ class MinutesPage(QWidget):
         self._status: list[str] = []
         self._run_rows: list[int] = []        # 이번 작업에 보낸 회의 → 표의 행 (끝난 회의는 다시 보내지 않는다)
         self._results: dict[int, str] = {}
+        self._chosen: dict[str, list] = {}     # 회의 폴더 → 정해 둔 외부참석자(externals.Person). 빈 목록 = 지정 안 함(회의 자료대로)
         self._busy = False
         self._running = False
         self._finished = False                # 한 번 돌고 끝났는지 — ③ 결과가 떠오른다(폴더를 더 넣으면 다시 ②)
@@ -115,8 +160,11 @@ class MinutesPage(QWidget):
         w.stopped.connect(self._on_stopped)
         w.finished.connect(self._on_finished)
         w.error.connect(self._on_error)
+        w.pool.connect(self._show_pool)
 
         self._on_platform(self.platform.status())
+        self._show_pool(self._cached_pool())
+        self.worker.refresh_pool()             # 시트에서 명단을 다시 읽는다(뒤 스레드) — 그동안은 지난번 사본
 
     # ── 구성 ────────────────────────────────────────────────────────────
     def _build_head(self) -> QHBoxLayout:
@@ -192,6 +240,7 @@ class MinutesPage(QWidget):
         self.platform.changed.connect(self._on_platform)
         self.platform.settings_requested.connect(self.need_settings.emit)
         step.add(self.platform)
+        step.add(self._build_externals())
         step.add(self._build_table(), 1)
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -216,11 +265,108 @@ class MinutesPage(QWidget):
         step.add_layout(row)
         return step
 
+    def _build_externals(self) -> QWidget:
+        """② 의 '외부참석자' 한 줄 — 명단 수 · 언제 읽었는지 · [명단 열기] · [다시 읽기]. 명단의 이름은 보이지 않는다(시트에서 본다)."""
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        label = QLabel("외부참석자")
+        label.setObjectName("fieldLabel")
+        row.addWidget(label)
+        self.ext_pill = Pill("확인 중", "neutral")
+        row.addWidget(self.ext_pill, 0, Qt.AlignVCenter)
+        self.ext_note = ElideLabel("")
+        self.ext_note.setObjectName("muted")
+        row.addWidget(self.ext_note, 1)
+        self.ext_open = QPushButton("명단 열기")
+        self.ext_open.setObjectName("ghost")
+        self.ext_open.clicked.connect(self._open_pool)
+        row.addWidget(self.ext_open)
+        self.ext_reload = QPushButton("다시 읽기")
+        self.ext_reload.setObjectName("ghost")
+        self.ext_reload.setToolTip("구글 시트 '외부참석자' 탭을 다시 읽습니다 — [작업 시작] 때도 저절로 다시 읽습니다")
+        self.ext_reload.clicked.connect(self._reload_pool)
+        row.addWidget(self.ext_reload)
+        self.ext_import = QPushButton("엑셀에서 불러오기")
+        self.ext_import.setObjectName("ghost")
+        self.ext_import.setToolTip("이름 · 소속 칸이 있는 엑셀을 골라 외부참석자 명단에 넣습니다 — 이 PC 에 바로 넣고 구글 시트 '외부참석자' 탭에도 적습니다")
+        self.ext_import.clicked.connect(self._import_pool)
+        row.addWidget(self.ext_import)
+        self.ext_assign = QPushButton("외부참석자 지정")
+        self.ext_assign.setToolTip("표에서 고른 회의(여럿이면 같은 사람)의 외부참석자를 정합니다 — 고르지 않았으면 아직 정하지 않은 회의를 차례로 묻습니다.\n"
+                                   "[작업 시작] 때도 정하지 않은 회의를 먼저 묻습니다")
+        self.ext_assign.clicked.connect(self._assign_selected)
+        row.addWidget(self.ext_assign)
+        return box
+
+    @staticmethod
+    def _cached_pool() -> PoolInfo:
+        pool, config = minutes_externals.load(), parking_sheet.load_config()
+        return PoolInfo(len(pool.people), pool.read_at, pool.gid, config.sheet_url, "", config.connected, len(pool.added))
+
+    def _show_pool(self, info: PoolInfo) -> None:
+        self._pool_info = info
+        if not info.connected:
+            pill = ("시트 연결 안 됨", "warning")
+            text = ("구글 시트가 연결돼 있지 않아 외부참석자 명단을 읽지 못합니다 — [설정 열기] → '구글 시트 연동'"
+                    + (f" (이 PC 의 명단 {info.count}명을 씁니다)" if info.count else ""))
+        elif info.count:
+            pill = (f"명단 {info.count}명", "success")
+            text = ("회의록을 만들기 전에 회의마다 실제로 참석한 외부참석자를 이 명단에서 고르거나 적습니다"
+                    + (f" · {info.read_at[5:]} 읽음" if info.read_at else "")
+                    + (f" · 시트에 아직 적지 못한 {info.pending}명은 이 PC 에만 있습니다" if info.pending else "")
+                    + (f" · ⚠ {info.note}" if info.note else ""))
+        else:
+            pill = ("명단 없음", "warning")
+            text = ((info.note + " — ") if info.note else "") + (
+                "[엑셀에서 불러오기] 로 이름 · 소속이 든 엑셀을 고르거나 구글 시트 '외부참석자' 탭에 적은 뒤 [다시 읽기] 를 누르세요")
+        self.ext_pill.set_status(*pill)
+        self.ext_note.setText(text)
+        self.ext_note.setToolTip(text)
+        self.ext_open.setText("명단 열기" if info.connected else "설정 열기")
+        self.ext_open.setToolTip("구글 시트의 '외부참석자' 탭을 엽니다 — 한 줄에 한 사람, 이름 · 소속" if info.connected
+                                 else "설정의 '구글 시트 연동' 칸으로 갑니다")
+        self.ext_reload.setEnabled(not self._running)
+        self.ext_import.setEnabled(not self._running)
+
+    def _open_pool(self) -> None:
+        info = self._pool_info
+        if not info.connected or not info.sheet_url:
+            self.need_sheet.emit()
+            return
+        url = info.sheet_url.split("#")[0] + (f"#gid={info.gid}" if info.gid else "")
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _reload_pool(self) -> None:
+        if self._running:
+            return
+        self.ext_pill.set_status("읽는 중", "info")
+        self.ext_reload.setEnabled(False)
+        self.worker.refresh_pool()
+
+    def _import_pool(self, path: str = "") -> None:
+        """[엑셀에서 불러오기] — 이름 · 소속 칸이 있는 엑셀을 명단에 넣고(이 PC) 시트에도 적는다."""
+        if self._running:
+            return
+        path = path or pick_file(self)
+        if not path:
+            return
+        added, text = import_people(path)
+        self._show_pool(self._cached_pool())
+        self.ext_note.setText(text)
+        self.ext_note.setToolTip(text)
+        if added:
+            self._reload_pool()                    # 시트에 적고 다시 읽는다(뒤 스레드)
+        QMessageBox.information(self, "외부참석자 명단", text)
+
     def _build_result(self) -> FlowStep:
         """③ 결과 — 한 번 돌고 끝나면. 회의록은 ② 의 표에서 더블클릭으로 연다."""
         step = FlowStep("3", "결과", editable=False)
         self.result_state = Pill("", "neutral")
         step.add_side(self.result_state)
+        self.restart_button = RestartButton(self.start_over, self._restart_question)
+        step.add_side(self.restart_button)
         self.result_text = WrapLabel("")
         self.result_text.setObjectName("body")
         step.add(self.result_text)
@@ -250,7 +396,7 @@ class MinutesPage(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(40)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)      # 여러 회의를 골라 같은 외부참석자로 정한다
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.ElideRight)      # 실패 사유가 앞부터 읽히게
@@ -277,7 +423,10 @@ class MinutesPage(QWidget):
         for button in (self.add_one_button, self.add_parent_button):
             button.setEnabled(can_edit)
         self.platform.set_enabled_for_run(can_edit)
+        self.ext_reload.setEnabled(can_edit)
+        self.ext_assign.setEnabled(can_edit and bool(self._todo_rows()))
         self.clear_button.setEnabled(can_edit and bool(self._dirs))
+        self.restart_button.setEnabled(can_edit)
         self.start_button.setEnabled(can_edit and bool(self._dirs) and self._available is True)
         todo = len(self._todo_rows())
         self.start_button.setText("작업 중…" if running else "작업 시작" if not self._dirs or not todo
@@ -328,7 +477,7 @@ class MinutesPage(QWidget):
         self.progress.setValue(done)
         self.progress_label.setText(f"{done} / {total}")
 
-    def _set_status(self, row: int, status: str, file_text: str = "", note: str = "") -> None:
+    def _set_status(self, row: int, status: str, file_text: str = "", note: str = "", external: str = "") -> None:
         if row >= len(self._status):
             return
         self._status[row] = status
@@ -336,7 +485,9 @@ class MinutesPage(QWidget):
         item = QTableWidgetItem(text)
         item.setData(PillDelegate.ROLE, tone)
         self.table.setItem(row, COL_STATUS, item)
-        for col, value in ((COL_FILE, file_text), (COL_NOTE, note)):
+        if not external and status != "done":
+            external = self._choice_text(row)        # 아직 만들지 않은 회의 — 정해 둔 외부참석자
+        for col, value in ((COL_FILE, file_text), (COL_EXT, external), (COL_NOTE, note)):
             cell = QTableWidgetItem(value)
             cell.setToolTip(value)
             self.table.setItem(row, col, cell)
@@ -366,6 +517,20 @@ class MinutesPage(QWidget):
         name = QTableWidgetItem(f"{os.path.basename(path)}  ·  {os.path.dirname(path)}")
         name.setToolTip(path)
         self.table.setItem(row, COL_DIR, name)
+        made = existing_minutes(path)
+        if made:
+            # 이미 회의록이 있는 회의 — 다시 보내면 사용량을 다시 쓰고 '-2' 회의록이 생긴다(2026-11-16 검수: 상위 폴더를 달마다 넣으면 지난 회의가
+            # 모두 '대기' 로 들어왔다). '완료' 로 두어 [작업 시작] 이 건너뛴다. 다시 만들려면 그 회의록을 옮기고 폴더를 다시 넣는다
+            self._status[-1] = "done"
+            self._results[row] = made
+            self._set_status(row, "done")
+            self.table.setItem(row, COL_FILE, QTableWidgetItem(os.path.basename(made)))
+            note = QTableWidgetItem("회의록이 이미 있어 건너뜁니다 — 다시 만들려면 그 파일을 옮긴 뒤 폴더를 다시 넣으세요")
+            note.setToolTip(made)
+            self.table.setItem(row, COL_NOTE, note)
+            self._set_progress(0, len(self._dirs))
+            self._sync_buttons()
+            return True
         self._set_status(row, "waiting")
         self._set_progress(0, len(self._dirs))
         self._sync_buttons()
@@ -380,10 +545,9 @@ class MinutesPage(QWidget):
         parent = QFileDialog.getExistingDirectory(self, "여러 회의 폴더가 들어 있는 '상위' 폴더 선택")
         if not parent:
             return
-        subs = [os.path.join(parent, x) for x in sorted(os.listdir(parent))
-                if os.path.isdir(os.path.join(parent, x))]
+        subs = meeting_subdirs(parent)
         if not subs:
-            QMessageBox.information(self, "안내", "선택한 폴더 안에 하위 폴더가 없습니다.")
+            QMessageBox.information(self, "안내", "선택한 폴더 안에 회의 폴더(하위 폴더)가 없습니다.")
             return
         for sub in subs:
             self.add_meeting_dir(sub)
@@ -392,12 +556,28 @@ class MinutesPage(QWidget):
         if self._running:
             return
         self._dirs, self._status, self._results = [], [], {}
+        self._chosen = {}
         self._finished = False
         self._folders_open = False
         self.table.setRowCount(0)
         self._set_progress(0, 0)
         self._set_state("준비", "neutral", GUIDE_START)
         self._sync_buttons()
+
+    def _restart_question(self) -> str:
+        """[새로 시작] 을 누르면 묻는 글 — 아직 만들지 않은(실패 · 건너뜀) 회의가 목록에서 빠질 때만."""
+        todo = len(self._todo_rows())
+        if not todo:
+            return ""
+        return (f"아직 회의록을 만들지 않은 회의 {todo}건이 목록에서 빠집니다(만든 회의록 파일은 그대로입니다).\n\n"
+                "목록을 비우고 ① 회의 폴더 넣기부터 새로 시작할까요?")
+
+    def start_over(self) -> None:
+        """③ [새로 시작] — 회의 목록을 비우고 ① 부터(담당자 2026-11-16). 만든 회의록은 회의 폴더에 그대로 있다."""
+        if self._running:
+            return
+        self._clear()
+        self.area.to_top()
 
     # 끌어다 놓기 — 로컬 폴더만 받는다
     def dragEnterEvent(self, event) -> None:  # noqa: N802
@@ -410,7 +590,16 @@ class MinutesPage(QWidget):
 
     def dropEvent(self, event) -> None:  # noqa: N802
         self._set_drop_active(False)
-        added = sum(1 for u in event.mimeData().urls() if self.add_meeting_dir(u.toLocalFile()))
+        added = 0
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            subs = meeting_subdirs(path) if os.path.isdir(path) and not _has_files(path) else []
+            # 상위 폴더(하위 폴더만 있고 바로 아래 파일이 없음)를 끌어다 놓으면 회의 1건으로 넣지 않고 하위 폴더마다 — 안내 글과 같게.
+            # 전에는 회의 1건으로 들어가 여러 회의를 섞은 회의록 하나가 만들어졌다(2026-11-16 검수)
+            if subs:
+                added += sum(1 for sub in subs if self.add_meeting_dir(sub))
+            elif self.add_meeting_dir(path):
+                added += 1
         if added:
             event.acceptProposedAction()
 
@@ -455,13 +644,23 @@ class MinutesPage(QWidget):
         # 생기고 AI 사용량을 다시 썼다(2026-10-14 점검). 다시 만들려면 목록을 비우고 다시 넣는다.
         todo = self._todo_rows()
         if not todo:
-            QMessageBox.information(self, "작업 시작", "목록의 회의록을 모두 만들었습니다.\n다시 만들려면 [목록 비우기] 뒤 폴더를 다시 넣으세요.")
+            QMessageBox.information(self, "작업 시작", "목록의 회의록을 모두 만들었습니다(또는 이미 있습니다).\n"
+                                    "다시 만들려면 그 회의 폴더의 회의록 파일을 다른 곳으로 옮기고 [목록 비우기] 뒤 폴더를 다시 넣으세요.")
+            return
+        # 외부참석자는 만들기 전에 회의 폴더마다 정한다 — 다 정한 뒤에는 멈추지 않고 이어 만든다(담당자 2026-12-14)
+        if not self._ask_undecided(todo):
             return
         label = ai.label_of(self._backend_key)
+        made = sum(1 for status in self._status if status == "done")
+        picked = sum(1 for row in todo if self._chosen.get(self._dirs[row]))
+        external = (f"외부참석자: 지정 {picked}건" + (f" · 회의 자료대로 {len(todo) - picked}건" if len(todo) > picked else "")
+                    + " — 다 정했으니 멈추지 않고 이어 만듭니다.\n")
         answer = QMessageBox.question(
             self, "작업 시작",
             f"회의 {len(todo)}건의 자료가 '{label}' 로 전송되어 회의록이 만들어집니다.\n"
-            "회의록은 각 회의 폴더 안에 저장되며 기존 파일은 덮어쓰지 않습니다.\n\n시작할까요?",
+            + (f"회의록이 이미 있는 {made}건은 건너뜁니다.\n" if made else "")
+            + external
+            + "회의록은 각 회의 폴더 안에 저장되며 기존 파일은 덮어쓰지 않습니다.\n\n시작할까요?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if answer != QMessageBox.Yes:
             return
@@ -477,10 +676,68 @@ class MinutesPage(QWidget):
         self._set_state("작성 중", "info", GUIDE_RUNNING)
         self._sync_buttons()
         self.busy_changed.emit(True)
-        self.worker.run([self._dirs[row] for row in todo], self._backend_key)
+        self.worker.run([self._dirs[row] for row in todo], self._backend_key,
+                        {self._dirs[row]: list(self._chosen.get(self._dirs[row]) or []) for row in todo})
 
     def _todo_rows(self) -> list[int]:
         return [row for row, status in enumerate(self._status) if status != "done"]
+
+    # ── 외부참석자 정하기 — [작업 시작] 전에 회의 폴더마다(담당자 2026-12-14) ─────────────────
+    def _choice_text(self, row: int) -> str:
+        """표의 '외부참석자' 칸 — 아직 만들지 않은 회의에 정해 둔 것."""
+        if row >= len(self._dirs):
+            return ""
+        chosen = self._chosen.get(self._dirs[row])
+        if chosen is None:
+            return "정하지 않음 — [작업 시작] 때 묻습니다"
+        if not chosen:
+            return "지정 안 함 — 회의 자료대로"
+        return "지정: " + ", ".join(p.label() for p in chosen)
+
+    def _show_choice(self, row: int) -> None:
+        text = self._choice_text(row)
+        cell = QTableWidgetItem(text)
+        cell.setToolTip(text)
+        self.table.setItem(row, COL_EXT, cell)
+
+    def _assign(self, rows: list[int], step: str = "") -> bool:
+        """rows 의 회의에 같은 외부참석자를 정하는 창 — 취소하면 False(정한 것은 그대로)."""
+        rows = [r for r in rows if r in self._todo_rows()]
+        if not rows:
+            return True
+        current = self._chosen.get(self._dirs[rows[0]]) or []
+        dialog = ExternalPickDialog([os.path.basename(self._dirs[r]) for r in rows], minutes_externals.load().people,
+                                    current, step, self)
+        dialog.exec()
+        if getattr(dialog, "changed", False):      # 엑셀 · 적은 사람을 명단에 더했다 — 시트에 적고 다시 읽는다
+            self._show_pool(self._cached_pool())
+            self._reload_pool()
+        if dialog.outcome == "cancel":
+            return False
+        for r in rows:
+            self._chosen[self._dirs[r]] = list(dialog.people)
+            self._show_choice(r)
+        return True
+
+    def _assign_selected(self) -> None:
+        """[외부참석자 지정] — 표에서 고른 회의(여럿이면 같은 사람), 고르지 않았으면 아직 정하지 않은 회의를 차례로."""
+        if self._running:
+            return
+        rows = sorted({i.row() for i in self.table.selectedIndexes()} & set(self._todo_rows()))
+        if rows:
+            self._assign(rows)
+        else:
+            self._ask_undecided(self._todo_rows())
+
+    def _ask_undecided(self, rows: list[int]) -> bool:
+        """아직 정하지 않은 회의를 하나씩 묻는다 — 취소하면 거기서 멈추고 False."""
+        undecided = [r for r in rows if self._dirs[r] not in self._chosen]
+        for k, row in enumerate(undecided, 1):
+            self.table.selectRow(row)
+            self.table.scrollToItem(self.table.item(row, COL_DIR))
+            if not self._assign([row], f"{k}/{len(undecided)}" if len(undecided) > 1 else ""):
+                return False
+        return True
 
     def _row(self, index: int) -> int:
         """작업 스레드의 회의 번호(이번에 보낸 것 중 몇 번째) → 표의 행."""
@@ -492,6 +749,9 @@ class MinutesPage(QWidget):
         self._set_state("멈추는 중", "warning", "지금 쓰는 회의를 마치면 멈춥니다…")
 
     def _open_result(self, item: QTableWidgetItem) -> None:
+        if item.column() == COL_EXT and item.row() in self._todo_rows() and not self._running:
+            self._assign([item.row()])                 # 아직 만들지 않은 회의의 '외부참석자' 칸 — 정하기
+            return
         path = self._results.get(item.row())
         if path and os.path.exists(path):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
@@ -502,10 +762,13 @@ class MinutesPage(QWidget):
 
     def _on_busy(self, busy: bool, message: str) -> None:
         self._busy = busy
+        bar = getattr(self.window(), "statusBar", None)      # 창 밖(시험)에서는 상태 줄이 없다
+        if bar is None:
+            return
         if message:
-            self.window().statusBar().showMessage(message)
+            bar().showMessage(message)
         elif not busy:
-            self.window().statusBar().clearMessage()
+            bar().clearMessage()
 
     def _advance(self) -> None:
         self._done_count += 1
@@ -520,7 +783,10 @@ class MinutesPage(QWidget):
         row = self._row(index)
         if result.ok:
             self._results[row] = result.info
-            self._set_status(row, "done", os.path.basename(result.info), result.note)
+            receipts = getattr(result, "receipts", 0)       # 회의록 아래 '기타' 칸에 붙인 카드 영수증(minutes/receipt.py)
+            self._set_status(row, "done", os.path.basename(result.info)
+                             + (f" · 기타 칸에 영수증 {receipts}장" if receipts else ""), result.note,
+                             getattr(result, "external", ""))      # 회의록마다 외부참석자(minutes/externals.py)
         else:
             self._set_status(row, "failed", "⚠ " + result.info)
         self._advance()
@@ -538,6 +804,11 @@ class MinutesPage(QWidget):
         self._on_platform(self.platform.status())       # 도는 동안 바뀐 설정·로그인 상태를 이제 반영
         self.busy_changed.emit(False)
         summary = f"완료 {ok_count}건 · 실패 {fail_count}건"
+        lacking = sum(1 for row in self._run_rows if (self.table.item(row, COL_EXT) or QTableWidgetItem("")).text().startswith("⚠"))
+        if lacking:
+            # 외부참석자는 회의록마다 1명 이상이어야 한다(담당자 2026-12-14) — 자료에 없고 정하지도 않은 회의록이 있으면 결과 줄에 남긴다
+            summary += (f" · ⚠ 외부참석자가 없는 회의록 {lacking}건 — 실제로 참석한 외부 사람이 있었으면 그 회의록 파일을 옮기고 "
+                        "폴더를 다시 넣어 외부참석자를 정한 뒤 다시 만드세요")
         self._sync_buttons()
         if stop == "login":
             self._set_state("로그인 필요", "danger", "")

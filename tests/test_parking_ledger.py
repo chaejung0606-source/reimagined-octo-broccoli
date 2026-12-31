@@ -224,3 +224,78 @@ def test_history_since_and_stamps():
     assert ledger.history_since([], dt.date(2026, 10, 22)) == "2026-01-01"
     assert ledger.stamp_of("2026-10-20 17:37:04") == "2026-10-20 17:37:04" and ledger.stamp_of("2026.9.5 9:03") == "2026-09-05 09:03:00"
     assert (ledger.amount_of("6,700"), ledger.amount_of("0"), ledger.amount_of(""), ledger.amount_of("-")) == (6700, 0, None, None)
+
+
+def test_qa_20261116_sheet_rows_and_removed_site_rows(isolated_home):
+    """2026-11-16 검수 — 시트에서 일자를 '11월 16일' 로 고치거나 수량을 '100개' 로 적은 줄을 조용히 버리면 양쪽에서 지워졌다(읽지 못한 줄은 알림) ·
+    배부를 0 으로 고친 줄 · 지운 사이트 줄이 다음 가져오기에 다시 들어왔다."""
+    bad: list = []
+    rows = [["2026-11-12", "", "1", "", "", "", "12가3456", "", "직접", "a1"],
+            ["11월 16일", "", "1", "", "", "", "", "", "직접", "a2"],
+            ["2026-11-13", "100개", "", "", "", "", "", "", "직접", "a3"],
+            ["어제", "", "1", "", "", "", "", "", "직접", "a4"],
+            ["", "", "", "", "", "", "", "", "", ""]]
+    got = ledger.from_sheet(rows, bad)
+    assert [(e.id, e.bought, e.given) for e in got] == [("a1", 0, 1), ("a2", 0, 1), ("a3", 100, 0)]
+    assert got[1].date.endswith("-11-16") and bad == [(5, "일자 '어제'")]
+    assert ledger.loose_day("11/16", dt.date(2027, 1, 5)) == "2026-11-16"          # 1월에 적은 지난해 11월
+    # 배부 0 으로 고친 줄 · 지운 사이트 줄은 다음 가져오기에 다시 들어오지 않는다
+    headers = ["할인일시", "차량번호", "할인명"]
+    site_rows = [["2026-10-21 10:03", "12가3456", "공무확인증4시간"], ["2026-10-21 11:00", "34나5678", "공무확인증4시간"]]
+    zero = ledger.Entry(date="2026-10-21", given=0, car="12가3456", source="apply")
+    site = ledger.Entry(date="2026-10-21", given=1, car="34나5678", source="site")
+    ledger.add(zero)
+    ledger.add(site)
+    entries, kept = ledger.remove_or_skip(site.id)
+    assert kept and [e.given for e in entries if e.id == site.id] == [0]
+    match = ledger.match_site(entries, headers, site_rows)
+    assert match.missing == []
+    manual = ledger.Entry(date="2026-10-22", bought=10)
+    ledger.add(manual)
+    entries, kept = ledger.remove_or_skip(manual.id)
+    assert not kept and manual.id not in {e.id for e in entries}               # 손으로 적은 줄은 그대로 지운다
+
+
+def test_sheet_sync_refuses_when_rows_cannot_be_read(isolated_home, monkeypatch):
+    from claim_downloader import parking_sheet
+
+    ledger.add(ledger.Entry(date="2026-11-12", given=1, car="12가3456", id="a1"))
+    ledger.mark_synced({"a1"}, set())
+    calls = []
+
+    def fake_call(config, action, opener=None, **kw):
+        calls.append(action)
+        return {"ok": True, "rows": [["11 16", "", "1", "", "", "", "12가3456", "", "직접", "a1"]]}
+    monkeypatch.setattr(parking_sheet, "call", fake_call)
+    config = parking_sheet.Config(url="https://script.google.com/macros/s/x/exec", token="t")
+    result = parking_sheet.sync_ledger(config)
+    assert not result.ok and "읽지 못한 줄" in result.note and calls == ["ledger_get"]   # 시트에 다시 쓰지 않는다
+    assert [e.id for e in ledger.load()] == ["a1"]                                   # 이 PC 의 대장도 그대로
+
+
+def test_last_four_digits_from_apply_pair_with_the_full_site_number():
+    """2026-11-16 검수 — 할인 적용에 차량번호 뒤 4자리만 넣으면 대장 줄은 '3456', 사이트 할인 내역은 '12가3456' 이라 짝이 없어
+    사이트 줄이 새 배부 1 로 또 들어갔다(한 번 쓴 것이 두 번). 같은 날 · 그 4자리로 끝나는 줄과 짝짓고 대장 줄에 전체 번호를 적는다."""
+    applied = ledger.Entry(date="2026-10-21", given=1, car="3456", source="apply", created="2026-10-21 10:04:12")
+    rows = [_site("2026-10-21 10:03:40", "12가3456", "1,000"),
+            _site("2026-10-21 11:00:00", "34나5678", "0", "QR"),
+            _site("2026-10-22 09:00:00", "12가3456", "2,000")]          # 다음 날 같은 차 — 다른 사용
+    match = ledger.match_site([applied], SITE_HEAD, rows)
+    assert match.pairs == [(0, applied)] and match.matched == [0] and match.missing == [1, 2]
+    assert ledger.complete_cars(rows, match) == 1 and applied.car == "12가3456"
+    assert ledger.complete_cars(rows, match) == 0                                  # 두 번 고치지 않는다
+    again = ledger.match_site([applied], SITE_HEAD, rows)                          # 다음 가져오기에서는 전체 번호로 짝
+    assert again.pairs == [(0, applied)] and again.missing == [1, 2]
+
+
+def test_same_last_four_digits_on_the_same_day_pairs_the_closest_time():
+    """같은 날 끝 4자리가 같은 차가 둘이면 대장 줄을 적은 때(할인 적용 때)에 가장 가까운 할인 시각의 줄과 — 하나만 짝짓는다(수는 맞게)."""
+    applied = ledger.Entry(date="2026-10-21", given=1, car="3456", source="apply", created="2026-10-21 15:01:00")
+    rows = [_site("2026-10-21 09:00:00", "12가3456", "1,000", "QR"), _site("2026-10-21 15:00:30", "56다3456", "1,000")]
+    match = ledger.match_site([applied], SITE_HEAD, rows)
+    assert match.pairs == [(1, applied)] and match.missing == [0]
+    assert ledger.complete_cars(rows, match) == 1 and applied.car == "56다3456"
+    # 4자리가 아닌 글자(전체 번호 · 다른 차)는 끝자리로 짝짓지 않는다
+    other = ledger.Entry(date="2026-10-21", given=1, car="99하3456", source="apply")
+    assert ledger.match_site([other], SITE_HEAD, rows).pairs == []
+    assert ledger.tail_of(" 3456 ") == "3456" and ledger.tail_of("12가3456") == "" and ledger.tail_of("456") == ""
